@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {performance} from 'node:perf_hooks'
-import {publicSnapshot} from '../src/foundation.mjs'
+import {createWorkerSnapshot,publicSnapshot} from '../src/foundation.mjs'
 
 test('public state projection handles thousands of source records without copying their private archive', t => {
   const sources = [['tasks', 2000], ['calendar', 160], ['deck', 40], ['notes', 60], ['collectives', 80]]
@@ -30,4 +30,43 @@ test('public state projection handles thousands of source records without copyin
   assert.deepEqual(publicSnapshot(state), baseline())
   // Timing is diagnostic, never a flaky pass/fail threshold or a device-FPS claim.
   t.diagnostic(`2340 synthetic records, 4 KiB private raw each: desktop median full clone ${before.toFixed(2)} ms; public projection ${after.toFixed(2)} ms`)
+})
+
+test('9950-row worker status projections reuse detached source arrays until authority or data changes', t => {
+  const base = {connection:{serverUrl:'https://example.test',username:'fixture'},metadata:{ready:true,privateMarker:'discarded'},
+    nativeWriteSources:['tasks','deck'], statuses:[{source:'tasks',state:'connected'}], collections:[
+      {id:'list',source:'tasks',title:'Fixture list',readonly:false,remote:{privateMarker:'discarded'}},
+      {id:'board',source:'deck',title:'Fixture board',readonly:false},
+    ],records:Array.from({length:9950},(_,i)=>({id:`task-${i}`,collectionId:'list',source:'tasks',kind:'task',title:`Fictional task ${i}`,
+      tags:['Example'],body:'Fictional task description. '.repeat(18),readonly:false,
+      identity:{source:'tasks',key:`task-key-${i}`,locator:`private-${i}`},remote:{raw:'private raw '.repeat(342)}}))}
+  const projector=createWorkerSnapshot(),first=projector(base)
+  const status={...base,nativeWriteSources:['deck','tasks'],statuses:[{source:'tasks',state:'error',message:'Fictional timeout'}]}
+  const next=projector(status)
+  assert.equal(next.records,first.records)
+  assert.equal(next.collections,first.collections)
+  assert.notEqual(next.statuses,status.statuses)
+  assert.deepEqual(next,publicSnapshot(status))
+  assert.notEqual(first.records[0].tags,base.records[0].tags)
+  assert.equal(first.records[0].remote,undefined)
+  const caller=structuredClone(next)
+  caller.records[0].tags.push('Caller edit')
+  assert.deepEqual(projector(status).records[0].tags,['Example'])
+
+  const measure=work=>{work();const samples=[];for(let i=0;i<15;i++){const started=performance.now();work();samples.push(performance.now()-started)}return samples.sort((a,b)=>a-b)[7]}
+  const regularMs=measure(()=>publicSnapshot(status)),workerMs=measure(()=>projector(status))
+  t.diagnostic(JSON.stringify({records:9950,scenario:'status-only projection',regularMs,workerMs}))
+
+  const lost=projector({...status,nativeWriteSources:['deck']})
+  assert.notEqual(lost.records,next.records)
+  assert.equal(lost.records[0].readonly,true)
+  assert.equal(lost.collections[0].readonly,true)
+  const readonly=projector({...status,collections:[{...base.collections[0],readonly:true},base.collections[1]]})
+  assert.equal(readonly.records[0].readonly,true)
+  const allowed=projector(status)
+  const changed=projector({...status,records:[{...base.records[0],title:'Updated fictional task'},...base.records.slice(1)]})
+  assert.equal(changed.records[0].title,'Updated fictional task')
+  assert.equal(changed.collections,allowed.collections)
+  const otherAccount=projector({...status,connection:{...status.connection,username:'another-fixture'}})
+  assert.notEqual(otherAccount.collections,changed.collections)
 })

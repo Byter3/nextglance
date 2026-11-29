@@ -26,6 +26,24 @@ function fixture({readError,writeError,beforeWrite,clientOverrides={},initialIde
   return {api,native,options,get writes(){return writeCalls},get cloud(){return workspace},changeCloud(fn){workspace=fn(structuredClone(workspace));version++}}
 }
 
+test('empty authenticated workspaces use one startup refresh and still allow explicit and timed refreshes',async t=>{
+  const requests=[],transitions=[];let wall=historyNow().getTime(),finish
+  const empty={records:[],collections:[],statuses:statuses.map(value=>({...value,count:0}))}
+  const f=fixture({now:()=>new Date(wall),clientOverrides:{readAll:async input=>{
+    requests.push(input)
+    if(requests.length===1)return new Promise(resolve=>{finish=resolve})
+    return empty
+  }}})
+  t.after(()=>f.api.dispose());f.api.subscribeHost(host=>transitions.push(host.phase))
+  await Promise.all([f.api.getState(),f.api.getState()]);while(!finish)await tick()
+  const joined=f.api.resumeSync('open');finish(empty);await joined
+  for(let i=0;i<3;i++)await f.api.getState()
+  await tick();assert.equal(requests.length,1)
+  await f.api.refresh();assert.equal(requests.length,2)
+  wall+=60000;await f.api.resumeSync('timer');assert.equal(requests.length,3)
+  assert.ok(requests.every(input=>input.calendarWindow));assert.deepEqual(transitions,['ready'])
+})
+
 test('ordinary source reads leave planner metadata alone and explicit references retain their projected IDs',async()=>{
   const event={...historyEvent('Studio planning','2026-11-23T10:00:00Z'),identity:{source:'calendar',key:'0123456789abcdef:calendar:studio-event',locator:'https://cloud.example.test/private.ics'}}
   const task={...record,id:'native-task-row',identity:{source:'tasks',key:'0123456789abcdef:tasks:studio-task',locator:'https://cloud.example.test/private-task.ics',aliases:['old-task']}}
@@ -338,13 +356,13 @@ function cardTaskFixture(options={}){
   return fixture({...options,initialIdentities:[{id:parentCardId,source:'deck',key:card.identity.key}],clientOverrides:{readAll:async()=>({records:[record,card],collections:[collection,{id:'deck-main',source:'deck',title:'Example board',readonly:false}],statuses}),...options.clientOverrides}})
 }
 
-test('task creation forwards shared retry/completion options and reuses the existing canonical native identity',async t=>{
+test('task creation forwards shared retry, completion and tag options and reuses the canonical native identity',async t=>{
   const received=[]
   const reused={...record,title:'Edited in Tasks after creation',completed:false,etag:'fresh-native-version'}
   const f=fixture({clientOverrides:{createTask:async(input,destination)=>{received.push({input,destination});return {record:reused,reused:true}},createdRecord:async(source,saved)=>saved.record}})
   t.after(()=>f.api.dispose())
   await f.api.getState();await f.api.refresh()
-  const input={title:taskReceipt.title,collectionId:collection.id,description:taskReceipt.description,requestId:taskRequestId,completed:true}
+  const input={title:taskReceipt.title,collectionId:collection.id,description:taskReceipt.description,requestId:taskRequestId,completed:true,tags:['Studio','Planning']}
   const first=await f.api.createTask(input),second=await f.api.createTask(input)
   assert.deepEqual(received.map(value=>value.input),[input,input]);assert.equal(received[0].destination.id,collection.id)
   assert.equal(first.createdRecordId,uid);assert.equal(second.createdRecordId,uid)

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
-import {checklistTaskCandidates,prepareCardTask,createCardTasks,taskCreationOptions,validateCardTaskReceipts} from '@nextspace/core/card-tasks.mjs'
+import {checklistTaskCandidates,prepareCardTask,createCardTasks,readCardTaskEntry,pendingManualCardTaskEntries,taskCreationOptions,validateCardTaskReceipts} from '@nextspace/core/card-tasks.mjs'
 const copy=value=>structuredClone(value)
 function fixture(){
   const workspace=createPlannerWorkspace(),card={id:'card',source:'deck',kind:'card',title:'Launch film',body:'- [ ] **Collect** footage\n- [x] Record sound',collectionId:'board'}
@@ -57,6 +57,29 @@ test('Android continues from durable per-task checkpoints and leaves final link 
   assert.equal(result.state.workspace.relations.length,3)
 })
 
+test('Android acknowledges the local reservation before a blocked cloud sync and resumes the same request',async()=>{
+  const f=fixture(),entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',title:'Write brief',tags:['Review']})
+  const {syncWorkspace,saveWorkspace,createTask}=f.api
+  let acknowledge, rejectSync, attemptedOptions
+  const accepted=new Promise(resolve=>{acknowledge=resolve})
+  const blocked=new Promise((_,reject)=>{rejectSync=reject})
+  f.api.syncWorkspace=()=>blocked
+  f.api.saveWorkspace=async(...args)=>{attemptedOptions=args[3];return saveWorkspace(...args)}
+  const saving=createCardTasks({api:f.api,cardId:'card',entries:[entry],deferLinkSync:true,onLocalReservation:acknowledge})
+  const local=await accepted
+  assert.deepEqual(attemptedOptions,{coalesceLaunch:true})
+  assert.equal(f.creates,0)
+  assert.deepEqual(pendingManualCardTaskEntries(local.workspace,'card'),[entry])
+  const failed=assert.rejects(saving,/Cloud unavailable/)
+  rejectSync(new Error('Cloud unavailable'))
+  await failed
+  f.api.syncWorkspace=syncWorkspace
+  f.api.createTask=async input=>{assert.equal(input.requestId,entry.receipt.requestId);assert.deepEqual(input.tags,['Review']);return createTask(input)}
+  await createCardTasks({api:f.api,cardId:'card',entries:pendingManualCardTaskEntries(f.state.workspace,'card'),deferLinkSync:true,onLocalReservation:()=>{}})
+  assert.equal(f.creates,1)
+  assert.deepEqual(pendingManualCardTaskEntries(f.state.workspace,'card'),[])
+})
+
 test('a timed-out later Android create preserves earlier links and retries the same native request',async()=>{
   const f=fixture(),entries=[]
   for(let index=0;index<3;index++)entries.push(await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',title:`Step ${index}`}))
@@ -85,6 +108,41 @@ test('editing a checklist task title preserves checklist identity and duplicate 
   assert.equal(entry.key,candidate.key);assert.equal(entry.receipt.checklist.text,candidate.text);assert.equal(entry.receipt.title,'Gather interview footage')
   await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
   assert.equal((await checklistTaskCandidates({...f.state,card:f.card}))[0].state,'existing')
+})
+
+test('saved checklist categories keep v1 receipts readable and survive retries without changing native work',async()=>{
+  const f=fixture(),candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0]
+  const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate,tags:[' Review ','Review','Film, edit']})
+  const {createTask}=f.api,calls=[]
+  f.api.createTask=async input=>{calls.push(copy(input));return createTask(input)}
+  f.lost=true
+  await assert.rejects(createCardTasks({api:f.api,cardId:'card',entries:[entry]}),/Response lost/)
+  const properties=f.state.workspace.properties.card
+  assert.ok(!Object.hasOwn(properties.cardTasks[entry.key],'tags'))
+  assert.deepEqual(Object.keys(properties.cardTasks[entry.key]).sort(),['checklist','collectionId','completed','description','requestId','title','version'])
+  assert.deepEqual(properties.cardTaskCategories[entry.key],['Review','Film, edit'])
+  assert.deepEqual(readCardTaskEntry(f.state.workspace,'card',entry.key),entry)
+  const changed={...entry,tags:['Different']}
+  await assert.rejects(createCardTasks({api:f.api,cardId:'card',entries:[changed]}),/changed on another device/)
+  const retry=await prepareCardTask({card:{...f.card,tags:['Parent changed']},workspace:f.state.workspace,collectionId:'tasks',candidate,tags:[]})
+  assert.deepEqual(retry,entry)
+  await createCardTasks({api:f.api,cardId:'card',entries:[retry]})
+  assert.equal(f.creates,1)
+  assert.deepEqual(calls.map(call=>call.tags),[[...entry.tags],[...entry.tags]])
+  assert.equal(calls[0].requestId,calls[1].requestId)
+  const recovered=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate,tags:['Another']})
+  await createCardTasks({api:f.api,cardId:'card',entries:[recovered]})
+  assert.equal(calls.length,2,'an existing task is never tagged again on retry')
+})
+
+test('workspace validates category companions against their saved receipt keys',async()=>{
+  const f=fixture(),entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',title:'New scene'})
+  f.state.workspace.properties.card={cardTasks:{[entry.key]:entry.receipt},cardTaskCategories:{[entry.key]:[]}}
+  assert.doesNotThrow(()=>validateWorkspace(f.state.workspace))
+  f.state.workspace.properties.card.cardTaskCategories[entry.key]=[' Review ']
+  assert.throws(()=>validateWorkspace(f.state.workspace),/Invalid saved card task categories/)
+  f.state.workspace.properties.card.cardTaskCategories={[`manual-${crypto.randomUUID()}`]:['Review']}
+  assert.throws(()=>validateWorkspace(f.state.workspace),/require a saved task receipt/)
 })
 test('identical rows are separate; ambiguous matching linked tasks are never guessed',async()=>{
   const f=fixture();f.card.body='- [ ] Collect footage\n- [ ] Collect footage'
@@ -135,7 +193,8 @@ test('account switch fences creation and receipt survives canonical card ID rema
 test('a single linked task is reused without changing completion; missing receipts never recreate',async()=>{
   const f=fixture();f.state.records.push({id:'t',kind:'task',source:'tasks',title:'Collect footage',completed:true});f.state.workspace.identities.push({id:'t',source:'tasks',key:'tasks:t'});f.state.workspace.relations.push({id:'r',type:'depends_on',fromId:'card',toId:'t'})
   let candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0];assert.equal(candidate.state,'existing')
-  const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate});await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
+  const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate,tags:['Do not assign']});await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
+  assert.ok(!f.state.workspace.properties.card.cardTaskCategories)
   assert.equal(f.creates,0);assert.equal(f.state.records[1].completed,true)
   f.state.records.pop();candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0];assert.equal(candidate.state,'unavailable')
   await assert.rejects(prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate}),/not loaded/)

@@ -8,4 +8,4 @@ const nativeConnection=Boolean(window.workspaceApi)||missingBridge
 const api:WorkspaceApi=window.workspaceApi||(missingBridge
   ?new Proxy({} as WorkspaceApi,{get:()=>async()=>{throw new Error('The desktop connection bridge did not load. Your saved account is unchanged. Close and reopen NextGlance.')}})
   :createBrowserApi())
-mountNextspace(api,'#app',{nativeConnection,appVersion})
+mountNextspace(api,'#app',{nativeConnection,appVersion,deckDescriptionBaseline:Boolean(window.workspaceApi),subscribe:window.workspaceApi?.subscribe})

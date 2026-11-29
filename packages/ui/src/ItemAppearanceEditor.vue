@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {taskCategoryOptions} from '@nextspace/core/known-tags.mjs'
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {Check, ChevronDown, LoaderCircle, Plus, Search, Tag, X} from 'lucide-vue-next'
 import type {Collection, RecordTag, Workspace, WorkspaceRecord} from '@nextspace/contracts'
@@ -7,7 +8,7 @@ import {normalizeColor, recordTags, tagColorKey} from '@nextspace/core/record-pr
 type AppearancePatch = {color?:string;tags?:string[];tagIds?:string[]}
 type TagColorChange = {title:string;color:string}
 const props = defineProps<{
-  record:WorkspaceRecord;collection?:Collection;records?:WorkspaceRecord[];workspace?:Workspace
+  record:WorkspaceRecord;collection?:Collection;records?:WorkspaceRecord[];collections?:Collection[];workspace?:Workspace
   busy?:boolean;disabled?:boolean;error?:string;sourceColor?:string
   saveChanges?:(patch:AppearancePatch)=>Promise<boolean>
   saveTagColors?:(changes:TagColorChange[])=>Promise<boolean>
@@ -38,6 +39,7 @@ const nativeLabels = computed(() => {
 })
 const tagOptions = computed<RecordTag[]>(() => {
   if (props.record.source === 'deck') return nativeLabels.value
+  if(props.record.source==='tasks')return taskCategoryOptions(props.records||[],props.collections||[],[...(props.record.tags||[]),...tags.value])
   const names = new Set([...(props.record.tags || []),...tags.value])
   for (const record of props.records || []) if(record.source === props.record.source && record.collectionId === props.record.collectionId) for(const name of record.tags || [])names.add(name)
   return [...names].sort((a,b) => a.localeCompare(b)).map(title => ({id:title,title}))

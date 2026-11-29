@@ -1,17 +1,72 @@
-import {createPerformanceDiagnostics} from '@nextspace/core/performance-diagnostics.mjs'
+import {createPerformanceDiagnostics, diagnosticDurationMs} from '@nextspace/core/performance-diagnostics.mjs'
 import {createPublicState} from './publication.mjs'
+import {createDiagnosticCheckpoint} from '../diagnostic-checkpoint.mjs'
 import {COMMANDS,EFFECTS,USER_ACTION_COMMANDS,WORKER_PROTOCOL,checkedCall,checkedFileEffect,checkedExternalUrl,createRpc,fail,wireError} from './protocol.mjs'
 
 /** UI adapter: bounded platform effects, public state and a diagnostic mirror. */
-export function createWorkerApi({createWorker,effects,isNative,hostAvailable=true,appVersion='Development',hint,timeZone='UTC',locale='en',saveDiagnostics,copyDiagnostics,onDiagnosticsChange=()=>{},now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin,timers=globalThis,sessionId=()=>crypto.randomUUID()}){
+export function createWorkerApi({createWorker,effects,isNative,hostAvailable=true,appVersion='Development',hint,timeZone='UTC',locale='en',saveDiagnostics,copyDiagnostics,diagnosticStorage,onDiagnosticsChange=()=>{},now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin,wallNow=Date.now,timers=globalThis,sessionId=()=>crypto.randomUUID()}){
   let ownerEpoch=Date.now(),worker,rpc,session,failed,disposed=false,startPending,readyControl,diagnosticGeneration=0,recordingOrigin=0
   let states=createPublicState(),fallback,sync,publishTimer,pendingPublish,durationTimer
   const listeners=new Set(),syncListeners=new Set(),fileQueues=new Map()
-  const diagnostics=createPerformanceDiagnostics({now,platform:isNative?'android':'preview',appVersion,canSaveFile:typeof saveDiagnostics==='function'})
+  const platform=isNative?'android':'preview'
+  const diagnostics=createPerformanceDiagnostics({now,wallNow,platform,appVersion,canSaveFile:typeof saveDiagnostics==='function'})
+  const storage=isNative?diagnosticStorage:undefined
+  let diagnosticIntent=0, loadingDiagnostic=Boolean(storage)
+  const earlyMilestones=[]
+  const checkpoint=storage?createDiagnosticCheckpoint({storage,timers,snapshot:()=>diagnostics.checkpoint(),onFailure:error=>diagnostics.record({kind:'cache',stage:'recording-checkpoint',success:false,code:error?.code||'CACHE_WRITE_FAILED'})}):undefined
+  const recordDiagnostic=(event, at)=>{
+    if (diagnostics.summary().recording) {
+      if (at===undefined) diagnostics.record(event)
+      else diagnostics.recordAt(event,at-recordingOrigin)
+      checkpoint?.dirty()
+    }
+  }
+  const bootMilestone=event=>{
+    if(diagnostics.summary().recording)recordDiagnostic(event)
+    else if(loadingDiagnostic&&earlyMilestones.length<8)earlyMilestones.push({event,at:timeOrigin()+now()})
+  }
   const send=value=>worker?.postMessage({...value,session,version:WORKER_PROTOCOL})
   const diagnosticControl=()=>send({type:'diagnostic-control',generation:++diagnosticGeneration,recording:diagnostics.summary().recording})
   const diagnosticChange=()=>{try{onDiagnosticsChange()}catch{}}
-  const stopDiagnostics=(reason='manual')=>{const result=diagnostics.stop(reason);if(durationTimer!==undefined)timers.clearTimeout(durationTimer);durationTimer=undefined;diagnosticControl();diagnosticChange();return result}
+  const stopDiagnostics=(reason='manual')=>{
+    const previous=diagnostics.summary(),result=diagnostics.stop(reason)
+    ++diagnosticIntent
+    if(durationTimer!==undefined)timers.clearTimeout(durationTimer)
+    durationTimer=undefined
+    if(previous.recording||previous.eventCount||previous.stopReason)checkpoint?.save()
+    diagnosticControl();diagnosticChange();return result
+  }
+  const armDuration = elapsed => {
+    if(durationTimer!==undefined)timers.clearTimeout(durationTimer)
+    durationTimer=timers.setTimeout(()=>stopDiagnostics('duration'),Math.max(1,diagnosticDurationMs(platform)-elapsed))
+    durationTimer?.unref?.()
+  }
+  function clearDiagnostics(){
+    ++diagnosticIntent
+    if(durationTimer!==undefined)timers.clearTimeout(durationTimer)
+    durationTimer=undefined
+    const result=diagnostics.clear()
+    checkpoint?.clear();diagnosticControl();diagnosticChange();return result
+  }
+  async function restoreDiagnostics(){
+    if(!storage)return
+    const intent=diagnosticIntent,start=now()
+    try {
+      const saved=await storage.load()
+      if(disposed||diagnosticIntent!==intent||typeof saved?.report!=='string')return
+      const summary=diagnostics.restore(saved.report,saved.gapMs)
+      if(summary.recording){
+        recordingOrigin=timeOrigin()+now()-summary.elapsedMs
+        if(saved.processRestart)recordDiagnostic({kind:'restore',stage:'process-restart',success:true})
+        if(Number.isFinite(saved.activityCreateMs)&&saved.activityCreateMs>=0)recordDiagnostic({kind:'restore',stage:'activity-start',durationMs:saved.activityCreateMs,success:true})
+        for(const {event,at} of earlyMilestones)recordDiagnostic(event,at)
+        recordDiagnostic({kind:'restore',stage:'bridge-ready',durationMs:now()-start,success:true})
+        armDuration(summary.elapsedMs);checkpoint.save()
+      }else if(summary.stopReason==='duration')checkpoint.save()
+      diagnosticControl();diagnosticChange()
+    }catch{ /* A damaged optional checkpoint must not delay planner startup. */ }
+    finally{loadingDiagnostic=false;earlyMilestones.length=0}
+  }
   function publish(){
     pendingPublish=true
     if(publishTimer!==undefined)return
@@ -27,9 +82,15 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     }
     return value
   }
-  function crash(error){if(disposed||failed)return;failed=wireError(error);rpc?.close(fail(failed.message,failed.code));worker?.terminate();stopDiagnostics('background');publish()}
+  function crash(error){
+    if(disposed||failed)return
+    failed=wireError(error);rpc?.close(fail(failed.message,failed.code));worker?.terminate()
+    if(storage){bootMilestone({kind:'restore',stage:'worker-crash',success:false,code:failed.code});if(diagnostics.summary().recording)checkpoint.save()}
+    else stopDiagnostics('background')
+    publish()
+  }
   const decode=value=>{
-    if(value?.$nextglanceState){const state=snapshot();if(!state||value.$nextglanceState>states.sequence)throw fail('The background state has not arrived.','STATE_GAP');return {...state,...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{})}}
+    if(value?.$nextglanceState){const state=snapshot();if(!state||value.$nextglanceState>states.sequence)throw fail('The background state has not arrived.','STATE_GAP');return {...state,...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}}
     if(value&&typeof value==='object'&&value.state?.$nextglanceState)return {...value,state:decode(value.state)}
     return value
   }
@@ -54,7 +115,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     fallback=snapshot();failed=undefined;session=sessionId();ownerEpoch=Math.max(Date.now(),ownerEpoch+1);states=createPublicState();sync=undefined
     let resolveReady,rejectReady
     const ready=readyControl=new Promise((resolve,reject)=>{resolveReady=resolve;rejectReady=reject})
-    const activeSession=session
+    const activeSession=session,workerStarted=now()
     const timeout=timers.setTimeout(()=>{rejectReady(fail('The background data service did not start. Retry refresh.','TIMEOUT'));crash(fail('The background data service did not start.','TIMEOUT'))},15000);timeout?.unref?.()
     rpc=createRpc({send:value=>worker.postMessage(value),session,methods:COMMANDS,userActions:USER_ACTION_COMMANDS,timers})
     try{worker=createWorker()}catch(error){timers.clearTimeout(timeout);rejectReady(error);crash(error)}
@@ -64,7 +125,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       const message=event.data
       if(disposed||failed||session!==activeSession||message?.session!==session||message.version!==WORKER_PROTOCOL)return
       if(rpc.receive(message))return
-      if(message.type==='ready'){timers.clearTimeout(timeout);diagnostics.record({kind:'restore',stage:'worker-ready',success:true});resolveReady();diagnosticControl();return}
+      if(message.type==='ready'){timers.clearTimeout(timeout);bootMilestone({kind:'restore',stage:'worker-ready',durationMs:now()-workerStarted,success:true});resolveReady();diagnosticControl();return}
       if(message.type==='fatal'){rejectReady(fail(message.error?.message||'Background service failed.'));crash(message.error);return}
       if(message.type==='state'){
         try{if(states.apply(message)){fallback=undefined;sync=states.peek()?.deviceSync;publish()}send({type:'ack',seq:message.seq})}catch{send({type:'resnapshot'})}return
@@ -72,25 +133,32 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       if(message.type==='sync'){sync=message.value;for(const listener of syncListeners){try{listener(structuredClone(sync))}catch{}}return}
       if(message.type==='diagnostic-batch'){
         if(message.generation===diagnosticGeneration&&diagnostics.summary().recording&&Array.isArray(message.events)&&message.events.length<=64){
-          for(const entry of message.events)if(entry&&Number.isFinite(entry.at))diagnostics.recordAt(entry.event,entry.at-recordingOrigin)
-          if(Number.isSafeInteger(message.dropped)&&message.dropped>=0&&message.dropped<=5000)diagnostics.recordDropped(message.dropped)
+          for(const entry of message.events)if(entry&&Number.isFinite(entry.at))recordDiagnostic(entry.event,entry.at)
+          if(Number.isSafeInteger(message.dropped)&&message.dropped>0&&message.dropped<=5000){diagnostics.recordDropped(message.dropped);checkpoint?.dirty()}
         }
         send({type:'diagnostic-ack',generation:message.generation,seq:message.seq});return
       }
       if(message.type==='diagnostic'&&message.generation===diagnosticGeneration&&diagnostics.summary().recording){
-        diagnostics.recordAt(message.event,message.at-recordingOrigin);return
+        if(Number.isFinite(message.at))recordDiagnostic(message.event,message.at);return
       }
       if(message.type==='diagnostic-stop'&&message.generation===diagnosticGeneration){stopDiagnostics(message.reason);return}
-      if(message.type==='diagnostic-clear'&&message.generation===diagnosticGeneration){diagnostics.clear();if(durationTimer!==undefined)timers.clearTimeout(durationTimer);durationTimer=undefined;diagnosticControl();diagnosticChange();return}
+      if(message.type==='diagnostic-clear'&&message.generation===diagnosticGeneration){clearDiagnostics();return}
       if(message.type==='call')void(async()=>{
+        let queueEvidence, requestGeneration
         try{
           checkedCall(message,session,EFFECTS)
           if(message.method==='browser.open')checkedExternalUrl(message.args[0])
           const operation=effects[message.method]
           if(typeof operation!=='function')throw fail('This platform operation is unavailable.','UNAVAILABLE')
-          const value=message.method==='native.cacheFile'?await operation({...message.args[0],owner:activeSession,ownerEpoch}):message.method.startsWith('files.')?await fileEffect(message,activeSession):await operation(...message.args)
+          queueEvidence=isNative&&message.method==='native.request'&&diagnostics.summary().recording
+          requestGeneration=diagnosticGeneration
+          const value=message.method==='native.cacheFile'?await operation({...message.args[0],owner:activeSession,ownerEpoch}):message.method.startsWith('files.')?await fileEffect(message,activeSession):queueEvidence?await operation({...message.args[0],diagnostic:true}):await operation(...message.args)
+          if(queueEvidence&&!disposed&&!failed&&activeSession===session&&requestGeneration===diagnosticGeneration&&Number.isFinite(value?.queueDurationMs))recordDiagnostic({kind:'request',stage:'request-queue',method:message.args[0]?.method,durationMs:value.queueDurationMs,success:true})
           if(session===activeSession&&!disposed&&!failed)send({type:'result',id:message.id,value})
-        }catch(error){if(session===activeSession&&!disposed&&!failed)send({type:'result',id:message.id,error:wireError(error)})}
+        }catch(error){
+          if(queueEvidence&&!disposed&&!failed&&activeSession===session&&requestGeneration===diagnosticGeneration&&error?.data?.queueFull===true)recordDiagnostic({kind:'request',stage:'request-queue',method:message.args[0]?.method,durationMs:error.data.queueDurationMs,code:'LIMIT',success:false})
+          if(session===activeSession&&!disposed&&!failed)send({type:'result',id:message.id,error:wireError(error)})
+        }
       })()
     })
     if(!failed)send({type:'init',isNative,hostAvailable,appVersion,hint,timeZone,locale})
@@ -107,16 +175,21 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     else await start()
     return decode(await rpc.call(method,...args))
   }
-  const api={...Object.fromEntries(COMMANDS.map(method=>[method,(...args)=>call(method,...args)])),isNative,canAuthenticate:hostAvailable,
+  const api={...Object.fromEntries(COMMANDS.filter(method=>!['chooseDeckAttachment','finishDeckAttachment'].includes(method)).map(method=>[method,(...args)=>call(method,...args)])),isNative,canAuthenticate:hostAvailable,
+    async uploadDeckAttachment(input){
+      const picked=await call('chooseDeckAttachment',input)
+      return picked.cancelled?picked:call('finishDeckAttachment',input)
+    },
     getState:async()=>{if(failed&&snapshot())return snapshot();await start();return snapshot()},
     subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
-    startDiagnostics(){recordingOrigin=timeOrigin()+now();const result=diagnostics.start();if(durationTimer!==undefined)timers.clearTimeout(durationTimer);durationTimer=timers.setTimeout(()=>stopDiagnostics('duration'),600000);durationTimer?.unref?.();diagnosticControl();diagnosticChange();return result},
-    stopDiagnostics:()=>stopDiagnostics(),clearDiagnostics(){stopDiagnostics();const result=diagnostics.clear();diagnosticControl();diagnosticChange();return result},getDiagnostics:()=>diagnostics.summary(),readDiagnostics:()=>diagnostics.read(),recordDiagnostic:event=>diagnostics.record(event),
+    startDiagnostics(){++diagnosticIntent;recordingOrigin=timeOrigin()+now();const result=diagnostics.start();armDuration(0);checkpoint?.save();diagnosticControl();diagnosticChange();return result},
+    stopDiagnostics:()=>stopDiagnostics(),clearDiagnostics,getDiagnostics:()=>diagnostics.summary(),readDiagnostics:()=>diagnostics.read(),getDiagnosticHistory:()=>diagnostics.recentFailures(),recordDiagnostic,
     saveDiagnostics:async()=>saveDiagnostics?saveDiagnostics(diagnostics.read()):{saved:false},copyDiagnostics:async()=>copyDiagnostics?copyDiagnostics(diagnostics.read()):{copied:false},
-    dispose(){if(disposed)return;send({type:'dispose'});stopDiagnostics('background');disposed=true;rpc?.close();worker?.terminate();if(publishTimer!==undefined)timers.clearTimeout(publishTimer);listeners.clear();syncListeners.clear()},
+    dispose(){if(disposed)return;send({type:'dispose'});if(storage){if(diagnostics.summary().recording)checkpoint.save();if(durationTimer!==undefined)timers.clearTimeout(durationTimer)}else stopDiagnostics('background');disposed=true;rpc?.close();worker?.terminate();if(publishTimer!==undefined)timers.clearTimeout(publishTimer);listeners.clear();syncListeners.clear()},
   }
   const setActive=api.setAppActive
-  api.setAppActive=async active=>{try{return await setActive(active)}finally{if(active===false&&diagnostics.summary().recording)stopDiagnostics('background')}}
+  api.setAppActive=async active=>{try{return await setActive(active)}finally{if(active===false&&diagnostics.summary().recording){if(storage)checkpoint.save();else if(!isNative)stopDiagnostics('background')}}}
+  void restoreDiagnostics()
   void start()
   return api
 }

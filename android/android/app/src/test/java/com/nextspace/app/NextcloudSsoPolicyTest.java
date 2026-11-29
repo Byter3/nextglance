@@ -8,6 +8,22 @@ import java.util.Map;
 
 /** No live account: verify the native boundary independently of the JavaScript transport. */
 public class NextcloudSsoPolicyTest {
+    @Test public void anAdmittedEditOutlivesActivityStopButNeverAnAccountChange() throws Exception {
+        NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, null, 11, false);
+        NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, null, 11, true);
+        assertEquals("The selected Nextcloud account or authorization changed.", assertThrows(Exception.class,
+                () -> NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 4, null, 11, true)).getMessage());
+        assertThrows(Exception.class, () -> NextcloudSsoPlugin.checkedRequestSession("fixture", "other", 3, 3, null, 11, true));
+    }
+
+    @Test public void oldAutomaticReadsCannotSurviveActivityStopOrRestart() throws Exception {
+        NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, 10L, 10, true);
+        assertEquals("The automatic source request was paused in the background.", assertThrows(Exception.class,
+                () -> NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, 10L, 11, false)).getMessage());
+        assertThrows(Exception.class, () -> NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, 10L, 11, true));
+        NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, 11L, 11, true);
+    }
+
     @Test public void boundedDeltaReportsRemainDirectOnlyAndPreferencesWritesStayConditional() throws Exception {
         String target=base+"/remote.php/dav/calendars/user/personal/";
         var headers=Map.of("Content-Type",List.of("application/xml"));

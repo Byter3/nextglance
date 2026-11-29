@@ -2,12 +2,14 @@ package com.nextspace.app;
 
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import java.io.InterruptedIOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import javax.net.ssl.SSLException;
 
 /** Pure authorization state machine. Network, protected storage, clock and IDs are host ports. */
 final class NativeLoginFlow {
@@ -48,14 +50,19 @@ final class NativeLoginFlow {
         final long started;
         synchronized (this) { invalidate(); started = epoch; }
         String server = normalizeServer(rawServer);
-        if (expectedAccount != null && (!server.equals(normalizeServer(expectedAccount.serverUrl())) || !sameIdentity(expectedAccount, store.current()))) throw changedAccount();
-        store.checkAvailable();
-        JsonObject json = document(network.request(server, server + "/index.php/login/v2", "POST", "", null));
+        if (expectedAccount != null && (!server.equals(normalizeServer(expectedAccount.serverUrl())) || !sameIdentity(expectedAccount, currentAccount()))) throw changedAccount();
+        try { store.checkAvailable(); }
+        catch (Exception failure) { throw storageFailure(); }
+        JsonObject json = document(request(server, server + "/index.php/login/v2", "POST", "", null));
         String login = text(json, "login", 16384);
         JsonObject poll = json.has("poll") && json.get("poll").isJsonObject() ? json.getAsJsonObject("poll") : new JsonObject();
         String endpoint = text(poll, "endpoint", 16384), token = text(poll, "token", 16384);
-        NativeRequestPolicy.checkedTarget(server, login);
-        NativeRequestPolicy.checkedTarget(server, endpoint);
+        try {
+            NativeRequestPolicy.checkedTarget(server, login);
+            NativeRequestPolicy.checkedTarget(server, endpoint);
+        } catch (Exception unsafe) {
+            throw new Failure("SECURITY", "Nextcloud returned an unsafe browser authorization address. Verify the server address and sign in again.");
+        }
         synchronized (this) {
             if (started != epoch || Thread.currentThread().isInterrupted()) throw cancelled();
             String id = ids.get();
@@ -76,35 +83,38 @@ final class NativeLoginFlow {
             Credential candidate;
             synchronized (this) { current(id); candidate = pendingCredential; }
             if (candidate == null) {
-                Reply reply = network.request(selected.server, selected.endpoint, "POST", "token=" + URLEncoder.encode(selected.token, "UTF-8"), null);
-                synchronized (this) { current(id); }
-                if (reply.status == 404) return new Polled(true, null);
-                try {
-                    JsonObject json = document(reply);
-                    String returnedServer = normalizeServer(text(json, "server", 4096));
-                    if (!returnedServer.equals(selected.server)) throw new Failure("SECURITY", "Nextcloud returned a different server address. Use its final address and try again.");
-                    String loginName = text(json, "loginName", 512), password = text(json, "appPassword", 4096);
-                    if (loginName.contains(":")) throw new Failure("FORMAT", "Nextcloud returned an invalid account name.");
-                    candidate = new Credential(new Account("candidate", returnedServer, loginName), loginName, password);
-                    synchronized (this) { current(id); pendingCredential = candidate; }
-                } catch (Exception error) {
-                    // A successful poll is single-use. Malformed credentials cannot
-                    // turn into endless pending responses on a consumed endpoint.
-                    if (reply.status >= 200 && reply.status <= 299) synchronized (this) { if (flow == selected) invalidate(); }
-                    throw error;
+                Reply reply = request(selected.server, selected.endpoint, "POST", "token=" + URLEncoder.encode(selected.token, "UTF-8"), null);
+                if (reply.status == 404) {
+                    synchronized (this) { current(id); }
+                    return new Polled(true, null);
                 }
+                JsonObject json = document(reply);
+                String rawServer = text(json, "server", 4096);
+                String returnedServer;
+                try { returnedServer = normalizeServer(rawServer); }
+                catch (Exception unsafe) { throw new Failure("SECURITY", "Nextcloud returned an unsafe server address. Check the server address and sign in again."); }
+                if (!returnedServer.equals(selected.server)) throw new Failure("SECURITY", "Nextcloud returned a different server address. Use its final address and try again.");
+                String loginName = text(json, "loginName", 512), password = text(json, "appPassword", 4096);
+                if (loginName.contains(":")) throw new Failure("FORMAT", "Nextcloud returned an invalid account name.");
+                candidate = new Credential(new Account("candidate", returnedServer, loginName), loginName, password);
+                // The successful poll is single-use. Keep a validated reply from this flow
+                // even if the caller stopped waiting between receipt and identity verification.
+                synchronized (this) { activeFlow(id); pendingCredential = candidate; current(id); }
             }
             String server = candidate.account.serverUrl;
-            JsonObject userDocument = document(network.request(server, server + "/ocs/v2.php/cloud/user?format=json", "GET", null, candidate));
+            JsonObject userDocument = document(request(server, server + "/ocs/v2.php/cloud/user?format=json", "GET", null, candidate));
             JsonObject ocs = object(userDocument, "ocs"), meta = object(ocs, "meta");
-            int status = meta.has("statuscode") ? meta.get("statuscode").getAsInt() : 0;
-            if (status != 100 && status != 200) throw new Failure("AUTH", "Nextcloud could not verify the authorized account.");
+            var rawStatus = meta.get("statuscode");
+            if (rawStatus == null || !rawStatus.isJsonPrimitive() || !rawStatus.getAsString().matches("[0-9]{3}"))
+                throw new Failure("FORMAT", "Nextcloud returned invalid account verification information.");
+            String status = rawStatus.getAsString();
+            if (!status.equals("100") && !status.equals("200")) throw new Failure("AUTH", "Nextcloud could not verify the authorized account.");
             String canonical = text(object(ocs, "data"), "id", 512);
             synchronized (this) {
                 current(id);
                 Account previous;
                 if (selected.expectedAccount != null) {
-                    previous = store.current();
+                    previous = currentAccount();
                     if (!sameIdentity(selected.expectedAccount, previous)) { invalidate(); throw changedAccount(); }
                     if (!canonical.equals(selected.expectedAccount.username())) {
                         invalidate();
@@ -116,12 +126,43 @@ final class NativeLoginFlow {
                 String name = previous != null && server.equals(normalizeServer(previous.serverUrl)) && canonical.equals(previous.username)
                         ? previous.name : "nextspace-direct:" + digest(server + '\0' + canonical);
                 Account account = new Account(name, server, canonical);
-                store.commit(new Credential(account, candidate.loginName, candidate.appPassword));
+                var credential = new Credential(account, candidate.loginName, candidate.appPassword);
+                try { store.commit(credential); }
+                catch (Exception failure) { throw storageFailure(); }
                 // Commit and cancellation serialize: cancellation can report, never undo, a committed result.
                 committedFlow = id; committedAccount = account; flow = null; pendingCredential = null;
                 return new Polled(false, account);
             }
+        } catch (Failure failure) {
+            if (!java.util.Set.of("NETWORK", "TIMEOUT", "CANCELLED").contains(failure.code))
+                synchronized (this) { if (flow == selected) invalidate(); }
+            throw failure;
         } finally { synchronized (this) { if (selected.epoch == epoch) polling = false; } }
+    }
+
+    private Reply request(String base, String target, String method, String body, Credential credential) throws Failure {
+        try { return network.request(base, target, method, body, credential); }
+        catch (Failure safe) { throw safe; }
+        catch (SSLException invalidConnection) {
+            throw new Failure("SECURITY", "A secure connection to Nextcloud could not be established. Check the server certificate and sign in again.");
+        }
+        catch (InterruptedIOException timeout) {
+            if (Thread.currentThread().isInterrupted()) throw cancelled();
+            throw new Failure("TIMEOUT", "Nextcloud did not finish checking browser authorization in time.");
+        }
+        catch (Exception failure) {
+            if (Thread.currentThread().isInterrupted()) throw cancelled();
+            throw new Failure("NETWORK", "The direct connection could not reach Nextcloud to complete browser authorization. Check connectivity and try again.");
+        }
+    }
+
+    private Account currentAccount() throws Failure {
+        try { return store.current(); }
+        catch (Exception failure) { throw storageFailure(); }
+    }
+
+    private static Failure storageFailure() {
+        return new Failure("STORAGE", "NextGlance could not save browser authorization securely. Your previous connection is preserved.");
     }
     synchronized Account cancel(String id) {
         if (committedFlow != null && (id == null || committedFlow.equals(id))) return committedAccount;
@@ -131,6 +172,9 @@ final class NativeLoginFlow {
     synchronized void invalidate() { epoch++; flow = null; polling = false; committedFlow = null; committedAccount = null; pendingCredential = null; }
     private Flow current(String id) throws Failure {
         if (Thread.currentThread().isInterrupted()) throw cancelled();
+        return activeFlow(id);
+    }
+    private Flow activeFlow(String id) throws Failure {
         if (flow == null || id == null || !flow.id.equals(id) || flow.epoch != epoch) throw cancelled();
         if (clock.getAsLong() >= flow.deadline) { invalidate(); throw new Failure("EXPIRED", "Authorization expired. Start sign-in again."); }
         return flow;
@@ -158,7 +202,9 @@ final class NativeLoginFlow {
     }
     static JsonObject document(Reply reply) throws Failure {
         if (reply.status == 401 || reply.status == 403) throw new Failure("AUTH", "Nextcloud authorization was denied. Start sign-in again.");
-        if (reply.status < 200 || reply.status > 299) throw new Failure("NETWORK", "Nextcloud could not complete authorization. Check the server address and retry.");
+        if (reply.status == 408) throw new Failure("TIMEOUT", "Nextcloud did not finish checking browser authorization in time.");
+        if (reply.status == 429 || reply.status >= 500) throw new Failure("NETWORK", "Nextcloud could not complete browser authorization right now. Try the check again shortly.");
+        if (reply.status < 200 || reply.status > 299) throw new Failure("FORMAT", "Nextcloud did not accept the browser authorization request. Check the server address and sign in again.");
         try { return JsonParser.parseString(reply.body).getAsJsonObject(); }
         catch (RuntimeException error) { throw new Failure("FORMAT", "Nextcloud returned an invalid authorization response."); }
     }

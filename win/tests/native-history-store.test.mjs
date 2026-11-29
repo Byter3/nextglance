@@ -18,6 +18,16 @@ function remote(){let value=null,version=0;const writes=[];return {writes,readWo
 async function publish(store,records){let verified=[];await refreshNativeSources({store,client:{primeFileMetadata:()=>{},readAll:async()=>sourceCache(records)},session:new SourceHistorySession(),current:()=>true,selected:['tasks','calendar'],sources:['tasks','calendar'],onVerified:successful=>verified=[...successful]});return verified}
 function paddedWorkspace(workspace,remaining){const next=clone(workspace);for(let i=0;i<41;i++)next.properties[`saved-${i}`]={note:'x'.repeat(200000)};next.properties.padding={note:''};next.properties.padding.note='x'.repeat(8*1024*1024-remaining-Buffer.byteLength(JSON.stringify(next)));return validateWorkspace(next)}
 
+test('Windows can await durable source and planner commits without copying the private cache result',async t=>{
+  const {store,dataDir,initialState}=await fixture(t),cloud=remote()
+  assert.equal(await store.updateCache(sourceCache([sourceRecord('saved')]),{returnSnapshot:false}),undefined)
+  assert.equal(await store.syncWith(cloud,{returnSnapshot:false}),undefined)
+  const restored=await WorkspaceStore.open({dataDir,scope,initialState})
+  assert.equal(restored.snapshot().cache.records[0].title,'Fictional saved')
+  assert.equal(restored.snapshot().sync.status,'synced');assert.equal(cloud.writes.length,1)
+  assert.equal((await restored.syncWith(cloud)).cache.records.length,1)
+})
+
 test('ten thousand real native occurrences publish without metadata growth or another planner upload',async t=>{
   const {store,dataDir,initialState}=await fixture(t),cloud=remote();await store.syncWith(cloud)
   const before=store.snapshot(),client=new NextcloudClient({serverUrl,username:'fixture',appPassword:'fixture-only'}),href=serverUrl+'/remote.php/dav/calendars/fixture/8bd62f5c-aaad-4c85-b5a8-ef37c989f09e/'

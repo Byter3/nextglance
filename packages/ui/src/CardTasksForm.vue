@@ -1,23 +1,31 @@
 <script setup lang="ts">
 import {computed,onMounted,ref,toRaw,watch} from 'vue'
 import type {Collection,Relation,Workspace,WorkspaceRecord} from '@nextspace/contracts'
-import {checklistTaskCandidates,prepareCardTask} from '@nextspace/core/card-tasks.mjs'
+import {checklistTaskCandidates,pendingManualCardTaskEntries,prepareCardTask,readCardTaskEntry} from '@nextspace/core/card-tasks.mjs'
 import type {CardTaskEntry,ChecklistTaskCandidate} from '@nextspace/core/card-tasks.mjs'
 import {creationDateInputs,creationDatePayload,creationRangeFromInputs} from '@nextspace/core/creation-dates.mjs'
+import {inheritedCalDavTags} from '@nextspace/core/known-tags.mjs'
+import CreationTagsField from './CreationTagsField.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import SchedulingWeek from './SchedulingWeek.vue'
 const props=defineProps<{card:WorkspaceRecord;workspace:Workspace;records:WorkspaceRecord[];relations:Relation[];collections:Collection[];calendarCollections?:Collection[];destination:string;mode:'create'|'checklist';busy:boolean;error:string;progress?:string}>()
 const emit=defineEmits<{submit:[entries:CardTaskEntry[]];cancel:[];dirty:[value:boolean];link:[url:string]}>()
 const collectionId=ref(props.destination),title=ref(''),description=ref(''),dates=ref({...creationDateInputs(undefined,'task'),allDay:false})
+const initialTags=inheritedCalDavTags(props.card),tags=ref([...initialTags])
 const candidates=ref<ChecklistTaskCandidate[]>([]),chosen=ref<string[]>([]),loading=ref(props.mode==='checklist'),validation=ref(''),prepared=ref<CardTaskEntry[]>([])
 const editing=ref(props.mode==='create'),titles=ref<Record<string,string>>({}),visualDates=ref(false)
 const datePreview=computed(()=>creationRangeFromInputs('task',dates.value))
 const locked=computed(()=>props.busy||prepared.value.length>0)
 const validDestination=computed(()=>props.collections.some(c=>c.id===collectionId.value&&!c.readonly&&c.source==='tasks'))
 const selected=computed(()=>candidates.value.filter(row=>chosen.value.includes(row.key)))
-watch(()=>JSON.stringify([title.value,titles.value,description.value,dates.value,collectionId.value,chosen.value,prepared.value]),()=>emit('dirty',Boolean(title.value||description.value||dates.value.start||dates.value.end||chosen.value.length||prepared.value.length)))
+const savedEntry=(key:string)=>readCardTaskEntry(props.workspace,props.card.id,key)
+const pendingManual=computed(()=>props.mode==='create'?pendingManualCardTaskEntries(props.workspace,props.card.id):[])
+const hasNewTasks=computed(()=>props.mode==='create'||selected.value.some(row=>row.state==='new'&&!savedEntry(row.key)))
+const signature=()=>JSON.stringify([title.value,titles.value,description.value,dates.value,collectionId.value,chosen.value,prepared.value,tags.value])
+const initialDraft=signature()
+watch(signature,value=>emit('dirty',value!==initialDraft))
 onMounted(async()=>{if(props.mode!=='checklist')return;try{candidates.value=await checklistTaskCandidates({card:props.card,workspace:props.workspace,records:props.records,relations:props.relations})}catch(reason){validation.value=reason instanceof Error?reason.message:String(reason)}finally{loading.value=false}})
-function editSelection(){if(!selected.value.length)return;for(const row of selected.value)titles.value[row.key]??=row.title;editing.value=true;validation.value=''}
+function editSelection(){if(!selected.value.length)return;for(const row of selected.value)titles.value[row.key]??=savedEntry(row.key)?.receipt.title??row.title;editing.value=true;validation.value=''}
 function chooseSlot(slot:{start:string;end:string;allDay:boolean}){dates.value=creationDateInputs(slot,'task')}
 async function submit(){
   if(props.busy)return
@@ -27,11 +35,11 @@ async function submit(){
     if(!prepared.value.length){
       if(!validDestination.value)throw new Error('Choose a writable task list in this Space.')
       const payload=creationDatePayload('task',dates.value)
-      const base={card:props.card,workspace:toRaw(props.workspace),collectionId:collectionId.value,description:description.value,...payload}
+      const base={card:props.card,workspace:toRaw(props.workspace),collectionId:collectionId.value,description:description.value,...payload,...(tags.value.length||initialTags.length?{tags:[...tags.value]}:{})}
       prepared.value=props.mode==='checklist'?await Promise.all(selected.value.map(candidate=>prepareCardTask({...base,candidate,...(titles.value[candidate.key]!==candidate.title?{title:titles.value[candidate.key]}:{})}))):[await prepareCardTask({...base,title:title.value})]
       if(!prepared.value.length)throw new Error('Select checklist rows to create or reuse.')
     }
-    emit('dirty',true);emit('submit',prepared.value)
+    emit('dirty',true);emit('submit',toRaw(prepared.value))
   }catch(reason){validation.value=reason instanceof Error?reason.message:String(reason)}
 }
 </script>
@@ -40,6 +48,9 @@ async function submit(){
     <span class="eyebrow">TASKS FOR THIS CARD</span><h2>{{mode==='checklist'?'Tasks from checklist':'Create a linked task'}}</h2>
     <p class="task-context">{{card.title}}</p>
     <form @submit.prevent="submit">
+      <div v-if="pendingManual.length&&!prepared.length&&!busy" class="checklist-selection-actions" aria-label="Saved task requests">
+        <button v-for="request in pendingManual" :key="request.key" type="button" class="text-button" @click="prepared=[request];title=request.receipt.title">Resume {{request.receipt.title}}</button>
+      </div>
       <fieldset :disabled="locked">
         <label v-if="mode==='create'">Title<input v-model="title" aria-label="Task title" maxlength="500" required/></label>
         <label v-if="editing">Task list<select v-model="collectionId" aria-label="Task list" required><option value="" disabled>Choose a task list</option><option v-for="list in collections" :key="list.id" :value="list.id">{{list.title}}</option></select></label>
@@ -53,7 +64,17 @@ async function submit(){
           </div>
         </template>
         <template v-if="editing">
-          <div v-if="mode==='checklist'" class="selected-task-titles"><div class="task-selection-summary"><strong>{{selected.length}} selected</strong><button type="button" class="text-button" @click="editing=false">Change selection</button></div><label v-for="(row,index) in selected" :key="row.key">Task {{index+1}}<input v-model="titles[row.key]" :aria-label="'Task title '+(index+1)" :readonly="row.state==='existing'" maxlength="500" required/><small v-if="row.completed">Will be completed</small><small v-if="row.state==='existing'">Existing task · kept unchanged</small></label></div>
+          <div v-if="mode==='checklist'" class="selected-task-titles">
+            <div class="task-selection-summary"><strong>{{selected.length}} selected</strong><button type="button" class="text-button" @click="editing=false">Change selection</button></div>
+            <label v-for="(row,index) in selected" :key="row.key">
+              Task {{index+1}}
+              <input v-model="titles[row.key]" :aria-label="'Task title '+(index+1)" :readonly="row.state==='existing'||Boolean(savedEntry(row.key))" maxlength="500" required/>
+              <small v-if="row.completed">Will be completed</small>
+              <small v-if="row.state==='existing'">Existing task · kept unchanged</small>
+              <small v-else-if="savedEntry(row.key)">Saved tags · {{savedEntry(row.key)?.tags?.join(', ')||'None'}}</small>
+            </label>
+          </div>
+          <CreationTagsField v-if="hasNewTasks" v-model="tags" :records="records" :collections="calendarCollections||collections" :disabled="locked"/>
           <div class="form-two"><label>Start <small>optional</small><input v-model="dates.start" aria-label="Task start" :type="dates.allDay?'date':'datetime-local'"/></label><label>Due <small>optional</small><input v-model="dates.end" aria-label="Task due" :type="dates.allDay?'date':'datetime-local'"/></label></div>
           <div class="task-date-actions"><button type="button" class="text-button" :aria-expanded="visualDates" @click="visualDates=!visualDates">{{visualDates?'Hide date planner':'Choose dates visually'}}</button><button v-if="dates.start||dates.end" type="button" class="text-button" @click="dates={start:'',end:'',allDay:false}">Clear dates</button></div>
           <SchedulingWeek v-if="visualDates" draft-label="Task dates" :context-key="card.id+':tasks'" :records="records" :collections="calendarCollections||[]" :plans="workspace.plans" :calendar-colors="workspace.appearance.calendarColors" :start="datePreview?.start||''" :end="datePreview?.end||''" :all-day="datePreview?.allDay||false" :disabled="locked" @change="chooseSlot"/>
@@ -62,7 +83,7 @@ async function submit(){
         </template>
       </fieldset>
       <p v-if="editing" class="field-hint">The card waits for these tasks. Completing a task does not complete the card.</p>
-      <p v-if="prepared.length&&!busy" class="field-hint">This creation request is saved for retry with the same destination and dates, preventing duplicates.</p>
+      <p v-if="prepared.length&&!busy" class="field-hint">Retry uses the same destination, dates and tags to avoid duplicate tasks.</p>
       <p v-if="progress&&busy" role="status">{{progress}}</p><p v-if="validation||error" role="alert" class="inline-error">{{validation||error}}</p>
       <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||loading||!prepared.length&&(editing&&!validDestination||mode==='create'&&!title.trim()||mode==='checklist'&&!selected.length)">{{busy?'Saving…':prepared.length?'Retry saved request':!editing?'Continue':mode==='checklist'?'Create / link selected tasks':'Create task'}}</button></div>
     </form>

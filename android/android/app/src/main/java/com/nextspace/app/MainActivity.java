@@ -21,9 +21,12 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
+        long started = android.os.SystemClock.elapsedRealtime();
         registerPlugin(NextcloudSsoPlugin.class);
         registerPlugin(NativeWidgetPlugin.class);
+        registerPlugin(NativeSystemAppearancePlugin.class);
         super.onCreate(savedInstanceState);
+        NativeDiagnosticCheckpoint.activityCreated(android.os.SystemClock.elapsedRealtime() - started);
     }
 
     void chooseNextcloudAccount(AccountSelection callback) {

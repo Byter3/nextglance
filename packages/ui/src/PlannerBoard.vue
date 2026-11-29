@@ -17,7 +17,7 @@ import {useBoardWindow} from './useBoardWindow'
 import type {ScopeArrangement} from '@nextspace/contracts'
 
 const isWeekend=useIsWeekend()
-const props=withDefaults(defineProps<{records:WorkspaceRecord[];collections:Collection[];relations:Relation[];workflow:Record<string,string>;scopeId:string;selectedId?:string|null;username?:string;canCreateCard?:boolean;createCardReason?:string;canMoveNative?:boolean;canCompleteNative?:boolean;canMoveTasks?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;locked?:boolean;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>{id:string;title:string;color?:string}[];statusMapping?:StatusMapping;hasCustomMapping?:boolean;toolbarTarget?:string;arrangement?:ScopeArrangement;groupTasks?:boolean}>(),{hasCustomMapping:undefined,canCompleteNative:undefined})
+const props=withDefaults(defineProps<{records:WorkspaceRecord[];collections:Collection[];relations:Relation[];workflow:Record<string,string>;scopeId:string;selectedId?:string|null;username?:string;canCreateCard?:boolean;createCardReason?:string;canMoveNative?:boolean;canCompleteNative?:boolean;canMoveTasks?:boolean;canMoveSavedRecord?:(record:WorkspaceRecord, mode:'native'|'unified')=>boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;locked?:boolean;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>{id:string;title:string;color?:string}[];statusMapping?:StatusMapping;hasCustomMapping?:boolean;toolbarTarget?:string;arrangement?:ScopeArrangement;groupTasks?:boolean}>(),{hasCustomMapping:undefined,canCompleteNative:undefined})
 const emit=defineEmits<{open:[record:WorkspaceRecord];createCard:[boardId?:string];workflow:[id:string,column:'inbox'|'planned'|'doing'|'done'];move:[id:string,stackId:string];checklistEdit:[edit:{id:string;body:string}];configureStatuses:[];statusMove:[intent:StatusMoveIntent];reorder:[intent:{key:string;ids:string[]}];resetOrder:[];'update:groupTasks':[value:boolean]}>()
 const configuredMapping=computed(()=>props.hasCustomMapping??Boolean(props.statusMapping))
 const boardId=ref(configuredMapping.value?'__unified__':'')
@@ -104,7 +104,7 @@ function externalColumn(point:ListReorderPoint){
   const record=actions.value.find(item=>item.id===point.id),current=columns.value.find(column=>orderKey(column.id)===point.sourceGroup)
   if(!record||!current?.records.some(item=>item.id===point.id))return
   const target=visibleColumn(point)
-  if(target&&boardColumnDropAllowed({mode:orderMode(),currentColumnId:current.id,columnId:target.id,canMove:canMove(record),statusTargetCount:unified.value?statusMoveTargets(record,target.id,mapping.value,props.collections).length:0}))return target
+  if(target&&boardColumnDropAllowed({mode:orderMode(),currentColumnId:current.id,columnId:target.id,canMove:canMove(record),statusTargetCount:unified.value?moveTargets(record,target.id).length:0}))return target
 }
 function cardBodyTarget(target:EventTarget|null){return target instanceof Element&&!target.closest('.board-checklist,.board-card-controls select,.stack-expand,a,input,textarea,[contenteditable="true"],button:not(.board-card-main):not(.board-task-layer)')}
 function beginCard(event:PointerEvent,record:WorkspaceRecord,columnId:string){if(cardBodyTarget(event.target))reorder.begin(event,record.id,orderKey(columnId))}
@@ -124,7 +124,19 @@ watch(()=>boardId.value,()=>{reorder.cancel();expanded.value=new Set()})
 watch(()=>props.scopeId,()=>{boardId.value=configuredMapping.value?'__unified__':'';dragged.value=null;over.value='';closeStatusChoice()})
 watch(configuredMapping,(value,previous)=>{boardId.value=boardModeAfterMappingChange(boardId.value,previous,value)})
 watch(()=>boards.value.map(b=>b.id).join(','),()=>{if(boardId.value&&!planning.value&&!unified.value&&!boards.value.some(b=>b.id===boardId.value))boardId.value=configuredMapping.value?'__unified__':''})
-function canMove(record:WorkspaceRecord){return !props.locked&&(planning.value&&!isClosed(record)||Boolean(native.value&&props.canMoveNative&&!record.readonly&&board.value?.stacks?.length)||Boolean(unified.value&&!record.readonly&&(record.source==='deck'?props.canMoveNative&&(props.canCompleteNative??props.canMoveNative):record.source==='tasks'&&props.canMoveTasks)&&columns.value.some(column=>statusMoveTargets(record,column.id,mapping.value,props.collections).length)))}
+function moveTargets(record:WorkspaceRecord,columnId:string){
+  if(!props.canMoveSavedRecord?.(record,'unified'))return statusMoveTargets(record,columnId,mapping.value,props.collections)
+  const collections=props.collections.map(collection=>collection.id===record.collectionId&&collection.source===record.source?{...collection,readonly:false}:collection)
+  return statusMoveTargets({...record,readonly:false},columnId,mapping.value,collections)
+}
+function canMove(record:WorkspaceRecord){
+  if(planning.value)return !props.locked&&!isClosed(record)
+  const mode=native.value?'native':'unified',queued=props.canMoveSavedRecord?.(record,mode)
+  if(!queued&&(props.locked||record.readonly))return false
+  if(native.value)return Boolean((queued||props.canMoveNative)&&board.value?.stacks?.length)
+  const live=record.source==='deck'?props.canMoveNative&&(props.canCompleteNative??props.canMoveNative):record.source==='tasks'&&props.canMoveTasks
+  return Boolean(unified.value&&(queued||live)&&columns.value.some(column=>moveTargets(record,column.id).length))
+}
 function move(id:string,column:string){
   const record=actions.value.find(r=>r.id===id)
   if(!record||!canMove(record)||planning.value&&column==='cancelled')return
@@ -133,7 +145,7 @@ function move(id:string,column:string){
   else if(planning.value)emit('workflow',id,column as 'inbox'|'planned'|'doing'|'done')
   else if(unified.value){
     if(mappedColumnForRecord(record,mapping.value)===column)return
-    const targets=statusMoveTargets(record,column,mapping.value,props.collections)
+    const targets=moveTargets(record,column)
     if(!targets.length){moveNotice.value=`No writable status from ${record.collectionTitle||'this source'} maps to ${columns.value.find(item=>item.id===column)?.title||'this column'}. Map a status from this source first.`;return}
     if(targets.length===1){emitStatusMove(record.id,targets[0]!);return}
     returnFocus=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -144,10 +156,11 @@ function move(id:string,column:string){
 function emitStatusMove(id:string,target:StatusMoveTarget){const {key,title,...intent}=target;emit('statusMove',{id,...intent})}
 function moveSelect(event:Event,id:string,currentColumn:string){const select=event.target as HTMLSelectElement,target=select.value;select.value=currentColumn;move(id,target)}
 function closeStatusChoice(){pendingMove.value=null;chosenTarget.value='';void nextTick(()=>returnFocus?.isConnected&&returnFocus.focus())}
-function chooseStatus(){const pending=pendingMove.value,record=actions.value.find(item=>item.id===pending?.id);if(!pending||!record||props.locked)return;const target=statusMoveTargets(record,pending.columnId,mapping.value,props.collections).find(item=>item.key===chosenTarget.value);if(!target)return;emitStatusMove(record.id,target);closeStatusChoice()}
+function chooseStatus(){const pending=pendingMove.value,record=actions.value.find(item=>item.id===pending?.id);if(!pending||!record||!canMove(record))return;const target=moveTargets(record,pending.columnId).find(item=>item.key===chosenTarget.value);if(!target)return;emitStatusMove(record.id,target);closeStatusChoice()}
 function choiceKeyboard(event:KeyboardEvent){if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeStatusChoice()}if(event.key==='Tab'){const items=Array.from(document.querySelectorAll<HTMLElement>('.board-status-choice button:not(:disabled),.board-status-choice input:not(:disabled)'));const first=items[0],last=items.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}}}
 function nativeLabel(record:WorkspaceRecord){if(props.statusMapping)return unifiedStatus(record,props.statusMapping)?.title||'';if(record.completed)return 'Completed';if(record.kind==='task')return record.status==='CANCELLED'?'Cancelled':record.status==='IN-PROCESS'?'In progress':'To do';return props.collections.find(collection=>collection.id===record.collectionId)?.stacks?.find(stack=>stack.id===record.stackId)?.title||record.status||'Unknown stack'}
-function editChecklist(record:WorkspaceRecord,body:string){if(record.kind==='card'&&!record.readonly&&!props.locked&&props.canEditRecord?.(record))emit('checklistEdit',{id:record.id,body})}
+function canEditChecklist(record:WorkspaceRecord){return Boolean(record.kind==='card'&&props.canEditRecord?.(record)&&(record.localEdit||!record.readonly&&!props.locked))}
+function editChecklist(record:WorkspaceRecord,body:string){if(canEditChecklist(record))emit('checklistEdit',{id:record.id,body})}
 function assigneeLabel(record:WorkspaceRecord){if(!record.assignmentKnown)return 'Assignment unknown';if(!record.assignmentCount&&!record.assigneeIds?.length)return 'Unassigned';const mine=record.assigneeIds?.includes(props.username||'');return mine?(record.assignmentCount||record.assigneeIds?.length||0)>1?'You + others':'You':`${record.assignmentCount||record.assigneeIds?.length||0} assigned`}
 </script>
 <template>
@@ -187,8 +200,8 @@ function assigneeLabel(record:WorkspaceRecord){if(!record.assignmentKnown)return
               <span v-if="isClosed(record)||record.kind!=='task'&&(record.due||linkIndex.has(record.id))" class="card-meta"><span v-if="isClosed(record)" :class="record.completed?'complete-label':'muted'">{{record.completed?'Completed':'Cancelled'}}</span><span v-else-if="record.due" :class="{overdue:isOverdue(record),'weekend-date':isWeekend(record.due)}" :data-date="dayKey(record.due)"><CalendarDays :size="12"/>{{shortDate(record.due)}}</span><Link2 v-if="record.kind!=='task'&&linkIndex.has(record.id)" :size="12" aria-label="Has linked items"/></span>
             </button>
             <button v-if="childCount(record.id)" class="text-button stack-expand" :aria-expanded="stackExpanded(record.id)" :aria-label="(stackExpanded(record.id)?'Collapse':'Expand')+' linked tasks for '+record.title" @click.stop="toggleStack(record.id)"><Layers :size="12"/>{{childCount(record.id)}} tasks<ChevronDown :size="12"/></button>
-            <BoardChecklist v-if="record.kind==='card'&&record.body" :body="record.body" :record-id="record.id" :title="record.title" :editable="!record.readonly&&!locked&&Boolean(canEditRecord?.(record))" @edit="editChecklist(record,$event)"/>
-            <footer v-if="planning||native||unified" class="board-card-controls"><span v-if="record.kind==='card'" class="card-assignee"><UserRound :size="12"/>{{assigneeLabel(record)}}</span><span v-else class="card-assignee">Task</span><select :value="column.id" :disabled="!canMove(record)" :aria-label="`Move ${record.title}`" @change="moveSelect($event,record.id,column.id)"><option v-for="target in columns" :key="target.id" :value="target.id" :disabled="planning&&target.id==='cancelled'||unified&&(target.id===UNMAPPED_COLUMN||!statusMoveTargets(record,target.id,mapping,collections).length)">{{target.title}}</option></select></footer>
+            <BoardChecklist v-if="record.kind==='card'&&record.body" :body="record.body" :record-id="record.id" :title="record.title" :editable="canEditChecklist(record)" @edit="editChecklist(record,$event)"/>
+            <footer v-if="planning||native||unified" class="board-card-controls"><span v-if="record.kind==='card'" class="card-assignee"><UserRound :size="12"/>{{assigneeLabel(record)}}</span><span v-else class="card-assignee">Task</span><select :value="column.id" :disabled="!canMove(record)" :aria-label="`Move ${record.title}`" @change="moveSelect($event,record.id,column.id)"><option v-for="target in columns" :key="target.id" :value="target.id" :disabled="planning&&target.id==='cancelled'||unified&&(target.id===UNMAPPED_COLUMN||!moveTargets(record,target.id).length)">{{target.title}}</option></select></footer>
           </article>
           <BoardTaskLayers :records="children(record.id).outgoing" placement="outgoing" :expanded="stackExpanded(record.id)" :selected-id="selectedId" :primary-ids="highlights.primary" :highlighted="highlights.linked" :color-for="colorFor" :source-color-for="sourceColorFor" :status-for="nativeLabel" @open="emit('open',$event)" @hover="hovered=$event||record.id" @focus="focused=$event"/>
           </div>

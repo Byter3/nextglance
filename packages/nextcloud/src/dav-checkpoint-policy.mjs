@@ -3,7 +3,7 @@ import {byteLength} from './runtime.mjs';
 import {normalizeCalendarHistoryDays, normalizeCalendarWindow} from '@nextspace/core/history.mjs';
 
 const DAY = 86_400_000;
-export const DAV_PROJECTION_VERSION = 4;
+export const DAV_PROJECTION_VERSION = 5;
 const sources = {VTODO: 'tasks', VEVENT: 'calendar'};
 const keyField = {tasks: 'taskKeys', calendar: 'eventKeys'};
 const text = value => typeof value === 'string' && value.length > 0 && value.length <= 16384 && !/[\u0000-\u001f]/.test(value);

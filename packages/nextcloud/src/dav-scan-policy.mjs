@@ -1,6 +1,7 @@
 /** Portable DAV fallback budgets/cache. No host, UI, network or persistence. */
 export const DAV_SCAN_LIMITS = Object.freeze({
   batchJobs: 250, batchBytes: 16 * 1024 * 1024, fileBytes: 2 * 1024 * 1024,
+  multigetMembers: 4,
   collections: 64, collectionResources: 10_000, inventoryResources: 50_000,
   scanBytes: 256 * 1024 * 1024, projectedBytes: 32 * 1024 * 1024, recordsPerSource: 10_000,
   cacheBytes: 32 * 1024 * 1024, cacheEntries: 10_000,
@@ -13,11 +14,13 @@ export function davDownloadReservation(budget, resourceBytes) {
   return {kind: 'reserve', budget: {files: budget.files - 1, bytes: budget.bytes - DAV_SCAN_LIMITS.fileBytes}, allowance: DAV_SCAN_LIMITS.fileBytes};
 }
 
-export function roundRobinDavJobs(inventories) {
+export function roundRobinDavJobs(inventories, groupSize = 1) {
   const jobs = [];
   const longest = Math.max(0, ...inventories.map(inventory => inventory.resources.length));
-  for (let index = 0; index < longest; index++) for (const inventory of inventories) {
-    if (index < inventory.resources.length) jobs.push({inventory, resource: inventory.resources[index]});
+  const width = Number.isSafeInteger(groupSize) && groupSize > 0 && groupSize <= DAV_SCAN_LIMITS.multigetMembers ? groupSize : 1;
+  for (let index = 0; index < longest; index += width) for (const inventory of inventories) {
+    const end = Math.min(index + width, inventory.resources.length);
+    for (let member = index; member < end; member++) jobs.push({inventory, resource:inventory.resources[member]});
   }
   return jobs;
 }

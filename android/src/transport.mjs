@@ -1,6 +1,6 @@
 import {normalizeServerUrl} from '@nextspace/nextcloud-client'
 import {checkCalendarQuery} from '@nextspace/nextcloud-client/dav-query-policy.mjs'
-import {checkNativeWrite, checkFileSearch} from './source-write-policy.mjs'
+import {checkDeckDetachDeadline, checkNativeWrite, checkFileSearch} from './source-write-policy.mjs'
 
 const MAX_BYTES = 24 * 1024 * 1024
 const READ_METHODS = new Set(['GET', 'HEAD', 'PROPFIND'])
@@ -72,6 +72,8 @@ export function createSsoFetch(native, account, capabilities) {
     const maxBytes = Number.isInteger(options.maxResponseBytes) && options.maxResponseBytes > 0 ? Math.min(MAX_BYTES, options.maxResponseBytes) : MAX_BYTES
     const url = accountUrl(account, target)
     const method = String(options.method || 'GET').toUpperCase()
+    const {deadlineAt} = options
+    if (deadlineAt !== undefined) checkDeckDetachDeadline(account, url, method, deadlineAt)
     const headers = Object.fromEntries(new Headers(options.headers).entries())
     if (Object.keys(headers).some(key => ['authorization', 'cookie', 'proxy-authorization', 'host'].includes(key))) throw fail('Credentials belong to the Nextcloud Files app.', 'SECURITY')
     if (options.body != null && typeof options.body !== 'string') throw fail('Unsupported native request body.', 'VALIDATION')
@@ -95,7 +97,7 @@ export function createSsoFetch(native, account, capabilities) {
     try {
       let result
       try {
-        result = await Promise.race([Promise.resolve().then(() => native.request({accountName: account.name, url, method, headers, body: options.body, maxBytes, priority})), cancelled])
+        result = await Promise.race([Promise.resolve().then(() => native.request({accountName: account.name, url, method, headers, body: options.body, maxBytes, priority, ...(deadlineAt !== undefined ? {deadlineAt} : {})})), cancelled])
       } catch (error) {
         // Feed native revocation into the shared connector's HTTP permission path.
         if (error?.code === 'AUTH') return new Response(null, {status: 401})

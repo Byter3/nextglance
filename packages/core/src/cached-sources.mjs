@@ -17,7 +17,9 @@ export function hasSavedSourceRead(statuses = []) {
     typeof status.lastSyncedAt === 'string' && Number.isFinite(Date.parse(status.lastSyncedAt)))
 }
 
-export function sourceReadLabel(status) {
+export function sourceReadLabel(status, refreshing = false) {
+  if (refreshing && ['tasks','calendar'].includes(status?.source) && !status.lastSyncedAt && !status.permissionDenied && !status.revokedCollectionIds?.length &&
+      (status.state === 'unavailable' && !status.errorCode || status.state === 'error' && status.errorCode === 'TIMEOUT')) return 'Syncing'
   return status?.cached && status.state === 'connected' ? 'Saved' : status?.state || 'unavailable'
 }
 

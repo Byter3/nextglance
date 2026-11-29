@@ -13,12 +13,14 @@ const { restoreSavedAccount } = require('./auth-restore.cjs')
 const { CalendarScheduler } = require('./scheduling.cjs')
 const { migrateDeckNoteLinks } = require('./note-link-migration.cjs')
 const { createViewPreferenceHandlers } = require('./view-preferences.cjs')
+const { createNativeEditQueue, projectNativeEdits } = require('./native-edit-queue.cjs')
 
 configureProfile(app)
 const testMode = !app.isPackaged && process.env.NEXTSPACE_TEST_MODE === '1'
 let window, store, client, connection = { connected: false }, mode = 'disconnected'
-let WorkspaceStore, accountScope, atomicWriteJson, NextcloudClient, beginLoginFlow, pollLoginFlow, calendarInterval, createPlannerWorkspace, createEmptyState, normalizeEventDetails, normalizeEventAttendees, normalizeEventParticipation, taskCreationOptions, ViewPreferencesClient
+let WorkspaceStore, accountScope, atomicWriteJson, NextcloudClient, beginLoginFlow, pollLoginFlow, calendarInterval, createPlannerWorkspace, createEmptyState, normalizeEventDetails, adoptCalendarSeriesEdit, normalizeEventAttendees, normalizeEventParticipation, taskCreationOptions, ViewPreferencesClient
 let taskDeleteOperation
+let recoverLocalEdit, deckDescriptionMatches
 let dataDirectory, credentialPath, credentialDirectory, activeCredentialPath, entryUrl, startupWarning
 const operations = new OperationLanes()
 let refreshPromise
@@ -28,6 +30,13 @@ let verifiedSources = new Set()
 const loginFlows = new LoginFlowRegistry()
 const sourceNames = ['tasks', 'calendar', 'deck', 'notes', 'collectives']
 const scheduler = new CalendarScheduler({writeJson: (...args) => atomicWriteJson(...args)})
+const nativeEdits = createNativeEditQueue({
+  writeJson: (...args) => atomicWriteJson(...args),
+  send: (entry, owner, current) => operations.run(() => sendNativeEdit(entry, owner, current)),
+  changed: () => {
+    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('nextspace:stateChanged', state())
+  },
+})
 const cleanClone = value => structuredClone(value)
 
 function nativeClient(credentials, accountStore) {
@@ -67,10 +76,22 @@ async function writeCredentials(credentials, scope) {
 }
 function state() {
   const current = store.publicSnapshot()
+  const statuses = current.cache.statuses
+  const collections = new Map(current.cache.collections.map(collection => [collection.id,collection]))
+  const collectionAllowed = id => {
+    const collection = collections.get(id)
+    return Boolean(collection && !collection.readonly && !deniedSource(statuses, collection.source, id))
+  }
+  const queued = projectNativeEdits(nativeEdits.entries(store), current.cache.records, current.cache.collections, {
+    canEdit:nativeEdits.ready(store), collectionAllowed,
+    recordAllowed:record=>record.source==='deck' && record.kind==='card' && !record.readonly && collectionAllowed(record.collectionId),
+    resolveRecordId:id=>store.resolveRecordId(id),
+  })
+  const warning = nativeEdits.warning(store) || startupWarning
   return {
     mode, workspace: current.workspace, revision: current.revision, recordIdAliases: store.recordIdAliases(), calendarHistoryDays: historySession?.days ?? null,
-    records: current.cache.records, collections: current.cache.collections, statuses: current.cache.statuses.map(status => mode === 'live' && !verifiedSources.has(status.source) && status.state === 'connected' ? { ...status, state: 'unavailable', message: 'Cached from a previous session. Refresh to check this source before editing.' } : status),
-    connection: cleanClone(connection), storage: { ...store.storage(), ...(startupWarning ? { message: startupWarning } : {}) },
+    ...queued, statuses: statuses.map(status => mode === 'live' && !verifiedSources.has(status.source) && status.state === 'connected' ? { ...status, state: 'unavailable', message: 'Cached from a previous session. Refresh to check this source before editing.' } : status),
+    connection: cleanClone(connection), storage: { ...store.storage(), ...(warning ? { message: warning } : {}) },
     pendingSchedules: scheduler.pending(store).map(pending => ({...pending,recordId:store.resolveRecordId(pending.recordId)})),
     ...(current.cache.theme ? { theme: cleanClone(current.cache.theme) } : {}),
   }
@@ -79,6 +100,7 @@ async function loadDisconnected() {
   const nextStore = await WorkspaceStore.open({ dataDir: dataDirectory, scope: 'local', initialState: createEmptyState() })
   await switchHistory(nextStore)
   store = nextStore; client = null; mode = 'disconnected'; connection = { connected: false }; verifiedSources = new Set()
+  await nativeEdits.activate(store, false)
   await scheduler.load(store)
   return state()
 }
@@ -103,7 +125,7 @@ async function setCalendarHistoryDays(days) {
   if(store!==activeStore||historySession!==session||!ticket.current())return state()
   return connection.connected&&client?refreshSources(['calendar']):state()
 }
-async function commitSourceEdit(record, saved) {
+async function commitSourceEdit(record, saved, {attachmentFileIds,returnState = true} = {}) {
   const collection = store.collectionSnapshot(record.collectionId, record.source)
   const updated = await client.savedRecord(record, collection, saved)
   // Take the cache inside the short commit lock: a background refresh may have
@@ -113,11 +135,18 @@ async function commitSourceEdit(record, saved) {
     const collections = cache.collections.map(item=>saved?.verifiedCollection?.id===item.id&&saved.verifiedCollection.source===item.source&&saved.verifiedCollection.remote?.href===item.remote?.href?saved.verifiedCollection:item)
     if (updated.source === 'notes' && !collections.some(item => item.id === updated.collectionId)) collections.push({ id: updated.collectionId, source: 'notes', title: updated.collectionTitle, remote: { category: updated.remote.category } })
     const id = store.resolveRecordId(record.id)
-    return { ...cache, collections, records: cache.records.map(item => item.id === id ? {...updated,id} : item) }
-  })
-  return state()
+    const records = cache.records.map(item => {
+      if (item.id === id) {
+        if (record.eventSeries && item.etag !== record.etag && item.etag !== updated.etag) return item
+        return {...updated,id,...(attachmentFileIds ? {attachmentFileIds} : {})}
+      }
+      return record.eventSeries ? adoptCalendarSeriesEdit(item, record, updated) : item
+    })
+    return { ...cache, collections, records }
+  }, {returnSnapshot: false})
+  if (returnState) return state()
 }
-async function commitCreatedItem(source, saved, collection) {
+async function commitCreatedItem(source, saved, collection, {returnState = true} = {}) {
   const {creationWarning, ...record} = await client.createdRecord(source, saved, collection)
   await store.updateCache(cache => {
     if (cache.statuses.some(status => status.source === source && (status.permissionDenied || status.revokedCollectionIds?.includes(record.collectionId)))) return cache
@@ -127,12 +156,73 @@ async function commitCreatedItem(source, saved, collection) {
     // its reconciled app UUID. Replace that identity before computing counts.
     const records = [...cache.records.filter(item => item.id !== record.id && !(record.identity?.key && item.source === source && item.identity?.key === record.identity.key)), record]
     return {...cache, collections, records, statuses: cache.statuses.map(status => status.source === source ? {...status, count: records.filter(item => item.source === source).length} : status)}
-  })
+  }, {returnSnapshot: false})
   // Cache reconciliation assigns the durable app UUID. Return that identity so
   // the UI can add a new item to an individually curated project immediately.
   const created = store.snapshot().cache.records.find(item => item.source === source && item.identity?.key === record.identity?.key)
   if (!created) throw new Error('The item was created, but its planner identity could not be resolved. Refresh before creating another item.')
-  return {...state(), createdRecordId: created.id, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
+  if (returnState) return {...state(), createdRecordId: created.id, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
+}
+function deniedSource(statuses, source, collectionId) {
+  return statuses.some(status => status.source===source && (status.permissionDenied || status.revokedCollectionIds?.includes(collectionId)))
+}
+function localEditCollection(owner, id, source) {
+  const collection = owner.collectionSnapshot(id, source)
+  return collection && !collection.readonly && !deniedSource(owner.statusSnapshot(), source, id) ? collection : undefined
+}
+function localNativeRequest(name, input) {
+  return input?.requireRemote===false && (name==='createTask' && input.requestId===undefined || name==='updateDescription')
+}
+async function enqueueTask(input, change) {
+  const owner = store
+  requireLiveConnection()
+  const collection = localEditCollection(owner, boundedString(input.collectionId,'Source collection',2048), 'tasks')
+  if (!collection?.remote?.href) throw new Error('Choose an available Nextcloud task list.')
+  if (input.expectedAccount && (input.expectedAccount.serverUrl!==connection.serverUrl || input.expectedAccount.username!==connection.username)) throw new Error('The active account changed. Your draft was kept.')
+  const prepared = client.prepareTaskCreation(change, collection)
+  const id = await nativeEdits.enqueue(owner, {id:randomUUID(),operation:'createTask',source:'tasks',collectionId:collection.id,destination:collection.remote.href,title:prepared.title.trim(),
+    task:{description:prepared.description,start:change.start,due:change.due,completed:prepared.completed,tags:prepared.tags}})
+  return {...state(),queuedNativeEditId:id}
+}
+async function enqueueDeckDescription(record, description, baseline) {
+  const owner = store
+  const collection = record && localEditCollection(owner, record.collectionId, 'deck')
+  if (record?.kind!=='card' || record.readonly || !collection?.remote?.nativeId || String(record.remote?.boardId)!==String(collection.remote.nativeId) || baseline===undefined)
+    throw new Error('Choose a writable Deck card with its original description.')
+  if (!deckDescriptionMatches(baseline,record.body)) throw new Error('The Deck description changed while you were editing. Your draft was kept.')
+  const id = await nativeEdits.enqueue(owner, {id:randomUUID(),operation:'updateDescription',source:'deck',collectionId:record.collectionId,recordId:record.id,
+    destination:String(record.remote.boardId),nativeId:String(record.remote.nativeId),title:record.title,description,baseDescription:baseline})
+  return {...state(),queuedNativeEditId:id}
+}
+async function sendNativeEdit(entry, owner, current) {
+  const available = () => current() && store===owner && mode==='live' && Boolean(client && connection.connected)
+  if (!available()) return {status:'waiting',code:'AUTH'}
+  const source = entry.source, collection = localEditCollection(owner, entry.collectionId, source)
+  const destination = source==='tasks' ? collection?.remote?.href : String(collection?.remote?.nativeId || '')
+  if (!collection || destination!==entry.destination) return {status:'review',code:'PERMISSION'}
+  if (source==='tasks') {
+    const saved = await client.createTask({...entry.task,title:entry.title,requestId:entry.id}, collection)
+    const created = await client.createdRecord('tasks',saved,collection)
+    const href = `${entry.destination.replace(/\/?$/, '/')}${entry.id}.ics`
+    if (created?.collectionId!==entry.collectionId || created.remote?.href!==href || created.remote?.uid!==entry.id) return {status:'review',code:'UNCERTAIN_CREATE'}
+    if (!available()) return {status:'waiting',code:'AUTH'}
+    if (saved.warning || created.creationWarning) return {status:'waiting',code:'UNAVAILABLE'}
+    await commitCreatedItem('tasks',{...saved,record:created},collection,{returnState:false})
+    return {status:'confirmed'}
+  }
+  const record = owner.recordSnapshot(entry.recordId,'deck')
+  if (record?.readonly || record?.collectionId!==entry.collectionId || String(record.remote?.nativeId)!==entry.nativeId || String(record.remote?.boardId)!==entry.destination) return {status:'review',code:'UNAVAILABLE'}
+  const {record:fresh,verifiedCollection} = await client.refreshRecordForEdit(record,collection)
+  if (fresh?.readonly || fresh?.collectionId!==entry.collectionId || String(fresh.remote?.nativeId)!==entry.nativeId || String(fresh.remote?.boardId)!==entry.destination) return {status:'review',code:'PERMISSION'}
+  const currentBody = fresh.body ?? ''
+  const recovery = recoverLocalEdit({base:{body:entry.baseDescription},desired:{body:entry.description},current:{body:currentBody}})
+  if (!available()) return {status:'waiting',code:'AUTH'}
+  if (recovery.decision==='review') return {status:'review',code:'CONFLICT',remoteDescription:currentBody.slice(0,16000)}
+  const native = recovery.decision==='confirmed' ? fresh.remote.snapshot : await client.updateDescription({description:entry.description,baseDescription:entry.baseDescription,etag:fresh.etag},fresh)
+  await commitSourceEdit(fresh,verifiedCollection?{...native,verifiedCollection}:native,{returnState:false})
+  const stored = owner.recordSnapshot(record.id,'deck')
+  if (!deckDescriptionMatches(entry.description,stored?.body) || !stored) return {status:'waiting',code:'UNAVAILABLE'}
+  return {status:'confirmed'}
 }
 async function connectAccount(input, loginEntry) {
   inputObject(input)
@@ -153,8 +243,9 @@ async function connectAccount(input, loginEntry) {
   connectedClient.capabilities=candidate.capabilities;connectedClient.discovered=candidate.discovered
   await switchHistory(nextStore)
   store = nextStore; client = connectedClient; mode = 'live'; connection = { connected: true, serverUrl, username: canonicalUsername }; startupWarning = undefined; verifiedSources = new Set()
+  await nativeEdits.activate(store, true)
   await scheduler.load(store)
-  await store.syncWith(client)
+  await store.syncWith(client, {returnSnapshot: false})
   return refreshSources()
 }
 function requireWritableSource(source) {
@@ -198,9 +289,11 @@ function readableRecord(input, source) {
   return record
 }
 async function rememberAttachments(record, result, refreshCard = false) {
-  if (refreshCard) await commitSourceEdit(record, {})
-  await store.updateRecordMetadata(record.id, {attachmentFileIds:[...new Set(result.attachments.flatMap(attachment => attachment.fileId ? [attachment.fileId] : []))]})
-  return result
+  const {attachments,card} = result
+  const attachmentFileIds = [...new Set(attachments.flatMap(attachment => attachment.fileId ? [attachment.fileId] : []))]
+  if (refreshCard || card) await commitSourceEdit(record, card || {}, {attachmentFileIds,returnState:false})
+  else await store.updateRecordMetadata(record.id, {attachmentFileIds})
+  return {attachments}
 }
 async function rememberNoteTags(record, result) {
   await store.updateRecordMetadata(record.id, item => ({fileTags:result.tags,tagDetails:result.tags,tags:[...new Set([...(item.tags?.includes('Favorite')?['Favorite']:[]),...result.tags.map(tag=>tag.title)])]}))
@@ -231,10 +324,12 @@ const handlers = {
     getContext: input => ({ mode, connection, client, cache: {records:[store.recordSnapshot(input?.id,'collectives')].filter(Boolean),statuses:store.statusSnapshot()}, resolveRecordId: id => store.resolveRecordId(id) }),
     onAccessDenied: async (record, error) => {
       verifiedSources.delete('collectives')
-      await store.updateCache(cache => removeDeniedPage(cache, {...record,id:store.resolveRecordId(record.id)}, error), { purgeBackup: true })
+      await store.updateCache(cache => removeDeniedPage(cache, {...record,id:store.resolveRecordId(record.id)}, error), {purgeBackup: true,returnSnapshot: false})
     },
   }),
   getState: async () => state(),
+  retryNativeEdit: async input => {await nativeEdits.manage(store,inputObject(input).id,false);return state()},
+  discardNativeEdit: async input => {await nativeEdits.manage(store,inputObject(input).id,true);return state()},
   retryConnection: async () => {
     if (!await restoreConnection()) {
       if (mode === 'live') connection = { ...connection, connected: false, reconnectRequired: true, restoreError: 'Saved sign-in information is unavailable. Sign in again to reconnect; your account workspace is preserved.' }
@@ -330,7 +425,12 @@ const handlers = {
     inputObject(input)
     const record = currentRecord(input.id, 'deck')
     const attachmentId = boundedString(input.attachmentId, 'Attachment id', 100)
-    return rememberAttachments(record, await client.removeDeckAttachment({attachmentId}, record), true)
+    const currentClient = client, currentStore = store
+    const checkActive = () => {
+      if (client !== currentClient || store !== currentStore || !connection.connected) throw Object.assign(new Error('The selected Nextcloud account changed.'), {code:'CANCELLED'})
+      if (currentStore.statusSnapshot().some(status => status.source === 'deck' && (status.permissionDenied || status.revokedCollectionIds?.includes(record.collectionId)))) throw Object.assign(new Error('Access to this Deck card changed. Refresh before editing.'), {code:'PERMISSION'})
+    }
+    return rememberAttachments(record, await currentClient.removeDeckAttachment({attachmentId}, record, {includeCard:true,checkActive}))
   },
   uploadDeckAttachment: async input => {
     inputObject(input)
@@ -359,19 +459,23 @@ const handlers = {
     const id = boundedString(input.id, 'Record id', 2048)
     const candidate = findRecord(id)
     if (!candidate || !['tasks', 'calendar', 'deck'].includes(candidate.source)) throw new Error('Choose an available task, card, or event to edit its description.')
-    const record = currentRecord(id, candidate.source)
     const description = boundedString(input.description, 'Description', 500000, true)
+    if (input.baseDescription !== undefined && candidate.source !== 'deck') throw new Error('Only Deck card edits accept an original description.')
+    const baseDescription = input.baseDescription === undefined ? undefined : boundedString(input.baseDescription, 'Original description', 500000, true)
+    const local = localNativeRequest('updateDescription', input)
+    const record = local ? candidate : currentRecord(id, candidate.source)
     if (input.etag !== undefined) {
       boundedString(input.etag, 'Item version', 1000)
-      if (input.etag !== record.etag) throw new Error('This item changed while its description was being edited. Refresh and reopen it before saving.')
+      if (baseDescription === undefined && input.etag !== record.etag) throw new Error('This item changed while its description was being edited. Refresh and reopen it before saving.')
     }
-    return commitSourceEdit(record, await client.updateDescription({ description, etag: input.etag }, record))
+    if (local) return enqueueDeckDescription(record,description,baseDescription)
+    return commitSourceEdit(record, await client.updateDescription({description, etag: input.etag, baseDescription}, record))
   },
   createDeckLabel: async input => {
     inputObject(input)
     const collection = currentCollection(input.collectionId, 'deck')
     const label = await client.createDeckLabel(input, collection)
-    await store.updateCache(cache => ({...cache, collections: cache.collections.map(item => item.id === collection.id ? {...item, labels: [...(item.labels || []).filter(value => value.id !== label.id), label]} : item)}))
+    await store.updateCache(cache => ({...cache, collections: cache.collections.map(item => item.id === collection.id ? {...item, labels: [...(item.labels || []).filter(value => value.id !== label.id), label]} : item)}), {returnSnapshot: false})
     return {label, state: state()}
   },
   updateRecordAppearance: async input => {
@@ -411,12 +515,14 @@ const handlers = {
     inputObject(input)
     const options = taskCreationOptions(input)
     const title = boundedString(input.title, 'Task title', 500)
-    const collection = currentCollection(input.collectionId, 'tasks')
     const due = input.due === undefined || input.due === '' ? undefined : boundedString(input.due, 'Task due date', 80)
     const start = input.start === undefined || input.start === '' ? undefined : boundedString(input.start, 'Task start date', 80)
     const description = input.description === undefined ? '' : boundedString(input.description, 'Task description', 500000, true)
     if (due && !Number.isFinite(Date.parse(due))) throw new Error('Choose a valid task due date.')
-    return commitCreatedItem('tasks', await client.createTask({ title, start, due, description, ...options }, collection), collection)
+    const change = {title,start,due,description,...options}
+    if (localNativeRequest('createTask',input)) return enqueueTask(input,change)
+    const collection = currentCollection(input.collectionId, 'tasks')
+    return commitCreatedItem('tasks', await client.createTask(change, collection), collection)
   },
   createCard: async input => {
     inputObject(input)
@@ -450,7 +556,10 @@ const handlers = {
     if (!Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) || Date.parse(end) <= Date.parse(start)) throw new Error('Choose an end after the event start.')
     if (input.allDay !== undefined && typeof input.allDay !== 'boolean') throw new Error('Choose a valid event date mode.')
     const attendees=input.attendees===undefined?{}:{attendees:normalizeEventAttendees(input.attendees)}
-    return commitCreatedItem('calendar', await client.createEvent({ ...details, ...attendees, collectionId: collection.id, start, end, allDay: input.allDay }, collection), collection)
+    return commitCreatedItem('calendar', await client.createEvent({
+      ...details, ...attendees, collectionId: collection.id, start, end, allDay: input.allDay,
+      ...(input.tags !== undefined ? {tags: input.tags} : {}),
+    }, collection), collection)
   },
   createLinkedEvent: async input => {
     requireLiveConnection()
@@ -500,7 +609,7 @@ const handlers = {
     const saved = await client.setDeckDependency({ fromId: from.id, toId: to.id, remove: input.remove === true }, from, to)
     return commitSourceEdit(from, saved)
   },
-  syncWorkspace: async () => { requireLiveConnection(); startupWarning = undefined; await store.syncWith(client); return state() },
+  syncWorkspace: async () => { requireLiveConnection(); startupWarning = undefined; await store.syncWith(client, {returnSnapshot: false}); return state() },
   exportWorkspace: async () => {
     const result = await dialog.showSaveDialog(window, { title: 'Export planner metadata', defaultPath: `NextGlance-planner-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: 'JSON planner metadata', extensions: ['json'] }] })
     if (result.canceled || !result.filePath) return { exported: false }
@@ -530,7 +639,7 @@ function installBridge() {
         if (/authorization|basic [a-z0-9+/=]+|password[=:]|token[=:]/i.test(message)) throw new Error('The Nextcloud request failed. Check your connection and sign in again if necessary.')
         throw new Error(message.slice(0, 1200))
       }
-    }, { parallel: ['refresh', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readRelatedResources'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
+    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
     return operation
   })
 }
@@ -547,6 +656,7 @@ async function restoreConnection() {
   store = restored.store; client = restored.client; connection = restored.connection; mode = 'live'
   activeCredentialPath = restored.accountPath; verifiedSources = new Set(); startupWarning = undefined
   await scheduler.load(store)
+  await nativeEdits.activate(store, Boolean(client && connection.connected))
   return true
 }
 async function createWindow() {
@@ -587,10 +697,11 @@ else {
     const connectorModule = await import('@nextspace/nextcloud-node/nextcloud.mjs')
     const plannerModule = await import('@nextspace/core/planner.mjs')
     ;({ ViewPreferencesClient } = await import('@nextspace/nextcloud-client/view-preferences.mjs'))
-    ;({normalizeEventDetails} = await import('@nextspace/core/event-details.mjs'))
+    ;({normalizeEventDetails, adoptCalendarSeriesEdit} = await import('@nextspace/core/event-details.mjs'))
     ;({normalizeEventAttendees,normalizeEventParticipation} = await import('@nextspace/core/event-scheduling.mjs'))
     ;({taskCreationOptions} = await import('@nextspace/core/card-tasks.mjs'))
     ;({taskDeleteOperation} = await import('@nextspace/core/native-operations.mjs'))
+    ;({recoverLocalEdit,deckDescriptionMatches} = await import('@nextspace/core/record-edits.mjs'))
     ;({SourceHistorySession,readCalendarHistory,saveCalendarHistory} = await import('./calendar-history.mjs'))
     ;({createResourceCache} = await import('./resource-cache.mjs'))
     ;({refreshNativeSources:refreshSourceSession} = await import('./source-refresh.mjs'))

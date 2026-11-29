@@ -83,6 +83,10 @@ async function launch(){
   app=await electron.launch({executablePath:require('electron'),args:[path.join(root,'win')],cwd:root,env,timeout:45000})
   page=await app.firstWindow();page.on('pageerror',error=>errors.push(error.message))
   await page.waitForFunction(()=>Boolean(window.workspaceApi),null,{timeout:30000})
+  await page.evaluate(async()=>{
+    window.workspaceApi.subscribe(state=>{window.latestNativeEditState=state})
+    window.latestNativeEditState??=await window.workspaceApi.getState()
+  })
 }
 const invoke=(method,...args)=>page.evaluate(({method,args})=>window.workspaceApi[method](...args),{method,args})
 const nativePuts=()=>requests.filter(value=>value.method==='PUT'&&value.route.startsWith(taskList))
@@ -115,8 +119,30 @@ try{
   loseNextTaskResponse=true;await assert.rejects(invoke('createTask',lost));assert.equal(tasks.size,2)
   state=await invoke('createTask',lost);assert.equal(tasks.size,2);assert.equal(state.records.filter(value=>value.source==='tasks').length,2)
   assert.equal(state.records.find(value=>value.id===state.createdRecordId).completed,false);assert.equal(state.statuses.find(value=>value.source==='tasks').count,2)
+  const queued={title:'A locally saved task',description:'A saved draft',collectionId:collection.id,tags:['Studio'],requireRemote:false}
+  await assert.rejects(invoke('createTask',{...queued,start:'2026-11-20',due:'2026-11-18'}))
+  loseNextTaskResponse=true
+  state=await invoke('createTask',queued)
+  const queuedId=state.queuedNativeEditId, queuedLocation=taskList+queuedId+'.ics'
+  assert.ok(queuedId);assert.equal(state.createdRecordId,undefined)
+  assert.equal(state.pendingNativeEdits.find(edit=>edit.id===queuedId)?.status,'pending')
+  assert.equal(state.records.find(value=>value.id===`pending:${queuedId}`)?.title,queued.title)
+  await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.some(edit=>edit.id===id&&edit.status==='waiting'),queuedId)
+  assert.equal(tasks.size,3);assert.ok(tasks.has(queuedLocation))
+  await app.close();app=undefined;await launch()
+  await page.waitForFunction(id=>{
+    const state=window.latestNativeEditState
+    return state&&!state.pendingNativeEdits.some(edit=>edit.id===id)&&state.records.some(value=>value.title==='A locally saved task'&&value.id!==`pending:${id}`)
+  },queuedId)
+  state=await invoke('getState')
+  assert.equal(state.records.filter(value=>value.title===queued.title).length,1)
+  assert.equal(tasks.size,3);assert.equal(tasks.get(queuedLocation).version,1)
+  const queuedTodo=new ICAL.Component(ICAL.parse(tasks.get(queuedLocation).raw)).getFirstSubcomponent('vtodo')
+  assert.equal(queuedTodo.getFirstPropertyValue('x-nextspace-request'),queuedId)
+  assert.equal(queuedTodo.getFirstPropertyValue('description'),queued.description)
+  assert.equal(queuedTodo.getFirstPropertyValue('categories'),'Studio')
   assert.deepEqual(failures,[]);assert.deepEqual(errors,[])
-  console.log('PASS: actual Windows preload/IPC validates task retry options, creates completed native VTODOs, reuses one task after native edits/restart, keeps canonical IDs/counts, and recovers a lost PUT response. No UI build or live account used.')
+  console.log('PASS: Windows preload/IPC validates task creation, preserves native identity, and restores a locally saved task after restart without duplicating an acknowledged remote write. No UI build or live account used.')
 }finally{
   await app?.close().catch(()=>{})
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve))

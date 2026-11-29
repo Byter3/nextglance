@@ -10,7 +10,7 @@ function removeConfirmedRecord(store, record, collection) {
     const href = collection?.remote?.href
     const davCheckpoint = href && Array.isArray(checkpoint?.collections) ? {...checkpoint, collections: checkpoint.collections.filter(entry => entry.href !== href)} : checkpoint
     return {...cache, records, statuses, ...(davCheckpoint ? {davCheckpoint} : {})}
-  }, {purgeBackup: true})
+  }, {purgeBackup: true,returnSnapshot:false})
 }
 
 module.exports = {removeConfirmedRecord}

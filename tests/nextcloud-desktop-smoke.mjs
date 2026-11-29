@@ -13,6 +13,7 @@ import {assembleWorkspace} from '@nextspace/nextcloud-node/planner-folder.mjs'
 
 const require = createRequire(import.meta.url)
 const cwd = path.resolve(import.meta.dirname, '..')
+const deckDescriptionOnly = process.argv.includes('--deck-description')
 const runtimeRoot = path.resolve(cwd, '.runtime')
 const dataDir = path.resolve(runtimeRoot, `planner-connected-smoke-${randomUUID()}`)
 assert.ok(dataDir.startsWith(`${runtimeRoot}${path.sep}`))
@@ -233,8 +234,9 @@ const server = createServer(async (req, res) => {
     if (cardMatch) {
       const card = cards.get(Number(cardMatch[2])); if (!card) return send(res, '', 404)
       const action = cardMatch[3]
-      if (req.method === 'GET' && !action) return send(res, card, 200, {ETag: card.ETag})
-      if (req.headers['if-match'] && req.headers['if-match'] !== card.ETag) return send(res, '', 412)
+      const detailEtag = deckDescriptionOnly ? `"detail-${card.id}-${card.lastModified}"` : card.ETag
+      if (req.method === 'GET' && !action) return send(res, card, 200, {ETag: detailEtag})
+      if ((req.headers['if-match'] || deckDescriptionOnly && req.method === 'PUT' && !action) && req.headers['if-match'] !== detailEtag) return send(res, '', 412)
       if (req.method === 'PUT' && !action) Object.assign(card, JSON.parse(input))
       else if (req.method === 'PUT' && action === '/reorder') {
         const update = JSON.parse(input), destination = Number(cardMatch[1])
@@ -361,17 +363,49 @@ async function pauseRendererBackground() {
     return true
   })
 }
-try {
-  await launch()
-  assert.deepEqual((await invoke('getState')).records, [], 'Disconnected launch must not create example data')
-  let state = await invoke('connect', {serverUrl, username: 'fixture-login', appPassword: 'fixture-password'})
-  assert.ok(state.statuses.every(status => status.state === 'connected'), JSON.stringify(state.statuses))
-  assert.equal(state.theme.color, '#7b2cbf'); assert.equal(state.connection.username, 'fixture-user')
-  assertTheme(state)
-  await page.reload()
-  await assertRenderedTheme()
-  await page.waitForFunction(() => document.querySelector('[aria-label="Refresh Nextcloud sources"]')?.disabled === false)
-  await pauseRendererBackground()
+async function verifyDeckDescription(state) {
+  const draft = state.records.find(item => item.kind === 'card' && item.title === 'Fixture card 7')
+  assert.ok(draft, 'Deck is available for testing')
+  const card = cards.get(7)
+  const renamedTitle = 'Deck title changed during description edit'
+  card.title = renamedTitle; bumpCard(card)
+  const refreshed = await invoke('refresh')
+  assert.notEqual(refreshed.records.find(item => item.id === draft.id).etag, draft.etag)
+  card.order = 17; bumpCard(card)
+  const edit = {id: draft.id, description: 'A revised Deck description', baseDescription: draft.body, etag: draft.etag}
+  const saved = await invoke('updateDescription', edit)
+  assert.equal(saved.records.find(item => item.id === draft.id).body, edit.description)
+  assert.equal(card.title, renamedTitle)
+  assert.equal(card.order, 17, 'The description save preserves current native card fields')
+  const writes = nativePutCount()
+  await expectRejected('updateDescription', [{...edit, baseDescription: null}], /original description/i)
+  await expectRejected('updateDescription', [{...edit, description: 'Overlapping edit'}], /changed|refresh/i)
+  assert.equal(nativePutCount(), writes, 'Invalid or overlapping drafts do not issue a native write')
+  assert.equal(card.description, edit.description)
+
+  await page.evaluate(()=>window.workspaceApi.subscribe(state=>{window.latestNativeEditState=state}))
+  const admit = (baseDescription, description) => page.evaluate(input=>window.workspaceApi.updateDescription(input),{
+    id:draft.id,baseDescription,description,requireRemote:false,
+  })
+  const local = await admit(edit.description, 'Saved on the desktop')
+  assert.equal(local.pendingNativeEdits.find(item=>item.id===local.queuedNativeEditId)?.status,'pending')
+  assert.equal(local.records.find(item=>item.id===draft.id).body,'Saved on the desktop')
+  await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.every(item=>item.id!==id),local.queuedNativeEditId)
+  assert.equal(card.description,'Saved on the desktop')
+  assert.equal(card.order,17)
+
+  card.description='Another client edited the description';bumpCard(card)
+  const writesBeforeConflict=nativePutCount()
+  const conflict=await admit('Saved on the desktop','Keep this draft for review')
+  await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.some(item=>item.id===id&&item.status==='review'),conflict.queuedNativeEditId)
+  const pending=(await invoke('getState')).pendingNativeEdits.find(item=>item.id===conflict.queuedNativeEditId)
+  assert.deepEqual(pending.conflicts,[{field:'body',local:'Keep this draft for review',remote:'Another client edited the description'}])
+  assert.equal(nativePutCount(),writesBeforeConflict)
+  assert.equal(card.description,'Another client edited the description')
+}
+
+async function verifyWorkspace(initialState) {
+  let state = initialState
   // Establish the remote baseline before introducing unrelated local edits.
   // Otherwise the intentional first-sync conflict guard correctly retains both
   // the pre-existing remote planner and the newly customized local planner.
@@ -784,6 +818,25 @@ try {
   assert.ok(!requests.some(item => item.path.includes('/apps/theming/') && item.method !== 'GET'), 'Theming remains read-only')
   passed = true
   console.log('PASS isolated Windows desktop → bridge → HTTP: authenticated theme CSS/wallpaper rendered and cached offline, Spaces/links, durable IDs, native task/note/event/Deck edits, mapped task statuses, native item colors and colored Deck/task tags, Markdown descriptions and date moves/resizes, linked calendar sessions with safe retries and restart recovery, conditional conflicts, folder migration with legacy preservation, weak GET/strong WebDAV validators, one-file custom-link edits and deletion tombstones, encrypted credential recovery; no sample fallback')
+}
+
+try {
+  await launch()
+  assert.deepEqual((await invoke('getState')).records, [], 'Disconnected launch must not create example data')
+  const state = await invoke('connect', {serverUrl, username: 'fixture-login', appPassword: 'fixture-password'})
+  assert.ok(state.statuses.every(status => status.state === 'connected'), JSON.stringify(state.statuses))
+  assert.equal(state.theme.color, '#7b2cbf'); assert.equal(state.connection.username, 'fixture-user')
+  assertTheme(state)
+  await page.reload()
+  await assertRenderedTheme()
+  await page.waitForFunction(() => document.querySelector('[aria-label="Refresh Nextcloud sources"]')?.disabled === false)
+  await pauseRendererBackground()
+  if (deckDescriptionOnly) {
+    await verifyDeckDescription(state)
+    assert.deepEqual(serverFailures, []); assert.deepEqual(rendererErrors, [])
+    passed = true
+    console.log('PASS Windows preload/IPC confirms Deck description edits, saves drafts locally before upload, and preserves both descriptions when a queued edit overlaps a server change.')
+  } else await verifyWorkspace(state)
 } finally {
   if (app) await app.close()
   if (encryptedPath && originalEncrypted) await writeFile(encryptedPath, originalEncrypted)

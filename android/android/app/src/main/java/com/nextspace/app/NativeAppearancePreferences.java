@@ -4,7 +4,7 @@ import android.content.Context;
 
 /** Installation appearance only; never part of an account, planner archive or widget snapshot. */
 final class NativeAppearancePreferences {
-    private static final String STORE = "nextglance-appearance";
+    private static final String STORE = "nextglance-appearance-v2";
     private static final String WEEKEND = "weekendMask";
     static int weekendMask(Context context) {
         return NativeWeekend.normalize(context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getAll().get(WEEKEND));

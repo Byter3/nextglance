@@ -42,11 +42,14 @@ interface HostCapabilities {davReadMode: 'report'|'propfind-get'; nativeEdits?: 
 interface HostAccountResult {account: SsoAccount|null; capabilities?: HostCapabilities; authorizationMethod?: 'files'|'direct'}
 interface SsoPlugin {
   cacheFile(options:Record<string,unknown>):Promise<Record<string,unknown>>
+  durableSync(options:Record<string,unknown>):Promise<Record<string,unknown>>
   chooseAttachment(options:{accountName:string}):Promise<unknown>
   uploadAttachment(options:Record<string,unknown>):Promise<unknown>
-  saveDiagnostics(options:{report:string}):Promise<{saved:boolean;cancelled?:boolean;name?:string}>
+  prepareDiagnosticsExport(options:{report:string}):Promise<{token:string}>
+  saveDiagnostics(options:{token:string}):Promise<{saved:boolean;cancelled?:boolean;name?:string}>
   exportPlanner(options:{document:string}):Promise<{exported:boolean}>
   copyDiagnostics(options:{report:string}):Promise<{copied:boolean}>
+  diagnosticCheckpoint(options:{operation:'load'|'save'|'clear';report?:string}):Promise<{report?:string;gapMs?:number;processRestart?:boolean;activityCreateMs?:number}>
   beginLogin(options: {serverUrl: string; expectedAccount?: SsoAccount}): Promise<{flowId: string; loginUrl: string}>
   pollLogin(options: {flowId: string}): Promise<{pending: true}|({pending: false} & HostAccountResult)>
   cancelLogin(options: {flowId?: string}): Promise<HostAccountResult>
@@ -54,11 +57,12 @@ interface SsoPlugin {
   getSavedAccount(): Promise<HostAccountResult>
   resourceCache(options: {accountName: string; operation: string; [key: string]: unknown}): Promise<{entry?: unknown;entries?:unknown[]}>
   configureSync(options: {accountName: string; settings: DeviceSyncSettings}): Promise<{background: DeviceSync['background']}>
+  enqueuePlannerUpload(options: {accountName: string}): Promise<void>
   getSyncState(options: {accountName: string}): Promise<{background: DeviceSync['background']}>
   confirmSourceReads(options: {accountName: string; sources: string[]}): Promise<unknown>
   selectAccount(): Promise<HostAccountResult>
   disconnect(): Promise<void>
-  request(options: {accountName: string; url: string; method: string; headers: Record<string, string>; body?: string; maxBytes: number}): Promise<{status: number; url: string; headers: Record<string, string>; bodyBase64: string}>
+  request(options: {accountName: string; url: string; method: string; headers: Record<string, string>; body?: string; maxBytes: number; deadlineAt?: number}): Promise<{status: number; url: string; headers: Record<string, string>; bodyBase64: string}>
 }
 const native = registerPlugin<SsoPlugin>('NextcloudSso')
 const widgets=registerPlugin<{state(options:Record<string,unknown>):Promise<unknown>;publish(options:Record<string,unknown>):Promise<unknown>;consumeAction(options:Record<string,unknown>):Promise<unknown>}>('NextGlanceWidgets')
@@ -69,7 +73,7 @@ export function createAndroidApi(): MobileWorkspaceApi {
   const previewAttachments=isNative?undefined:createPreviewAttachments()
   const effects:Record<string,(...args:any[])=>any>={
     ...Object.fromEntries(['state','publish','consumeAction'].map(name=>[`widgets.${name}`,(args:Record<string,unknown>)=>(widgets as any)[name](args)])),
-    ...Object.fromEntries(['cacheFile','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','getSyncState','confirmSourceReads'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
+    ...Object.fromEntries(['cacheFile','durableSync','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','enqueuePlannerUpload','getSyncState','confirmSourceReads'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
     ...Object.fromEntries(Object.entries(cacheFiles).map(([name,operation])=>[`files.${name}`,operation])),
     ...(!isNative?{'native.chooseAttachment':(args:any)=>previewAttachments!.chooseAttachment(args),'native.uploadAttachment':(args:any)=>previewAttachments!.uploadAttachment(args)}:{}),
     'network.status':()=>isNative?Network.getStatus():Promise.resolve({connected:navigator.onLine,connectionType:'unknown'}),
@@ -80,8 +84,16 @@ export function createAndroidApi(): MobileWorkspaceApi {
   }
   return createWorkerApi({createWorker:()=>new Worker(new URL('./controller.worker.ts',import.meta.url),{type:'module',name:'nextglance-data'}),
     effects,isNative,hostAvailable:isNative||import.meta.env.DEV,appVersion:packageInfo.version,hint:launchHints.snapshot(),timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,locale:navigator.language,
+    diagnosticStorage:isNative?{
+      load:()=>native.diagnosticCheckpoint({operation:'load'}),
+      save:(report:string)=>native.diagnosticCheckpoint({operation:'save',report}),
+      clear:()=>native.diagnosticCheckpoint({operation:'clear'}),
+    }:undefined,
     onDiagnosticsChange:()=>window.dispatchEvent(new Event('nextspace:diagnostics')),
-    saveDiagnostics:isNative?(report:string)=>native.saveDiagnostics({report}):async(report:string)=>{
+    saveDiagnostics:isNative?async(report:string)=>{
+      const {token}=await native.prepareDiagnosticsExport({report})
+      return native.saveDiagnostics({token})
+    }:async(report:string)=>{
       const url=URL.createObjectURL(new Blob([report],{type:'application/json'})),anchor=document.createElement('a'),name=`NextGlance-diagnostics-${new Date().toISOString().replace(/[:.]/g,'-')}.json`
       anchor.href=url;anchor.download=name;anchor.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return {saved:true,name}
     },

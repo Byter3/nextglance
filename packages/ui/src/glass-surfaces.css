@@ -19,8 +19,8 @@
   }
 }
 
-.planner-app { isolation: isolate; }
-.planner-app::before {
+.planner-app { isolation: isolate; background: var(--cloud-background); }
+:root[data-planner-wallpaper='true'] .planner-app::before {
   content: '';
   position: fixed;
   inset: 0;
@@ -80,12 +80,6 @@
 .planner-app .modal-content > h2 { margin: 4px 40px var(--content-inset) 0; font-size: 25px; letter-spacing: -.5px; }
 .planner-app .modal-close { z-index: 2; top: var(--content-gap); right: var(--content-gap); background: var(--content-surface); }
 .planner-app .modal-backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; }
-
-/* The fixed wallpaper layer already provides the glass background. Avoid the
-   second fixed-background paint path while touch content is scrolling. */
-@media (pointer: coarse) {
-  body { background-attachment: scroll; }
-}
 
 @media (prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active) {
   :root:not([data-high-contrast='true']), :root {

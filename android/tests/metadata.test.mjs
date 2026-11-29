@@ -4,6 +4,8 @@ import {createMetadataStore} from '../src/metadata.mjs'
 import {createSlotCache} from '../src/cache.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {FolderWorkspaceClient, assembleWorkspace, sharedFolderHash} from '@nextspace/nextcloud-client/planner-folder.mjs'
+import {createHeadlessPlannerExchange} from '../src/headless-planner.mjs'
+import {metadataKey} from '../src/account-cache-keys.mjs'
 
 const clone = value => structuredClone(value)
 const KEY = 'a'.repeat(64), OTHER_KEY = 'b'.repeat(64)
@@ -54,6 +56,132 @@ function cloud(legacy = null) {
 async function seed(remote, value = workspace()) { const folder = new FolderWorkspaceClient(remote), read = await folder.readWorkspace(); await folder.writeWorkspace(value, read.etag); return remote }
 async function mobile(remote, storage = disk(), key = KEY, options = {}) { const store = createMetadataStore({cache: storage.cache(), key, client: remote, ...options}); await store.load(); return {store, storage} }
 async function edit(store, callback) { const current = store.getState(); callback(current.workspace); return store.saveWorkspace(current.workspace, current.revision) }
+
+const plannerAccount = {name:'demo@example.invalid',serverUrl:'https://example.invalid',username:'demo'}
+const filesBase = '/remote.php/dav/files/demo/Workspace/Nextspace/'
+function scheduledDav(remote) {
+  const history = [], directories = new Set(['/remote.php/dav/files/demo/Workspace',filesBase.slice(0,-1)])
+  let successes = 0
+  for (const path of remote.files.keys()) {
+    const segments = path.split('/')
+    for (let index=1;index<segments.length;index++) directories.add(filesBase+segments.slice(0,index).join('/'))
+  }
+  const row = (href,etag) => `<d:response><d:href>${href}</d:href><d:propstat><d:prop><d:resourcetype>${etag?'' : '<d:collection/>'}</d:resourcetype>${etag?`<d:getetag>${etag}</d:getetag>`:''}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
+  const response = (status,body='',headers={}) => ({status,body,headers})
+  const ocs = data => response(200,JSON.stringify({ocs:{meta:{statuscode:100},data}}))
+  return {history, request(call) {
+    history.push(call.method)
+    const {pathname} = new URL(call.url)
+    const path = pathname.replace(/\/$/,'')
+    if (path.endsWith('/cloud/user')) return ocs({id:plannerAccount.username})
+    if (path.endsWith('/cloud/capabilities')) return ocs({capabilities:{}})
+    if (path.endsWith('/Workspace/planner.json')) return response(404)
+    const relative = path.slice(filesBase.length)
+    if (call.method === 'GET') {
+      const file=remote.files.get(relative)
+      return file ? response(200,JSON.stringify(file.document),{etag:file.etag}) : response(404)
+    }
+    if (call.method === 'MKCOL') {
+      if (directories.has(path)) return response(405)
+      directories.add(path); return response(201)
+    }
+    if (call.method === 'PROPFIND') {
+      const own = remote.files.get(relative)
+      if (!own && !directories.has(path)) return response(404)
+      const children = call.headers.Depth==='1' ? [
+        ...[...directories].filter(entry=>entry.startsWith(path+'/')&&!entry.slice(path.length+1).includes('/')).map(entry=>row(entry)),
+        ...[...remote.files].map(([entry,file])=>[filesBase+entry,file]).filter(([entry])=>entry.startsWith(path+'/')&&!entry.slice(path.length+1).includes('/')).map(([entry,file])=>row(entry,file.etag)),
+      ] : []
+      return response(207,`<d:multistatus xmlns:d="DAV:">${row(path,own?.etag)}${children.join('')}</d:multistatus>`)
+    }
+    assert.equal(call.method,'PUT')
+    const old=remote.files.get(relative)
+    if (!(old ? call.headers['If-Match']===old.etag : call.headers['If-None-Match']==='*')) return response(412)
+    const etag=`"scheduled-${++successes}"`
+    remote.files.set(relative,{document:JSON.parse(call.body),etag})
+    return response(old?204:201,'',{etag})
+  }}
+}
+
+async function scheduledPass(storage,serve,{storeReceipt=true,interruptAfterPut=false}={}) {
+  let publishedReceipt = false, result
+  const next = createHeadlessPlannerExchange({account:plannerAccount,files:Object.fromEntries(storage.files),now:Date.parse('2026-11-27T10:00:00Z'),seed:'44444444-4444-4444-8444-444444444444'})
+  for (let step=await next(null); ; step=await next(result)) {
+    if (step.done) return step.done
+    const {call}=step
+    result={id:call.id}
+    if (call.kind==='store') {
+      const envelope=JSON.parse(call.text)
+      const receipt=Boolean(envelope.value.publication)
+      if (receipt&&!storeReceipt) {
+        result.value={saved:false}
+        continue
+      }
+      storage.files.set(call.path,call.text)
+      publishedReceipt=receipt
+      result.value={saved:true}
+      continue
+    }
+    assert.equal(call.kind,'request')
+    if (['PUT','MKCOL'].includes(call.method)) assert.equal(publishedReceipt,true,'Each write follows a durable receipt')
+    result.value=serve.request(call)
+    if (interruptAfterPut && call.method==='PUT'&&result.value.status>=200&&result.value.status<300) {
+      delete result.value
+      result.error={code:'NETWORK'}
+      interruptAfterPut=false
+    }
+  }
+}
+
+test('scheduled planner confirms a publication and warm Android adopts the exact slot without more server writes',async()=>{
+  const remote=await seed(cloud()), storage=disk(), key=metadataKey(plannerAccount)
+  storage.io.stat=async path=>({size:await storage.io.size(path),revision:storage.files.get(path)||null})
+  const {store}=await mobile(remote,storage,key)
+  await store.sync()
+  const serve=scheduledDav(remote)
+  assert.deepEqual(await scheduledPass(storage,serve),{status:'idle'})
+  assert.deepEqual(serve.history,[])
+  const saved=await edit(store,value=>{value.projects[0].name='Weekend launch'})
+  assert.equal(saved.storage.syncStatus,'pending')
+  assert.deepEqual(await scheduledPass(storage,serve),{status:'synced'})
+  assert.equal(remote.data().projects[0].name,'Weekend launch')
+  assert.equal(await store.adoptSaved(),true)
+  assert.equal(store.getState().revision,saved.revision)
+  assert.equal(store.getState().storage.syncStatus,'synced')
+  assert.equal(await store.adoptSaved(),false)
+  assert.deepEqual(await scheduledPass(storage,serve),{status:'idle'})
+  assert.equal(serve.history.filter(method=>method==='PUT').length,1)
+})
+
+test('scheduled planner performs no writes if recovery receipt cannot be stored and reuses lost acknowledgement',async()=>{
+  const remote=await seed(cloud()), key=metadataKey(plannerAccount)
+  const {store,storage}=await mobile(remote,disk(),key)
+  await store.sync()
+  await edit(store,value=>{value.projects[0].name='Updated draft'})
+  const serve=scheduledDav(remote)
+  assert.equal((await scheduledPass(storage,serve,{storeReceipt:false})).status,'error')
+  assert.equal(serve.history.includes('PUT'),false)
+  assert.equal(serve.history.includes('MKCOL'),false)
+  assert.deepEqual(await scheduledPass(storage,serve,{interruptAfterPut:true}),{status:'error',code:'NETWORK'})
+  assert.equal(remote.data().projects[0].name,'Updated draft')
+  assert.deepEqual(await scheduledPass(storage,serve),{status:'synced'})
+  assert.equal(serve.history.filter(method=>method==='PUT').length,1)
+})
+
+test('scheduled planner keeps a genuine overlap for review and ignores another account cache',async()=>{
+  const remote=await seed(cloud()), storage=disk(), key=metadataKey(plannerAccount)
+  const {store}=await mobile(remote,storage,key)
+  await store.sync()
+  await edit(store,value=>{value.projects[0].name='My draft'})
+  const generation=remote.manifest().generation
+  remote.mutate(generation+'/organization.json',document=>{document.value.projects[0].name='Peer edit';return document})
+  const serve=scheduledDav(remote)
+  assert.equal((await scheduledPass(storage,serve)).status,'conflict')
+  assert.equal(serve.history.includes('PUT'),false)
+  assert.equal((await mobile(remote,storage,key)).store.getState().plannerConflict.paths.length,1)
+  storage.files.set('cache/'+'a'.repeat(64)+'.0.json','{}')
+  assert.deepEqual(await scheduledPass(storage,serve),{status:'error',code:'SECURITY'})
+})
 test('fresh Android reads populated organization before edits and performs no initialization writes', async () => {
   const remote = await seed(cloud()), {store} = await mobile(remote), count = remote.writes.length
   assert.equal(store.getState().metadata.ready, false)

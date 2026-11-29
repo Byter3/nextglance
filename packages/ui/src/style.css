@@ -53,5 +53,5 @@
 .cloud-stale{position:absolute;right:-4px;bottom:-3px;stroke-width:2.5;background:var(--cloud-background);border-radius:50%;box-shadow:0 0 0 2px var(--cloud-background)}.sync-button[data-sync-state=stale]{color:#ffdb8a}
 /* Keep the account header visible while long boards and lists scroll beneath it.
    The inspector's 52px sticky offset now always meets a visible header. */
-.planner-app .app-topbar{position:fixed;top:0;left:0;right:0;z-index:70;height:52px;min-height:52px;padding:0 16px;background-color:var(--cloud-background);background-image:var(--cloud-wallpaper);background-position:center;background-size:cover;background-attachment:fixed}
+.planner-app .app-topbar{position:fixed;top:0;left:0;right:0;z-index:70;height:52px;min-height:52px;padding:0 16px;background-color:var(--cloud-background)}
 @media(max-width:760px){.planner-app .app-topbar{padding:0 11px}}

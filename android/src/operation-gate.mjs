@@ -18,5 +18,7 @@ export function createOperationGate() {
     barrier = result.catch(() => {})
     return result
   }
-  return {run, transition}
+  // A caller that checks its result's generation can observe without blocking a transition.
+  const observe = operation => barrier.then(operation)
+  return {run, transition, observe}
 }

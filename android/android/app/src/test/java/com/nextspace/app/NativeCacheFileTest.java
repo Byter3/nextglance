@@ -3,6 +3,10 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 import java.nio.file.Files;
 import java.io.File;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.UUID;
 public class NativeCacheFileTest {
     @Test public void slotStatReturnsBoundedRevisionMatchedPrefixWithoutInterpretingEnvelope()throws Exception{
         File root=Files.createTempDirectory("cache-fixture").toFile();NativeCacheFile cache=cache(root);
@@ -20,7 +24,7 @@ public class NativeCacheFileTest {
     }
     private final String path="cache/"+"a".repeat(64)+".0.json",owner="a".repeat(32);
     private final NativeCacheFile.Guard guard=()->{};
-    private NativeCacheFile cache(File root){return new NativeCacheFile(root,(from,to)->Files.move(from.toPath(),to.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING));}
+    private NativeCacheFile cache(File root){return new NativeCacheFile(root,new MemorySlots());}
     @Test public void commitRevisionAndSequentialBounds()throws Exception{
         File root=Files.createTempDirectory("cache-fixture").toFile();NativeCacheFile cache=cache(root);cache.owner(owner,1);
         String token=cache.begin(path,3,0,owner,guard);cache.append(path,token,0,owner,0,new byte[]{1,2,3},guard);cache.commit(path,token,0,owner,guard);
@@ -35,15 +39,18 @@ public class NativeCacheFileTest {
         cache.owner("b".repeat(32),2);try{cache.owner(owner,1);fail();}catch(NativeLoginFlow.Failure expected){assertEquals("CANCELLED",expected.code);}
     }
     @Test public void backgroundAndForegroundInstancesShareRevisionEvenAtEqualLengthAndTimestamp()throws Exception{
-        File root=Files.createTempDirectory("cache-fixture").toFile();NativeCacheFile first=cache(root),background=cache(root);
+        File root=Files.createTempDirectory("cache-fixture").toFile();MemorySlots slots=new MemorySlots();NativeCacheFile first=new NativeCacheFile(root,slots),background=new NativeCacheFile(root,slots);
         String token=first.begin(path,1,0,owner,guard);first.append(path,token,0,owner,0,new byte[]{1},guard);first.commit(path,token,0,owner,guard);
-        File file=new File(root,path);long timestamp=file.lastModified();String before=first.revision(path);
-        token=background.begin(path,1,0,owner,guard);background.append(path,token,0,owner,0,new byte[]{2},guard);background.commit(path,token,0,owner,guard);assertTrue(file.setLastModified(timestamp));
+        String before=first.revision(path);
+        token=background.begin(path,1,0,owner,guard);background.append(path,token,0,owner,0,new byte[]{2},guard);background.commit(path,token,0,owner,guard);
         assertNotEquals(before,first.revision(path));assertEquals(background.revision(path),first.revision(path));
     }
-    @Test public void orphanCleanupNeverRemovesSlots()throws Exception{
-        File root=Files.createTempDirectory("cache-fixture").toFile(),dir=new File(root,"cache");dir.mkdirs();File orphan=new File(dir,"stage-11111111-1111-4111-8111-111111111111"),slot=new File(root,path);Files.write(orphan.toPath(),new byte[]{1});orphan.setLastModified(System.currentTimeMillis()-200000);Files.write(slot.toPath(),new byte[]{2});
-        NativeCacheFile cache=cache(root);assertEquals(Long.valueOf(1),cache.size(path));assertFalse(orphan.exists());assertTrue(slot.exists());
+    @Test public void freshStoreIgnoresLegacyFilesAndCleansOnlyNewOrphanStages()throws Exception{
+        File root=Files.createTempDirectory("cache-fixture").toFile(),dir=new File(root,"nextglance-slot-staging");dir.mkdirs();
+        File orphan=new File(dir,"stage-11111111-1111-4111-8111-111111111111"),slot=new File(root,path);
+        Files.write(orphan.toPath(),new byte[]{1});orphan.setLastModified(System.currentTimeMillis()-200000);
+        Files.createDirectories(slot.toPath().getParent());Files.write(slot.toPath(),new byte[]{2});
+        NativeCacheFile cache=cache(root);assertNull(cache.size(path));assertFalse(orphan.exists());assertTrue(slot.exists());
         try{cache.size("../private");fail();}catch(NativeLoginFlow.Failure expected){assertEquals("SECURITY",expected.code);}
     }
     @Test public void incompleteAndOutOfOrderWritesNeverReplaceCommittedFile()throws Exception{
@@ -51,5 +58,36 @@ public class NativeCacheFileTest {
         try{cache.append(path,token,0,owner,1,new byte[]{1},guard);fail();}catch(NativeLoginFlow.Failure expected){assertEquals("CACHE_FORMAT",expected.code);}
         try{cache.commit(path,token,0,owner,guard);fail();}catch(NativeLoginFlow.Failure expected){assertEquals("CACHE_FORMAT",expected.code);}
         assertNull(cache.size(path));cache.abort(path,token,0,owner);
+    }
+    @Test public void aCancelledCommitDoesNotPublishItsStagedPayload() throws Exception{
+        NativeCacheFile cache=cache(Files.createTempDirectory("cache-fixture").toFile());
+        String token=cache.begin(path,1,0,owner,guard);cache.append(path,token,0,owner,0,new byte[]{1},guard);cache.commit(path,token,0,owner,guard);
+        String revision=cache.revision(path);
+        String incomplete=cache.begin(path,1,0,owner,guard);cache.append(path,incomplete,0,owner,0,new byte[]{2},guard);
+        int[] guards={0};
+        assertThrows(Exception.class,()->cache.commit(path,incomplete,0,owner,()->{if(++guards[0]>=2)throw new Exception("cancelled");}));
+        assertArrayEquals(new byte[]{1},cache.read(path,0,1,1,revision,guard));
+    }
+
+    /** Storage-port fixture for the staging protocol. SQLite integration is exercised by the Android host. */
+    static final class MemorySlots implements NativeCacheFile.SlotStore {
+        private record Slot(byte[] bytes,String revision){}
+        private final Map<String,Slot> slots=new HashMap<>();
+        @Override public NativeCacheFile.Header header(String path){
+            Slot slot=slots.get(path);
+            return slot==null?new NativeCacheFile.Header(null,"missing"):new NativeCacheFile.Header((long)slot.bytes.length,slot.revision);
+        }
+        @Override public byte[] read(String path,long offset,int length,long expected,String revision)throws Exception{
+            Slot slot=slots.get(path);
+            if(slot==null||slot.bytes.length!=expected||!slot.revision.equals(revision))
+                throw new NativeLoginFlow.Failure("CACHE_FORMAT","Saved cache changed while being read.");
+            return Arrays.copyOfRange(slot.bytes,(int)offset,(int)offset+length);
+        }
+        @Override public void write(String path,File stage,long length,NativeCacheFile.Guard guard)throws Exception{
+            byte[] bytes=Files.readAllBytes(stage.toPath());
+            guard.check();
+            slots.put(path,new Slot(bytes,UUID.randomUUID().toString()));
+        }
+        @Override public void remove(String path){ slots.remove(path); }
     }
 }

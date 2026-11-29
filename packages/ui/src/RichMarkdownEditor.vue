@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, useId, watch } from 'vue'
 import { Bold, Italic, Heading2, List, ListOrdered, ListTodo, Quote, Code2, Link, Table2, Undo2, Redo2 } from 'lucide-vue-next'
-import { EditorContent, useEditor } from '@tiptap/vue-3'
+import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from '@tiptap/markdown'
 import TaskList from '@tiptap/extension-task-list'
@@ -11,14 +11,16 @@ import DOMPurify from 'dompurify'
 import { markdownEquivalent, markdownVisualIssue } from '@nextspace/core/markdown.mjs'
 import MarkdownContent from './MarkdownContent.vue'
 
-const props=withDefaults(defineProps<{modelValue:string;label?:string;disabled?:boolean;placeholder?:string;rows?:number}>(),{label:'Markdown',disabled:false,placeholder:'Write a description…',rows:12})
+const props=withDefaults(defineProps<{modelValue:string;label?:string;disabled?:boolean;placeholder?:string;rows?:number;pinToolbar?:boolean}>(),{label:'Markdown',disabled:false,placeholder:'Write a description…',rows:12})
 const emit=defineEmits<{'update:modelValue':[value:string];link:[url:string]}>()
 type Mode='visual'|'source'|'preview'
 type Action='bold'|'italic'|'heading'|'bullet'|'numbered'|'task'|'quote'|'code'|'link'|'table'|'undo'|'redo'
 const textarea=ref<HTMLTextAreaElement>(),mode=ref<Mode>('visual'),visualIssue=ref('')
+const sourceBody=computed({get:()=>props.modelValue,set:value=>emit('update:modelValue',value)})
 const linkOpen=ref(false),linkUrl=ref(''),linkError=ref('')
 const id=useId(),inputId=`markdown-input-${id}`,visualId=`markdown-visual-${id}`,sourceId=`markdown-source-${id}`,previewId=`markdown-preview-${id}`
-let loading=false,lastVisualEmission:string|undefined,originalBody='',originalDocument=''
+let loading=false,lastVisualEmission:string|undefined,originalBody='',originalDocument:Editor['state']['doc']|undefined
+let compositionChanged=false,modelDuringComposition:string|undefined
 function safePastedHTML(html:string){
   // Remove media and URL-bearing image attributes before any HTML parser sees them.
   const defanged=html.replace(/<(?:img|image|svg|iframe|video|audio|source|object|embed|link|script|style)\b(?:[^>"']|"[^"]*"|'[^']*')*>/gi,'').replace(/\s(?:src|srcset|poster|background|style)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,'')
@@ -28,8 +30,19 @@ const richEditor=useEditor({
   extensions:[StarterKit.configure({underline:false,trailingNode:false,link:{openOnClick:false,autolink:false,linkOnPaste:false}}),TaskList,TaskItem.configure({nested:true,HTMLAttributes:{'data-type':'taskItem'}}),TableKit.configure({table:{resizable:false}}),Markdown.configure({markedOptions:{gfm:true,breaks:true}})],
   content:'',editable:!props.disabled,
   editorProps:{
-    attributes:{class:'markdown-rich-text',role:'textbox','aria-label':`${props.label} formatted text`,'aria-multiline':'true',spellcheck:'true'},
+    attributes:{class:'markdown-rich-text',role:'textbox','aria-label':`${props.label} formatted text`,'aria-multiline':'true',spellcheck:'true',autocapitalize:'off'},
     transformPastedHTML:safePastedHTML,
+    handleDOMEvents:{compositionend:view=>{
+      // Let ProseMirror's composition handler queue and flush its pending DOM changes first.
+      queueMicrotask(()=>queueMicrotask(()=>{
+        const editor=richEditor.value
+        if(!editor||editor.isDestroyed||editor.view!==view||view.composing)return
+        const deferred=modelDuringComposition;modelDuringComposition=undefined
+        if(compositionChanged){compositionChanged=false;publishVisual(editor)}
+        else if(deferred!==undefined&&deferred===props.modelValue)loadVisual(deferred)
+      }))
+      return false
+    }},
     handleClick:(_view,_pos,event)=>{
       const anchor=(event.target as HTMLElement).closest('a')
       if(anchor&&(event.ctrlKey||event.metaKey)){event.preventDefault();const href=anchor.getAttribute('href');if(href)emit('link',href);return true}
@@ -38,10 +51,16 @@ const richEditor=useEditor({
   },
   onUpdate:({editor,transaction})=>{
     if(loading||props.disabled||mode.value!=='visual'||!transaction.docChanged)return
-    const value=JSON.stringify(editor.getJSON())===originalDocument?originalBody:editor.getMarkdown()
-    lastVisualEmission=value;emit('update:modelValue',value)
+    if(editor.view.composing){compositionChanged=true;return}
+    compositionChanged=false;modelDuringComposition=undefined
+    publishVisual(editor)
   },
 })
+function publishVisual(editor:Pick<Editor,'state'|'getMarkdown'>){
+  const value=originalDocument&&editor.state.doc.eq(originalDocument)?originalBody:editor.getMarkdown()
+  if(value===(lastVisualEmission??props.modelValue))return
+  lastVisualEmission=value;emit('update:modelValue',value)
+}
 function loadVisual(body:string){
   const editor=richEditor.value
   if(!editor)return
@@ -51,7 +70,7 @@ function loadVisual(body:string){
     if(!issue){
       editor.commands.setContent(body,{contentType:'markdown',emitUpdate:false})
       if(!markdownEquivalent(body,editor.getMarkdown()))issue='This description has formatting that needs Markdown source to preserve it.'
-      originalDocument=JSON.stringify(editor.getJSON())
+      originalDocument=editor.state.doc
     }
     originalBody=body;visualIssue.value=issue
     if(issue&&mode.value==='visual')mode.value='source'
@@ -64,6 +83,7 @@ function loadVisual(body:string){
 watch([richEditor,()=>props.modelValue],([editor,body])=>{
   if(!editor)return
   if(body===lastVisualEmission){lastVisualEmission=undefined;return}
+  if(editor.view.composing&&mode.value==='visual'){modelDuringComposition=body;return}
   loadVisual(body)
 },{immediate:true,flush:'post'})
 watch(()=>props.disabled,value=>richEditor.value?.setEditable(!value&&!visualIssue.value,false))
@@ -182,7 +202,7 @@ function tabKeys(event:KeyboardEvent){
 </script>
 
 <template>
-  <section class="markdown-editor" :class="{'is-disabled':disabled}">
+  <section class="markdown-editor" :class="{'is-disabled':disabled,'markdown-editor-pinned':pinToolbar}">
     <header class="markdown-editor-header">
       <label :for="mode==='source'?inputId:undefined">{{label}}</label>
       <div class="markdown-editor-tabs" role="tablist" :aria-label="`${label} mode`" @keydown="tabKeys">
@@ -205,21 +225,28 @@ function tabKeys(event:KeyboardEvent){
       <button type="button" :disabled="disabled" @mousedown.prevent @click="richEditor?.chain().focus().addColumnAfter().run()">Add column</button>
       <button type="button" :disabled="disabled" @mousedown.prevent @click="richEditor?.chain().focus().deleteTable().run()">Remove table</button>
     </div>
-    <div v-show="mode==='visual'" :id="visualId" class="markdown-editor-visual" role="tabpanel" :aria-label="`${label} formatted editor`">
-      <EditorContent :editor="richEditor"/>
-    </div>
-    <div v-show="mode==='source'" :id="sourceId" class="markdown-editor-source" role="tabpanel" :aria-label="`${label} source editor`">
-      <textarea :id="inputId" ref="textarea" :value="modelValue" :aria-label="label" :rows="rows" :placeholder="placeholder" :disabled="disabled" spellcheck="true" @input="emit('update:modelValue',($event.target as HTMLTextAreaElement).value)" @keydown="shortcuts"></textarea>
-    </div>
-    <div v-show="mode==='preview'" :id="previewId" class="markdown-editor-preview" role="tabpanel" :aria-label="`${label} preview`">
-      <MarkdownContent v-if="mode==='preview'&&modelValue.trim()" :body="modelValue" @link="emit('link',$event)"/>
-      <p v-else class="markdown-editor-empty">Nothing to preview yet.</p>
+    <div class="markdown-editor-body">
+      <div v-show="mode==='visual'" :id="visualId" class="markdown-editor-visual" role="tabpanel" :aria-label="`${label} formatted editor`">
+        <EditorContent :editor="richEditor"/>
+      </div>
+      <div v-show="mode==='source'" :id="sourceId" class="markdown-editor-source" role="tabpanel" :aria-label="`${label} source editor`">
+        <textarea :id="inputId" ref="textarea" v-model="sourceBody" :aria-label="label" :rows="rows" :placeholder="placeholder" :disabled="disabled" autocapitalize="off" spellcheck="true" @keydown="shortcuts"></textarea>
+      </div>
+      <div v-show="mode==='preview'" :id="previewId" class="markdown-editor-preview" role="tabpanel" :aria-label="`${label} preview`">
+        <MarkdownContent v-if="mode==='preview'&&modelValue.trim()" :body="modelValue" @link="emit('link',$event)"/>
+        <p v-else class="markdown-editor-empty">Nothing to preview yet.</p>
+      </div>
     </div>
   </section>
 </template>
 
 <style scoped>
 .markdown-editor{min-width:0;max-width:100%;border:1px solid var(--border-strong);border-radius:8px;background:var(--surface);overflow:hidden}
+.markdown-editor-pinned{display:flex;flex-direction:column}
+.markdown-editor-pinned> :not(.markdown-editor-body){flex:none}
+.markdown-editor-pinned .markdown-editor-body{flex:1;min-block-size:0;max-block-size:var(--markdown-body-limit,min(50dvh,26rem));overflow:auto;overscroll-behavior:contain}
+.markdown-editor-pinned .markdown-editor-source textarea{height:var(--markdown-source-height,min(50dvh,26rem));min-height:0;resize:none;overscroll-behavior:contain}
+.markdown-editor-pinned .markdown-editor-preview :deep(.markdown-content){max-height:none;overflow:visible}
 .markdown-editor-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:9px 11px;border-bottom:1px solid var(--border)}
 .markdown-editor-header>label{font-size:13px;font-weight:550;color:var(--text)}
 .markdown-editor-tabs{display:flex;gap:3px;border-radius:6px;background:var(--canvas);padding:3px}

@@ -122,6 +122,44 @@ test('booking details survive restart and are immutable while absent legacy fiel
   }
 })
 
+test('Windows recurring booking retries preserve availability, repeat and cached sibling occurrences',async()=>{
+  const f=fixture(),request=f.request({busy:false,repeat:'weekly'})
+  f.failSave()
+  await assert.rejects(f.invoke(request),/retry this same booking/)
+  const first=f.state().cache.records.find(item=>item.kind==='event')
+  assert.equal(first.busy,false)
+  assert.equal(first.eventSeries.repeat,'weekly')
+  const raw=f.resources.get(first.remote.href)
+  const sibling=f.client.calendarRecords(raw,first.remote.href,first.etag,calendar,new Date('2027-05-08'),new Date('2027-05-09'))[0]
+  assert.ok(sibling?.remote.recurrenceId)
+  assert.notEqual(sibling.remote.recurrenceId,first.remote.recurrenceId)
+  f.store.value.cache.records.push(sibling)
+  await f.restart()
+  assert.equal(f.state().pendingSchedules[0].busy,false)
+  assert.equal(f.state().pendingSchedules[0].repeat,'weekly')
+  await assert.rejects(f.invoke({...request,busy:true}),/original saved details/)
+  await assert.rejects(f.invoke({...request,repeat:'daily'}),/original saved details/)
+  const saved=await f.invoke(request)
+  assert.equal(saved.workspace.relations[0].toId,first.id)
+  assert.equal(saved.cache.records.find(item=>item.remote?.recurrenceId===sibling.remote.recurrenceId)?.start,sibling.start)
+  assert.equal(f.calls.filter(call=>call.method==='PUT').length,1)
+})
+
+test('Windows booking journals retain selected categories after a failed link and restart', async () => {
+  const f = fixture(), request = f.request({tags: [' Studio ', 'Planning, review', 'Studio']})
+  f.failSave()
+  await assert.rejects(f.invoke(request), /retry this same booking/)
+  const categories = ['Studio', 'Planning, review']
+  assert.deepEqual(f.state().pendingSchedules[0].tags, categories)
+  assert.deepEqual(f.state().cache.records.find(item => item.kind === 'event').tags, categories)
+  await f.restart()
+  await assert.rejects(f.invoke({...request, tags: []}), /original saved details/)
+  const saved = await f.invoke(request)
+  assert.deepEqual(saved.cache.records.find(item => item.kind === 'event').tags, categories)
+  assert.equal(f.calls.filter(call => call.method === 'PUT').length, 1)
+  assert.equal(saved.workspace.relations.length, 1)
+})
+
 test('invalid scheduling inputs, stale metadata and unavailable calendars cause no native writes', async () => {
   const f = fixture()
   for (const overrides of [{recordId: 'note-1'}, {recordId: 'foreign-account-card'}, {collectionId: 'missing'}, {expectedRevision: 99}, {requestId: 'not-a-uuid'}, {start: '2027-02-30', end: '2027-03-02', allDay: true}, {end: '2027-05-01T08:00:00Z'}]) await assert.rejects(f.invoke(f.request(overrides)))

@@ -1,5 +1,6 @@
 import {boardChecklist,checklistTaskLabel} from './board-checklist.mjs'
 import {allRelations,canAddRelation} from './planner.mjs'
+import {normalizeCalDavTags} from './caldav-tags.mjs'
 
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
 const clone=value=>structuredClone(value)
@@ -8,6 +9,7 @@ export function taskCreationOptions(input){
   const result={}
   if(input.requestId!==undefined){if(typeof input.requestId!=='string'||!UUID.test(input.requestId))throw new Error('Choose a valid task creation request.');result.requestId=input.requestId.toLowerCase()}
   if(input.completed!==undefined){if(typeof input.completed!=='boolean')throw new Error('Task completion must be true or false.');result.completed=input.completed}
+  if(input.tags!==undefined)result.tags=normalizeCalDavTags(input.tags)
   return result
 }
 async function hash(value){return [...new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(value)))].map(byte=>byte.toString(16).padStart(2,'0')).join('')}
@@ -18,6 +20,12 @@ export async function cardTaskRequestId(nativeKey,key){
 }
 function identity(workspace,record){return workspace.identities?.find(entry=>entry.id===record.id&&entry.source===record.source)?.key||record.identity?.key}
 function receipts(workspace,id){return workspace.properties?.[id]?.cardTasks||{}}
+export function readCardTaskEntry(workspace,id,key){
+  const receipt=receipts(workspace,id)[key]
+  if(!receipt)return undefined
+  const tags=workspace.properties?.[id]?.cardTaskCategories?.[key]
+  return {key,receipt,...(tags!==undefined?{tags}:{})}
+}
 function validDate(value){
   if(typeof value!=='string'||value.length>80||!/^\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2}))?$/.test(value)||!Number.isFinite(Date.parse(value)))return false
   const [year,month,day]=value.slice(0,10).split('-').map(Number),date=new Date(0);date.setUTCFullYear(year,month-1,day)
@@ -38,6 +46,16 @@ export function validateCardTaskReceipts(value){
   }
   return value
 }
+
+export function validateCardTaskCategories(value,receiptMap){
+  if(!value||typeof value!=='object'||Array.isArray(value)||Object.keys(value).length>200)throw new Error('Invalid card task categories.')
+  for(const [key,tags]of Object.entries(value)){
+    if(!receiptMap||!Object.hasOwn(receiptMap,key)||!Array.isArray(tags))throw new Error('Card task categories require a saved task receipt.')
+    const normalized=normalizeCalDavTags(tags)
+    if(normalized.length!==tags.length||normalized.some((name,index)=>name!==tags[index]))throw new Error('Invalid saved card task categories.')
+  }
+  return value
+}
 export async function checklistTaskCandidates({card,workspace,records,relations=allRelations(workspace,records)}){
   const source=boardChecklist(card.body||'').tasks.map(row=>({...row,label:checklistTaskLabel(row.text)})),seen=new Map(),counts=new Map()
   for(const row of source){const text=normalizeTaskLabel(row.label);counts.set(text,(counts.get(text)||0)+1)}
@@ -55,23 +73,36 @@ export async function checklistTaskCandidates({card,workspace,records,relations=
     return base
   }))
 }
-export async function prepareCardTask({card,workspace,collectionId,title,description='',start,due,completed=false,candidate,requestId}){
+export async function prepareCardTask({card,workspace,collectionId,title,description='',start,due,tags,completed=false,candidate,requestId}){
   if(card?.kind!=='card'||card.source!=='deck')throw new Error('Choose an available Deck card.')
   const nativeKey=identity(workspace,card);if(!nativeKey)throw new Error('Refresh this card before creating its tasks.')
   if(candidate&&['invalid','ambiguous','unavailable'].includes(candidate.state))throw new Error(candidate.message||'Review this checklist row first.')
   const key=candidate?.key||`manual-${requestId||globalThis.crypto.randomUUID()}`
-  const existing=receipts(workspace,card.id)[key];if(existing){validateCardTaskReceipts({[key]:existing});return {key,receipt:clone(existing)}}
+  const existing=readCardTaskEntry(workspace,card.id,key)
+  if(existing){
+    validateCardTaskReceipts({[key]:existing.receipt})
+    if(existing.tags!==undefined)validateCardTaskCategories({[key]:existing.tags},{[key]:existing.receipt})
+    return clone(existing)
+  }
   const receipt={version:1,requestId:candidate?await cardTaskRequestId(nativeKey,key):key.slice(7),collectionId,title:String(title??candidate?.title??'').trim(),description,completed:candidate?.completed??completed,...(start?{start}:{}),...(due?{due}:{}),...(candidate?{checklist:{text:candidate.text,occurrence:candidate.occurrence}}:{}),...(candidate?.taskIdentityKey?{taskIdentityKey:candidate.taskIdentityKey}:{})}
-  validateCardTaskReceipts({[key]:receipt});return {key,receipt}
+  const names=candidate?.taskIdentityKey?undefined:normalizeCalDavTags(tags)
+  validateCardTaskReceipts({[key]:receipt})
+  return {key,receipt,...(names!==undefined?{tags:names}:{})}
 }
 function canonical(value){return value&&typeof value==='object'?Array.isArray(value)?value.map(canonical):Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value}
-function sameReservation(a,b){const draft=value=>Object.fromEntries(Object.entries(value).filter(([key])=>key!=='taskIdentityKey'));return JSON.stringify(canonical(draft(a)))===JSON.stringify(canonical(draft(b)))}
+function sameReservation(a,b){
+  const draft=({receipt:{taskIdentityKey,...receipt},tags})=>[canonical(receipt),tags]
+  return JSON.stringify(draft(a))===JSON.stringify(draft(b))
+}
 function account(state){return JSON.stringify([state.connection?.serverUrl,state.connection?.username])}
 
 /** All effects are injected. Cloud reservations precede native writes; native IDs survive uncertain responses. */
-export async function createCardTasks({api,cardId,entries,deferLinkSync=false,onState=()=>{},onProgress=()=>{}}){
+export async function createCardTasks({api,cardId,entries,deferLinkSync=false,onState=()=>{},onProgress=()=>{},onLocalReservation}){
   if(!Array.isArray(entries)||!entries.length||entries.length>200||new Set(entries.map(e=>e.key)).size!==entries.length)throw new Error('Choose 1–200 different task rows.')
-  for(const entry of entries)validateCardTaskReceipts({[entry.key]:entry.receipt})
+  for(const {key,receipt,tags} of entries){
+    validateCardTaskReceipts({[key]:receipt})
+    if(tags!==undefined)validateCardTaskCategories({[key]:tags},{[key]:receipt})
+  }
   let state=await api.getState();const owner=account(state),card=state.records.find(item=>item.id===cardId&&item.kind==='card'),cardKey=card&&identity(state.workspace,card)
   const {serverUrl,username}=state.connection||{},expectedAccount=deferLinkSync&&serverUrl&&username?{serverUrl,username}:undefined
   if(!state.connection?.connected)throw new Error('Connect to Nextcloud before creating tasks.')
@@ -89,32 +120,51 @@ export async function createCardTasks({api,cardId,entries,deferLinkSync=false,on
     else await fresh()
   }
   cardId=currentCard().id
-  let workspace=clone(state.workspace);workspace.properties[cardId]||={};const reserved=workspace.properties[cardId].cardTasks||={}
-  for(const entry of entries){if(reserved[entry.key]&&!sameReservation(reserved[entry.key],entry.receipt))throw new Error('This task request changed on another device. Refresh and use its saved destination.');reserved[entry.key]||=clone(entry.receipt)}
+  let workspace=clone(state.workspace)
+  const properties=workspace.properties[cardId]||={}
+  const reserved=properties.cardTasks||={}
+  let added=0
+  for(const entry of entries){
+    const existing=readCardTaskEntry(workspace,cardId,entry.key)
+    if(existing){
+      if(!sameReservation(existing,entry))throw new Error('This task request changed on another device. Refresh and use its saved details.')
+      continue
+    }
+    reserved[entry.key]=clone(entry.receipt)
+    if(entry.tags!==undefined)(properties.cardTaskCategories||={})[entry.key]=clone(entry.tags)
+    added++
+  }
   validateCardTaskReceipts(reserved)
+  if(properties.cardTaskCategories!==undefined)validateCardTaskCategories(properties.cardTaskCategories,reserved)
   onProgress({completed:0,total:entries.length,title:'',phase:'reserve'})
-  await save(workspace)
+  if(deferLinkSync&&onLocalReservation){
+    if(added) await save(workspace,false)
+    onLocalReservation(state)
+    await synced()
+  }else if(added)await save(workspace)
+  else await synced()
   let created=0,reused=0,linked=0,linksSaved=0,publicationAttempted=false
   try{
     for(let index=0;index<entries.length;index++){
       if(index>0)await fresh()
       cardId=currentCard().id
-      const entry=entries[index],receipt=receipts(state.workspace,cardId)[entry.key]
-      if(!receipt||!sameReservation(receipt,entry.receipt))throw new Error('The saved task request changed. Refresh before retrying.')
+      const entry=entries[index],confirmed=readCardTaskEntry(state.workspace,cardId,entry.key)
+      if(!confirmed||!sameReservation(confirmed,entry))throw new Error('The saved task request changed. Refresh before retrying.')
+      const {receipt,tags}=confirmed
       onProgress({completed:index,total:entries.length,title:receipt.title,phase:'create'})
       if(receipt.taskIdentityKey){if(!state.records.some(item=>item.kind==='task'&&identity(state.workspace,item)===receipt.taskIdentityKey))throw new Error('This task was already created but is not loaded. Refresh Tasks and review it; it will not be recreated.');reused++;continue}
       const collection=state.collections.find(c=>c.id===receipt.collectionId&&c.source==='tasks'&&!c.readonly)
       if(!collection)throw new Error('The saved task list is unavailable or read-only. Restore access before retrying.')
       const {title,description,start,due,completed,requestId}=receipt
-      const next=await api.createTask({collectionId:collection.id,title,description,...(start?{start}:{}),...(due?{due}:{}),...(expectedAccount?{expectedAccount}:{}),completed,requestId});accept(next)
+      const next=await api.createTask({collectionId:collection.id,title,description,...(start?{start}:{}),...(due?{due}:{}),...(tags!==undefined?{tags:[...tags]}:{}),...(expectedAccount?{expectedAccount}:{}),completed,requestId});accept(next)
       const task=state.records.find(record=>record.id===next.createdRecordId&&record.kind==='task'),taskKey=task&&identity(state.workspace,task)
       if(!taskKey)throw new Error('Task creation could not be verified. Retry the saved request; do not create another task.')
       created++;cardId=currentCard().id;workspace=clone(state.workspace)
-      const current=receipts(workspace,cardId)[entry.key]
-      if(!current||!sameReservation(current,receipt))throw new Error('Task created, but its saved link request changed. Refresh and review the task.')
+      const current=readCardTaskEntry(workspace,cardId,entry.key)
+      if(!current||!sameReservation(current,confirmed))throw new Error('Task created, but its saved link request changed. Refresh and review the task.')
       const relations=allRelations(workspace,state.records),has=relations.some(edge=>edge.type==='depends_on'&&edge.fromId===cardId&&edge.toId===task.id)
       if(!has){const check=canAddRelation(relations,cardId,task.id,'depends_on',state.records);if(!check.ok)throw new Error(check.message);workspace.relations.push({id:`card-task-${requestId}`,type:'depends_on',fromId:cardId,toId:task.id});linked++}
-      current.taskIdentityKey=taskKey
+      current.receipt.taskIdentityKey=taskKey
       await save(workspace,false)
       linksSaved++
     }
@@ -132,4 +182,10 @@ export async function createCardTasks({api,cardId,entries,deferLinkSync=false,on
     throw new Error(`${error.message}${created?` ${created} task(s) were created or recovered; ${pending?'their planner links are pending. ':''}retry will reuse their saved requests.`:''}`,{cause:error})
   }
   return {state,created,reused,linked,linksPending:Boolean(linksSaved&&state.storage.syncStatus!=='synced')}
+}
+
+export function pendingManualCardTaskEntries(workspace, cardId) {
+  return Object.entries(receipts(workspace,cardId))
+    .filter(([key,receipt])=>key.startsWith('manual-')&&!receipt.taskIdentityKey)
+    .map(([key])=>readCardTaskEntry(workspace,cardId,key))
 }

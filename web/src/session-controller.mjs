@@ -11,6 +11,7 @@ import {mergeSourceRefresh} from '@nextspace/core/source-refresh.mjs'
 import {eventEditOperation,eventDeleteOperation,eventRespondOperation,taskDeleteOperation} from '@nextspace/core/native-operations.mjs'
 import {taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
 import {normalizeCalendarWindow} from '@nextspace/core/history.mjs'
+import {adoptCalendarSeriesEdit} from '@nextspace/core/event-details.mjs'
 import {createSessionTransport, webProblem} from './session-transport.mjs'
 import {calendarSnapshot,replaceCalendar,mergeCalendarWindow,coversWindow,sameWindow,inCalendarWindow} from './calendar-window.mjs'
 
@@ -23,12 +24,17 @@ const serial = () => { let tail = Promise.resolve(); return fn => { const task =
 export function createWebController(options) {
   const now = options.now || (() => new Date()), makeId = options.randomUUID || (() => crypto.randomUUID())
   let state = createEmptyState(), host = {phase:'opening'}, session, client, folder, viewPreferences, base, etag, initialized, refreshing, disposed = false, epoch = 0, editSequence = 0
-  let online = options.online ? options.online() : true, lastPlannerRead=0, lastSourceRefresh=0, readGeneration=0
+  let online = options.online ? options.online() : true, sourceStarted = false, lastPlannerRead=0, lastSourceRefresh=0, readGeneration=0
   let recentCalendar=calendarSnapshot(state),recentWindow,extraCalendar,requestedWindow,calendarReading,windowSequence=0
   const listeners = new Set(), hostListeners = new Set(), syncListeners = new Set(), edits = new Map(), itemQueues = new Map(), metadata = serial(), preferenceWrites = serial(),sourceReads=serial()
   const operations = WEB_NATIVE_OPERATIONS.filter(name => name !== 'uploadDeckAttachment' || options.selectUpload)
   const hostEmit = () => { for (const listener of hostListeners) listener({...host}) }
-  function setHost(phase,message) { host = {phase,...(message ? {message} : {}),...(session ? {userId:session.userId,loginUrl:session.loginUrl,sourceUrl:session.sourceUrl,appVersion:session.appVersion} : {})}; hostEmit() }
+  function setHost(phase,message) {
+    const next = {phase,...(message ? {message} : {}),...(session ? {userId:session.userId,loginUrl:session.loginUrl,sourceUrl:session.sourceUrl,appVersion:session.appVersion} : {})}
+    const keys = Object.keys(next)
+    if (keys.length === Object.keys(host).length && keys.every(key => next[key] === host[key])) return
+    host = next; hostEmit()
+  }
   function snapshot() {
     const write = new Set(online && host.phase === 'ready' ? state.nativeWriteSources || [] : [])
     const collectionsById=new Map(state.collections.map(collection=>[collection.id,collection]))
@@ -39,7 +45,11 @@ export function createWebController(options) {
     const collections = state.collections.map(({remote,...collection}) => ({...collection,...(write.has(collection.source) ? {} : {readonly:true})}))
     return copy({...state,records,collections,nativeOperations:online && host.phase === 'ready' ? operations : [],nativeWriteSources:[...write]})
   }
-  function emit() { if (disposed) return; const value = snapshot(); for (const listener of listeners) listener(value); for (const listener of syncListeners) listener(copy(value.deviceSync)) }
+  function emit() {
+    if (disposed) return
+    if (listeners.size) { const value = snapshot(); for (const listener of listeners) listener(value) }
+    for (const listener of syncListeners) listener(copy(state.deviceSync))
+  }
   function expire(message) {
     epoch++; client = null; folder = null; viewPreferences = null; base = null; etag = null; edits.clear()
     state = {...createEmptyState(),nativeOperations:[],nativeWriteSources:[],connection:{connected:false,reconnectRequired:true},storage:{remotePath:PLANNER_FOLDER,syncStatus:'error',message,errorCode:'AUTH'}}
@@ -58,7 +68,7 @@ export function createWebController(options) {
     }
     session = value
     if (!client) {
-      client = (options.createClient || ((account, opts) => new NextcloudClient(account,opts)))({serverUrl:value.serverUrl,username:value.userId,accountUser:value.userId},{fetch:transport.fetch,authentication:'delegated',now,runtime:{...portableRuntime,randomUUID:makeId}})
+      client = (options.createClient || ((account, opts) => new NextcloudClient(account,opts)))({serverUrl:value.serverUrl,username:value.userId,accountUser:value.userId},{fetch:transport.fetch,authentication:'delegated',includeTheme:false,now,runtime:{...portableRuntime,randomUUID:makeId}})
       folder = (options.createFolder || (native => new FolderWorkspaceClient(native)))(client)
       viewPreferences = (options.createViewPreferences || (native => new ViewPreferencesClient(native)))(client)
     }
@@ -164,6 +174,7 @@ export function createWebController(options) {
   async function refresh() {
     await initialize()
     if (refreshing) return refreshing
+    sourceStarted = true
     windowSequence++;recentWindow=undefined;extraCalendar=undefined
     Object.assign(state,replaceCalendar(state,recentCalendar))
     refreshing = sourceReads(async()=>{
@@ -290,7 +301,7 @@ export function createWebController(options) {
     if(calendarAffected)recentCalendar=calendarSnapshot(state)
     emit()
   }
-  async function invoke(action) { await initialize(); const captured = await verify(), native = client;try{const result = await action(native); active(captured); return result}catch(error){if(captured===epoch&&host.phase!=='expired')nativeDenied(error);throw error} }
+  async function invoke(action) { await initialize(); const captured = await verify(), native = client;try{const result = await action(native,()=>active(captured)); active(captured); return result}catch(error){if(captured===epoch&&host.phase!=='expired')nativeDenied(error);throw error} }
   function preferencesOperation(action) {
     const issued = epoch
     return preferenceWrites(async()=>{
@@ -308,6 +319,21 @@ export function createWebController(options) {
     const current = await native.savedRecord(record,collection,saved); active()
     currentProjection(record)
     if(saved?.verifiedCollection?.id===collection.id&&saved.verifiedCollection.source===collection.source&&saved.verifiedCollection.remote?.href===collection.remote?.href)state.collections=state.collections.map(value=>value.id===collection.id?saved.verifiedCollection:value)
+    if (current.eventSeries) {
+      const siblings = new Map()
+      const sequence = ++editSequence
+      for (const candidate of state.records) {
+        if (key(candidate) === key(record)) continue
+        const sibling = adoptCalendarSeriesEdit(candidate,record,current)
+        if (sibling === candidate) continue
+        siblings.set(key(sibling),sibling)
+        edits.set(key(sibling),{sequence,record:sibling,deleted:false})
+      }
+      const patch = candidate => siblings.get(key(candidate)) || candidate
+      state.records = state.records.map(patch)
+      recentCalendar.records = recentCalendar.records.map(patch)
+      if (extraCalendar) extraCalendar.snapshot.records = extraCalendar.snapshot.records.map(patch)
+    }
     remember(current); await identify(); emit(); return snapshot()
   }
   function eventFor(id,method) {
@@ -338,7 +364,7 @@ export function createWebController(options) {
     })
   }
   async function attachments(input,method) {
-    return mutation(input?.id,async native=>{
+    return mutation(input?.id,async (native,checkActive)=>{
       const record=recordFor(input?.id,'deck',method!=='readDeckAttachments');let result
       if(method==='attachDeckFile'){
         if(Boolean(input.path)===Boolean(input.noteId))throw webProblem('Choose one file or note.', 'VALIDATION')
@@ -348,11 +374,15 @@ export function createWebController(options) {
         const picked=await options.selectUpload();active()
         if(!picked)return {...await native.readDeckAttachments(record),cancelled:true}
         result=await native.uploadDeckAttachment(picked,record)
-      }else result=await native[method](method==='readDeckAttachments'?record:input,method==='readDeckAttachments'?undefined:record)
+      }else if(method==='removeDeckAttachment'){
+        result=await native.removeDeckAttachment(input,record,{includeCard:true,checkActive})
+      }else result=await native.readDeckAttachments(record)
       active()
-      const saved=method==='readDeckAttachments'?undefined:await native.savedRecord(record,collectionFor(record.collectionId,'deck',false),{})
+      const nativeCard = method==='readDeckAttachments' ? undefined : method==='removeDeckAttachment' ? result.card : {}
+      const saved=nativeCard&&await native.savedRecord(record,collectionFor(record.collectionId,'deck',false),nativeCard)
       active();const latest=currentProjection(record),current=saved&&latest===record?saved:latest
-      remember({...current,attachmentFileIds:[...new Set(result.attachments.map(item=>item.fileId).filter(Boolean).map(String))]});emit();return result
+      const {attachments} = result
+      remember({...current,attachmentFileIds:[...new Set(attachments.map(item=>item.fileId).filter(Boolean).map(String))]});emit();return {attachments}
     })
   }
   const unavailable = async()=>{throw webProblem('This app uses your existing Nextcloud session. Sign in or out through Nextcloud.', 'UNAVAILABLE')}
@@ -361,7 +391,7 @@ export function createWebController(options) {
     subscribeHost(listener){hostListeners.add(listener);return()=>hostListeners.delete(listener)},
     subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
     getHostState:()=>({...host}),
-    async getState(){await initialize();if(!refreshing&&!state.records.length)void refresh().catch(()=>{});return snapshot()},
+    async getState(){await initialize();if(!sourceStarted){sourceStarted=true;void refresh().catch(()=>{})}return snapshot()},
     refresh,
     readCalendarWindow,
     async resumeSync(reason){await initialize();if(!online||host.phase==='expired')return snapshot();const elapsed=now().getTime();if(elapsed-lastPlannerRead>=(reason==='resume'?30000:60000))await api.syncWorkspace();if(refreshing||elapsed-lastSourceRefresh>=(reason==='resume'?30000:60000))return refresh();return snapshot()},

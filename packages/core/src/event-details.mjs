@@ -1,4 +1,5 @@
 /** Native event detail rules. Omitted fields are deliberately not defaulted. */
+export const EVENT_REPEATS = Object.freeze(['none', 'daily', 'weekly', 'monthly', 'yearly']);
 export function normalizeEventReminders(value) {
   if (!Array.isArray(value) || value.length > 5 || Array.from(value).some(minutes => !Number.isInteger(minutes) || minutes < 0 || minutes > 40320) || new Set(value).size !== value.length) throw new TypeError('Choose up to five different reminders, from 0 to 40320 whole minutes before the event.');
   return [...value].sort((left, right) => left - right);
@@ -15,6 +16,14 @@ export function normalizeEventDetails(input, {requireTitle = false} = {}) {
     result[key] = normalized;
   }
   if (input.reminders !== undefined) result.reminders = normalizeEventReminders(input.reminders);
+  if (input.busy !== undefined) {
+    if (typeof input.busy !== 'boolean') throw new TypeError('Choose Busy or Free.');
+    result.busy = input.busy;
+  }
+  if (input.repeat !== undefined) {
+    if (!EVENT_REPEATS.includes(input.repeat)) throw new TypeError('Choose a supported repeat interval.');
+    result.repeat = input.repeat;
+  }
   return result;
 }
 
@@ -32,5 +41,16 @@ export function linkedEventDescription(record) {
 }
 
 export function newEventDetails(record) {
-  return {title: record?.title || '', location: '', description: record ? linkedEventDescription(record) : '', reminders: [15]};
+  return {title: record?.title || '', location: '', description: record ? linkedEventDescription(record) : '', reminders: [15], busy: true, repeat: 'none'};
+}
+
+/** Update the verified series representation while retaining occurrence identity and dates. */
+export function adoptCalendarSeriesEdit(candidate, previous, saved) {
+  if (!candidate?.eventSeries || !previous?.remote?.href || !previous.remote.uid || !saved?.eventSeries ||
+      saved.remote?.href !== previous.remote.href || saved.remote?.uid !== previous.remote.uid || candidate.source !== 'calendar' ||
+      candidate.collectionId !== previous.collectionId || candidate.etag !== previous.etag ||
+      candidate.remote?.href !== previous.remote?.href || candidate.remote?.uid !== previous.remote?.uid) return candidate;
+  return {...candidate, title: saved.title, body: saved.body, location: saved.location,
+    reminders: saved.reminders, unsupportedReminderCount: saved.unsupportedReminderCount, busy: saved.busy,
+    etag: saved.etag, eventAccess: saved.eventAccess, remote: {...candidate.remote, raw: saved.remote.raw}};
 }

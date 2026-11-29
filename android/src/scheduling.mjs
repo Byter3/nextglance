@@ -1,9 +1,11 @@
 import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {calendarInterval} from '@nextspace/nextcloud-client'
+import {httpEtag} from '@nextspace/nextcloud-client/resource-cache-policy.mjs'
 import {boundedString, inputObject} from './native-edits.mjs'
 import {problem} from './foundation.mjs'
 import {normalizeEventDetails} from '@nextspace/core/event-details.mjs'
 import {normalizeEventAttendees} from '@nextspace/core/event-scheduling.mjs'
+import {normalizeCalDavTags} from '@nextspace/core/caldav-tags.mjs'
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
 const clone = value => structuredClone(value)
@@ -12,8 +14,12 @@ export function schedulingRequest(input) {
   inputObject(input)
   if (typeof input.requestId !== 'string' || !UUID.test(input.requestId)) throw problem('Choose a valid calendar scheduling request.', 'VALIDATION')
   if (input.allDay !== undefined && typeof input.allDay !== 'boolean') throw problem('Choose a valid event date mode.', 'VALIDATION')
-  let details, attendees
-  try { details = normalizeEventDetails(input, {requireTitle: true}); if(input.attendees!==undefined)attendees=normalizeEventAttendees(input.attendees) }
+  let details, attendees, tags
+  try {
+    details = normalizeEventDetails(input, {requireTitle: true})
+    if (input.attendees !== undefined) attendees = normalizeEventAttendees(input.attendees)
+    tags = normalizeCalDavTags(input.tags)
+  }
   catch (error) { throw problem(error.message, 'VALIDATION') }
   const payload = {
     recordId: boundedString(input.recordId, 'Task or card', 2048), title: details.title,
@@ -22,6 +28,9 @@ export function schedulingRequest(input) {
     ...(details.location !== undefined ? {location: details.location} : {}),
     ...(details.reminders !== undefined ? {reminders: details.reminders} : {}),
     ...(attendees !== undefined ? {attendees} : {}),
+    ...(details.busy !== undefined ? {busy: details.busy} : {}),
+    ...(details.repeat !== undefined ? {repeat: details.repeat} : {}),
+    ...(tags !== undefined ? {tags} : {}),
   }
   calendarInterval(payload.start, payload.end, payload.allDay)
   return {requestId: input.requestId.toLowerCase(), payload}
@@ -46,6 +55,7 @@ export function checkedSchedulingJournal(value) {
 /** The journal is private to one account. Ports own persistence and short state commits. */
 export function createSchedulingJournal({cache, key, context, newId = () => globalThis.crypto.randomUUID()}) {
   let journal, invalid = false, loading
+  const measure = context.measure || ((_stage, operation) => operation())
   const load = () => loading ||= (async () => {
     try { journal = checkedSchedulingJournal(await cache.load(key, checkedSchedulingJournal) ?? {schemaVersion: 1, requests: []}) }
     catch { invalid = true }
@@ -86,19 +96,22 @@ export function createSchedulingJournal({cache, key, context, newId = () => glob
         await persist(next)
       }
       try {
-        let record, verifiedCollection, warning
+        let record, verifiedCollection, warning, acknowledged
         if (entry.status === 'pending') {
-          const created = await context.client().createEvent({...payload, requestId}, collection)
+          const created = await measure('native-write', () => context.client().createEvent({...payload, requestId}, collection))
           record = created.record
           verifiedCollection = created.verifiedCollection
           warning = created.warning
+          if (typeof created.raw === 'string' && httpEtag(created.etag)?.startsWith('"') && !payload.attendees?.length) acknowledged = created
           entry.status = 'created'; entry.native = {href: created.href, uid: created.uid}
           await persist(next)
         }
-        record ||= await context.client().readCreatedEvent({...entry.native, requestId}, collection)
+        record ||= await measure('confirmation', () => acknowledged
+          ? context.client().createdRecord('calendar', acknowledged, collection)
+          : context.client().readCreatedEvent({...entry.native, requestId, repeat:payload.repeat}, collection))
         const {creationWarning,...nativeRecord}=record
         warning ||= creationWarning
-        const event = await context.adoptEvent(nativeRecord, verifiedCollection)
+        const event = await measure('local-adopt', () => context.adoptEvent(nativeRecord, verifiedCollection))
         for (let attempt = 0; ; attempt++) {
           const latest = context.state(), recordId = context.resolve(payload.recordId)
           if (latest.workspace.relations.some(link => link.type === 'scheduled_during' && link.fromId === recordId && link.toId === event.id)) break

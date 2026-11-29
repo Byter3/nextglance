@@ -19,9 +19,9 @@ test('launch hint is color-only, account-qualified and cleared on replacement/di
 test('pre-module appearance bootstrap applies bounded colors without loading app code or trusting CSS URLs', () => {
   const script = readFileSync(new URL('../public/launch-appearance.js', import.meta.url), 'utf8')
   assert.ok(!script.includes('import '))
-  const run = value => {
+  const run = (value, systemDark = false) => {
     const styles = new Map(), root = {dataset: {}, style: {setProperty: (key, value) => styles.set(key, value)}}
-    runInNewContext(script, {localStorage: {getItem: () => value}, matchMedia: () => ({matches: false}), document: {documentElement: root}})
+    runInNewContext(script, {localStorage: {getItem: () => value}, matchMedia: () => ({matches: systemDark}), document: {documentElement: root}})
     return {root, styles}
   }
   const valid = JSON.stringify({version: 1, accountKey: 'a'.repeat(64), theme: {mode: 'dark', color: '#446688', backgroundColor: '#17252d'}})
@@ -33,4 +33,9 @@ test('pre-module appearance bootstrap applies bounded colors without loading app
   assert.equal(unsafe.styles.size, 0)
   const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8')
   assert.ok(html.indexOf('launch-appearance.js') < html.indexOf('/src/main.ts'))
+  const system = JSON.stringify({version: 1, accountKey: 'a'.repeat(64), theme: {mode: 'system', dark: true}})
+  assert.equal(run(system).root.dataset.theme, 'light')
+  assert.equal(run(system, true).root.dataset.theme, 'dark')
+  const light = JSON.stringify({version: 1, accountKey: 'a'.repeat(64), theme: {mode: 'light'}})
+  assert.equal(run(light, true).root.dataset.theme, 'light')
 })

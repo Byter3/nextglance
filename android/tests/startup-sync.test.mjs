@@ -6,7 +6,7 @@ import {launchCheckpoint, checkedLaunchCheckpoint} from '../src/launch-cache.mjs
 import {publicSnapshot, SOURCES, compactSourceCache, checkedSourceCache} from '../src/foundation.mjs'
 import {createSlotCache} from '../src/cache.mjs'
 import {createMetadataStore} from '../src/metadata.mjs'
-import {metadataKey} from '../src/account-cache-keys.mjs'
+import {appearanceKey, metadataKey} from '../src/account-cache-keys.mjs'
 
 const A = {name: 'fixture', serverUrl: 'https://cloud.example.test', username: 'fixture'}
 const clone = value => structuredClone(value)
@@ -24,7 +24,7 @@ test('widget launch carries newly denied source state before its temporary UI se
   assert.equal(result.state.records.some(row=>row.source==='deck'),true)
   assert.equal(f.counts().authReads,0);assert.deepEqual(f.counts().nativeReads,[])
 })
-function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, reconcileRecords, makeMetadataStore, savedLaunch = true, settings, sourceRead, plannerBlocked, configureBlocked, deferRestore = tick, launchHints, cacheFactory, nativeClient = {}, networkStatus, widgets} = {}) {
+function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, reconcileRecords, makeMetadataStore, savedLaunch = true, settings, sourceRead, plannerBlocked, plannerLoadBlocked, configureBlocked, deferRestore = tick, launchHints, cacheFactory, nativeClient = {}, networkStatus, widgets} = {}) {
   let time = start, selected = A, plannerReads = 0, authReads = 0, configured = 0, nativeReads = []
   let data = {
     records: SOURCES.map(source => ({id: source, source, kind: {tasks: 'task', calendar: 'event', deck: 'card', notes: 'note', collectives: 'page'}[source], title: `${source} saved`, collectionId: source, ...(source === 'tasks' ? {remote: {href: 'task.ics', raw: 'BEGIN:VCALENDAR\nEND:VCALENDAR'}} : {})})),
@@ -46,7 +46,7 @@ function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, rec
   }
   const metadata = {workspace: base.workspace, revision: 0, metadata: {ready: true}, deviceState: {}, storage: {syncStatus: 'synced'}}
   const api = createMobileController({native, cache, timers, launchHints, networkStatus, widgets, deferRestoration: deferRestore, now: () => time,
-    makeMetadataStore: makeMetadataStore || (() => ({load: async () => clone(metadata), getState: () => clone(metadata), sync: async () => {plannerReads++; if (plannerBlocked) await plannerBlocked.promise}, reconcileRecords: async records => {if (reconcileBlocked) await reconcileBlocked.promise; await reconcileRecords?.(records); return {...clone(metadata), records: clone(records), remap: new Map()}}, saveWorkspace: async () => assert.fail('No planner write expected')})),
+    makeMetadataStore: makeMetadataStore || (() => ({load: async () => {if (plannerLoadBlocked) await plannerLoadBlocked.promise; return clone(metadata)}, getState: () => clone(metadata), sync: async () => {plannerReads++; if (plannerBlocked) await plannerBlocked.promise}, reconcileRecords: async records => {if (reconcileBlocked) await reconcileBlocked.promise; await reconcileRecords?.(records); return {...clone(metadata), records: clone(records), remap: new Map()}}, saveWorkspace: async () => assert.fail('No planner write expected')})),
     makeClient: () => ({...nativeClient, readAll: async input => {
       nativeReads.push(input.sources)
       if (sourceRead) return sourceRead(input)
@@ -56,6 +56,63 @@ function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, rec
   })
   return {api, native, cache, values, callbacks, data, counts: () => ({plannerReads, authReads, configured, nativeReads}), advance: ms => {time += ms}, fire: delay => {const pair = [...callbacks].find(([, value]) => value.delay === delay); assert.ok(pair, `Missing timer ${delay}`); callbacks.delete(pair[0]); pair[1].callback()}}
 }
+
+test('validated wallpaper publishes and survives a first-source timeout without a completed refresh', async t => {
+  const waiting = deferred()
+  const theme = {mode:'system',color:'#446688',backgroundDataUrl:'data:image/png;base64,iVBORw0KGgo='}
+  const f = fixture({savedLaunch:false, sourceRead:({onTheme}) => {onTheme({theme}); return waiting.promise}})
+  t.after(() => {f.api.dispose(); waiting.resolve()})
+  await f.api.getState()
+  const refresh = f.api.refresh(['calendar'])
+  await flush()
+  assert.deepEqual((await f.api.getState()).theme, theme)
+  assert.deepEqual(f.values.get(appearanceKey(A)), {accountKey:cacheKey(A),theme})
+  f.fire(120_000)
+  const timedOut = await refresh
+  assert.equal(timedOut.statuses.find(status => status.source === 'calendar').errorCode, 'TIMEOUT')
+  assert.deepEqual(timedOut.theme, theme)
+
+  const reopened = fixture({cacheFactory:() => f.cache})
+  t.after(() => reopened.api.dispose())
+  await reopened.api.getState(); await flush()
+  assert.deepEqual((await reopened.api.getState()).theme, theme)
+})
+
+test('confirmed appearance removal takes precedence over an older launch and source cache', async t => {
+  const waiting = deferred()
+  const oldTheme = {mode:'dark', color:'#224466'}
+  const f = fixture({sourceRead:({onTheme}) => {onTheme({theme:undefined}); return waiting.promise}})
+  t.after(() => {f.api.dispose(); waiting.resolve()})
+  f.values.get(cacheKey(A)).theme = oldTheme
+  f.values.get(launchKey(A)).state.theme = oldTheme
+  await f.api.getState(); await flush()
+  assert.deepEqual((await f.api.getState()).theme, oldTheme)
+
+  const refresh = f.api.refresh(['calendar'])
+  await flush()
+  assert.equal((await f.api.getState()).theme, undefined)
+  assert.deepEqual(f.values.get(appearanceKey(A)), {accountKey:cacheKey(A),theme:null})
+  f.fire(120_000); await refresh
+
+  const reopened = fixture({cacheFactory:() => f.cache})
+  t.after(() => reopened.api.dispose())
+  await reopened.api.getState(); await flush()
+  assert.equal((await reopened.api.getState()).theme, undefined)
+})
+
+test('a displaced source read cannot publish or persist its original account appearance', async t => {
+  const waiting = deferred(); let lateAppearance
+  const f = fixture({sourceRead:({onTheme}) => {lateAppearance = onTheme; return waiting.promise}})
+  t.after(() => {f.api.dispose(); waiting.resolve()})
+  await f.api.getState()
+  const refresh = f.api.refresh(['calendar'])
+  await flush()
+  assert.equal(typeof lateAppearance,'function')
+  await f.api.disconnect(); await refresh
+  lateAppearance({theme:{mode:'dark',color:'#224466'}})
+  assert.equal((await f.api.getState()).theme, undefined)
+  assert.equal(f.values.has(appearanceKey(A)), false)
+})
 
 test('launch checkpoint renders before full source hydration or authorization and cannot authorize writes', async t => {
   const sourceBlocked = deferred(), authBlocked = deferred(), f = fixture({sourceBlocked, authBlocked}); t.after(() => f.api.dispose())
@@ -71,6 +128,52 @@ test('launch checkpoint renders before full source hydration or authorization an
   sourceBlocked.resolve(); await flush(); assert.equal(f.counts().authReads, 1)
   assert.equal((await f.api.getState()).deviceSync.restoring, false)
   authBlocked.resolve(); await flush(); assert.equal(f.counts().plannerReads, 1)
+})
+
+test('cold source inventory overlaps archive transfer without granting writes before saved edit recovery',async t=>{
+  const sourceBlocked=deferred(),checks=[]
+  const f=fixture({sourceBlocked,settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false},nativeClient:{
+    readSourceAccess:async({sources,onCollections})=>{
+      checks.push(sources)
+      const collections=f.data.collections.filter(item=>sources.includes(item.source)).map(item=>({...item,title:`Verified ${item.title}`}))
+      onCollections({sources,collections})
+      return {collections,verifiedSources:sources,errors:[]}
+    },
+  }})
+  t.after(()=>{sourceBlocked.resolve();f.api.dispose()})
+  f.values.get(cacheKey(A)).records[0].body='Description from the durable source archive'
+  await f.api.getState();await f.api.resumeSync('open');await flush()
+  const pending=await f.api.getState()
+  assert.deepEqual(checks,[['tasks','calendar','deck']])
+  assert.equal(pending.deviceSync.restoring,true)
+  assert.deepEqual(pending.nativeWriteSources,[])
+  assert.ok(pending.collections.every(item=>item.readonly))
+  sourceBlocked.resolve();await flush()
+  const ready=await f.api.getState()
+  assert.equal(ready.deviceSync.restoring,false)
+  assert.deepEqual(ready.nativeWriteSources,['tasks','calendar','deck'])
+  assert.equal(ready.records.find(item=>item.id==='tasks').body,'Description from the durable source archive')
+  assert.equal(ready.collections.find(item=>item.id==='calendar').title,'Verified calendar')
+  assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal(checks.length,1)
+})
+
+test('a cold permission result cannot reauthorize after definitive account denial',async t=>{
+  const sourceBlocked=deferred()
+  const f=fixture({sourceBlocked,settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false},nativeClient:{
+    readSourceAccess:async({onCollections})=>{
+      onCollections({sources:['tasks'],collections:[{id:'tasks',source:'tasks',title:'Fixture tasks'}]})
+      return {errors:[{source:'deck',code:'AUTH'}]}
+    },
+  }})
+  t.after(()=>{sourceBlocked.resolve();f.api.dispose()})
+  await f.api.getState();await f.api.resumeSync('open');await flush()
+  assert.equal((await f.api.getState()).connection.reconnectRequired,true)
+  sourceBlocked.resolve();await flush()
+  const denied=await f.api.getState()
+  assert.equal(denied.connection.reconnectRequired,true)
+  assert.deepEqual(denied.nativeWriteSources,[])
+  assert.deepEqual(denied.records,[])
 })
 
 test('cold saved launch and durable restore preserve historical status and counts without granting authority',async t=>{
@@ -539,6 +642,71 @@ test('source deadline preserves independently completed Notes and Deck while unf
   blocked.resolve({records:[],collections:[],statuses:[]});await flush()
 })
 
+for (const interruption of ['timeout', 'background', 'offline']) test(`cold DAV partial reads preserve unseen rows and resume after ${interruption}`, async t => {
+  const held = deferred()
+  const addition = {id:'calendar-new',source:'calendar',kind:'event',title:'Fixture calendar item',collectionId:'calendar'}
+  let firstPass, online = true, pass = 0
+  const f = fixture({savedLaunch:false,networkStatus:async()=>({connected:online,connectionType:'wifi'}),sourceRead:async input=>{
+    if (++pass === 1) {
+      firstPass = input
+      input.onDavProgress({records:[addition],collections:[],statuses:[{source:'calendar',state:'unavailable'}],verified:4,downloaded:4})
+      return held.promise
+    }
+    return {records:[addition],collections:[],statuses:[{source:'calendar',state:'connected',lastSyncedAt:new Date(start).toISOString()}]}
+  }})
+  t.after(()=>{f.api.dispose();held.resolve({records:[],collections:[],statuses:[]})})
+  const saved = f.values.get(cacheKey(A))
+  saved.statuses = saved.statuses.map(status=>status.source === 'calendar' ? {source:'calendar',state:'unavailable',count:1} : status)
+  await f.api.getState();await flush()
+  const pending = f.api.refresh();await flush()
+  const visible = await f.api.getState()
+  assert.deepEqual(visible.records.filter(record=>record.source==='calendar').map(record=>record.id).sort(),['calendar','calendar-new'])
+  assert.equal(visible.statuses.find(status=>status.source==='calendar').lastSyncedAt,undefined)
+  if (interruption === 'background') await f.api.setAppActive(false)
+  else f.fire(120_000)
+  await pending;await flush()
+  assert.deepEqual((await f.api.getState()).deviceSync.continuingSources,interruption==='background'?undefined:['calendar'])
+  assert.ok((f.values.get(cacheKey(A)).records || []).some(record=>record.id===addition.id),'A visible partial row remains saved after interruption')
+  firstPass.onDavProgress({records:[{...addition,id:'obsolete'}],collections:[],statuses:[{source:'calendar',state:'unavailable'}],verified:5,downloaded:5})
+  assert.ok(!(await f.api.getState()).records.some(record=>record.id==='obsolete'),'Late progress from an obsolete pass stays fenced')
+  if (interruption === 'background') {
+    assert.ok(![...f.callbacks.values()].some(timer=>timer.delay===2_000))
+    await f.api.setAppActive(true)
+  }
+  if (interruption === 'offline') {
+    online = false;f.fire(2_000);await flush()
+    assert.equal(pass,1,'Unavailable network never starts a continuation')
+    assert.ok(![...f.callbacks.values()].some(timer=>timer.delay===2_000),'No retry polling while offline')
+    assert.equal((await f.api.getState()).deviceSync.continuingSources,undefined,'Offline deferral ends the active progress state')
+    online = true;await f.api.resumeSync('online')
+  }
+  f.fire(2_000);await flush()
+  assert.deepEqual(f.counts().nativeReads,[SOURCES,['calendar']])
+  const complete = await f.api.getState()
+  assert.deepEqual(complete.records.filter(record=>record.source==='calendar').map(record=>record.id),['calendar-new'])
+  assert.ok(complete.statuses.find(status=>status.source==='calendar').lastSyncedAt)
+  assert.equal(complete.deviceSync.continuingSources,undefined)
+  assert.ok(![...f.callbacks.values()].some(timer=>timer.delay===2_000),'Complete sources cancel the continuation')
+})
+
+test('cold DAV continuation stops retrying when the next timeout made no new progress', async t => {
+  const held = deferred()
+  let pass = 0
+  const f = fixture({savedLaunch:false,sourceRead:async input=>{
+    input.onDavProgress({records:[],collections:[],statuses:[],verified:4,downloaded:pass++===0?4:0})
+    return held.promise
+  }})
+  t.after(()=>{f.api.dispose();held.resolve({records:[],collections:[],statuses:[]})})
+  f.values.get(cacheKey(A)).statuses = []
+  await f.api.getState();await flush()
+  const pending = f.api.refresh();await flush()
+  f.fire(120_000);await pending;await flush()
+  f.fire(2_000);await flush()
+  f.fire(120_000);await flush()
+  assert.equal(pass,2)
+  assert.ok(![...f.callbacks.values()].some(timer=>timer.delay===2_000))
+})
+
 for (const source of ['notes', 'deck']) for (const scope of ['source', 'collection']) for (const ending of ['timeout', 'background']) test(`partial ${source} ${scope} revocation purges both saved generations despite ${ending}`, async t => {
   const blockedRead = deferred(), blockedRemoval = deferred(), files = new Map()
   let captured, removals = 0
@@ -584,10 +752,12 @@ for (const source of ['notes', 'deck']) for (const scope of ['source', 'collecti
   }
 })
 
-test('diagnostics is opt-in, strips raw callback data, stops in background and clears with account',async t=>{
+test('diagnostics is opt-in, strips raw callback data, survives background and clears with account',async t=>{
   const f=fixture({savedLaunch:false});t.after(()=>f.api.dispose());await f.api.getState();await flush()
   assert.equal(f.api.getDiagnostics().recording,false);f.api.startDiagnostics();f.api.recordDiagnostic({kind:'ui',stage:'panel',title:'private-note',durationMs:3});await f.api.refresh()
-  assert.ok(f.api.getDiagnostics().eventCount>1);assert.ok(!f.api.readDiagnostics().includes('private-note'));await f.api.setAppActive(false);assert.equal(f.api.getDiagnostics().stopReason,'background')
+  assert.ok(f.api.getDiagnostics().eventCount>1);assert.ok(!f.api.readDiagnostics().includes('private-note'));await f.api.setAppActive(false)
+  assert.equal(f.api.getDiagnostics().recording,true)
+  assert.ok(JSON.parse(f.api.readDiagnostics()).events.some(event=>event.stage==='lifecycle-background'))
   await f.api.disconnect();assert.equal(f.api.getDiagnostics().eventCount,0);assert.equal(f.api.getDiagnostics().recording,false)
 })
 
@@ -618,6 +788,39 @@ test('open/resume signals coalesce planner pulls and due refresh retains all uns
   assert.deepEqual(after.statuses.find(status => status.source === 'deck'), before.statuses.find(status => status.source === 'deck'))
   await f.api.resumeSync('timer'); await flush(); assert.equal(f.counts().plannerReads, 1)
   f.advance(31_000); await f.api.resumeSync('resume'); await flush(); assert.equal(f.counts().plannerReads, 2)
+})
+
+test('warm native resume keeps verified checks recent while still checking durable background evidence',async t=>{
+  const checked = [], durableReads = [], network = []
+  const f = fixture({
+    settings: {caldavMinutes:0,deckMinutes:0,wifiOnly:false},
+    networkStatus: async () => {network.push(true);return {connected:true,connectionType:'wifi'}},
+    nativeClient: {readSourceAccess: async ({sources}) => {checked.push(sources);return {errors:[]}}},
+    cacheFactory: values => ({load:async key=>clone(values.get(key)),save:async(key,value)=>values.set(key,clone(value)),remove:async key=>values.delete(key),loadChanged:async key=>{durableReads.push(key);return {changed:false}}}),
+  })
+  t.after(()=>f.api.dispose());await f.api.getState();f.api.startDiagnostics()
+  await f.api.resumeSync('open');await flush()
+  assert.equal(f.counts().plannerReads,1);assert.equal(f.counts().authReads,1);assert.equal(checked.length,1)
+  f.advance(5_000)
+  await f.api.setAppActive(false);await f.api.setAppActive(true);await f.api.resumeSync('resume');await flush()
+  assert.deepEqual(durableReads,[cacheKey(A)])
+  assert.equal(f.counts().plannerReads,1);assert.equal(f.counts().authReads,1);assert.equal(checked.length,1);assert.equal(network.length,1)
+  const warm = JSON.parse(f.api.readDiagnostics()).events.filter(event=>event.stage==='lifecycle-resume').at(-1)
+  assert.equal(warm.completed,0);assert.deepEqual(f.counts().nativeReads,[])
+  f.advance(26_000);await f.api.resumeSync('resume');await flush()
+  assert.equal(f.counts().plannerReads,2);assert.equal(f.counts().authReads,2);assert.equal(checked.length,2)
+})
+
+test('returning during an interrupted bulk source scan keeps a completed foreground access check',async t=>{
+  const sourceBlocked=deferred(),access=[]
+  const f=fixture({savedLaunch:false,settings:{caldavMinutes:15,deckMinutes:0,wifiOnly:false},sourceRead:()=>sourceBlocked.promise,nativeClient:{readSourceAccess:async ({sources})=>{access.push(sources);return {errors:[]}}}})
+  t.after(()=>{sourceBlocked.resolve({records:[],collections:[],statuses:[]});f.api.dispose()})
+  const archive=f.values.get(cacheKey(A))
+  for(const status of archive.statuses.filter(status=>['tasks','calendar'].includes(status.source)))status.lastSyncedAt=new Date(start-20*60_000).toISOString()
+  await f.api.getState();await flush();await f.api.resumeSync('open');await flush()
+  assert.deepEqual(f.counts().nativeReads,[['tasks','calendar']]);assert.deepEqual(access,[['deck']]);assert.equal(f.counts().plannerReads,1)
+  f.advance(2_000);await f.api.setAppActive(false);await f.api.setAppActive(true);await f.api.resumeSync('resume');await flush()
+  assert.deepEqual(f.counts().nativeReads,[['tasks','calendar']]);assert.deepEqual(access,[['deck']]);assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1)
 })
 
 test('due content owns its discovery and a pending lightweight check coalesces repeated focus', async t => {
@@ -801,13 +1004,101 @@ for (const savedLaunch of [false, true]) test(`first publication precedes restor
   assert.equal((await f.api.getState()).records.length, 5)
 })
 
-test('stalled private restoration ends its local activity without blocking the cached planner', async t => {
+test('a slow source archive warns separately, then restores without reconnecting or refreshing', async t => {
   const blocked = deferred(), f = fixture({sourceBlocked: blocked}); t.after(() => f.api.dispose())
-  await f.api.getState(); await flush(); f.fire(10_000); await flush()
+  f.values.get(cacheKey(A)).records.find(record=>record.source==='calendar').title='Verified archive event'
+  f.api.startDiagnostics()
+  await f.api.getState(); await flush()
+  const partial=await f.api.getState()
+  assert.equal(partial.deviceSync.restoring,true);assert.equal(partial.metadata.ready,true)
+  assert.equal(partial.records.find(record=>record.source==='calendar').title,'calendar saved')
+  f.fire(10_000); await flush()
   const failed = await f.api.getState()
   assert.equal(failed.deviceSync.restoring, false); assert.equal(failed.records.length, 5)
-  assert.equal(failed.storage.errorStage, 'local-cache'); assert.equal(failed.storage.errorCode, 'TIMEOUT'); assert.deepEqual(failed.nativeOperations, [])
-  blocked.resolve(); await flush(); assert.equal((await f.api.getState()).storage.syncStatus, 'error')
+  assert.equal(failed.storage.syncStatus,'synced');assert.equal(failed.storage.errorCode,undefined);assert.deepEqual(failed.nativeOperations, [])
+  assert.ok(failed.statuses.every(status=>status.errorCode==='TIMEOUT'&&status.errorStage==='local-cache'))
+  const outcomes=()=>JSON.parse(f.api.readDiagnostics()).events.filter(event=>['planner-restore','source-restore','full-restore'].includes(event.stage)).map(({stage,success,code})=>[stage,success,code])
+  assert.deepEqual(outcomes(),[['planner-restore',true,undefined],['source-restore',false,'TIMEOUT'],['full-restore',false,'TIMEOUT']])
+  blocked.resolve(); await flush()
+  const recovered=await f.api.getState()
+  assert.equal(recovered.records.find(record=>record.source==='calendar').title,'Verified archive event')
+  assert.ok(recovered.statuses.every(status=>!status.errorCode));assert.equal(f.counts().authReads,0);assert.deepEqual(f.counts().nativeReads,[])
+  assert.deepEqual(outcomes().at(-1),['source-restore',true,undefined])
+  assert.equal(f.api.readDiagnostics().includes('Verified archive event'),false)
+})
+
+test('planner restoration timeout stays distinct from a healthy source archive and logs a guarded recovery',async t=>{
+  const blocked=deferred(),f=fixture({plannerLoadBlocked:blocked})
+  t.after(()=>{blocked.resolve();f.api.dispose()});f.api.startDiagnostics()
+  await f.api.getState();await flush();f.fire(10_000);await flush()
+  const outcomes=()=>JSON.parse(f.api.readDiagnostics()).events.filter(event=>['planner-restore','source-restore','full-restore'].includes(event.stage)).map(({stage,success,code})=>[stage,success,code])
+  const partial=await f.api.getState()
+  assert.equal(partial.metadata.ready,false);assert.equal(partial.storage.errorCode,'TIMEOUT')
+  assert.deepEqual(outcomes(),[['source-restore',true,undefined],['planner-restore',false,'TIMEOUT'],['full-restore',false,'TIMEOUT']])
+  blocked.resolve();await flush()
+  assert.equal((await f.api.getState()).metadata.ready,true)
+  assert.deepEqual(outcomes().at(-1),['planner-restore',true,undefined])
+})
+
+test('a late local source transfer cannot replace a newer foreground source refresh',async t=>{
+  const blocked=deferred();let sourceLoads=0
+  const f=fixture({cacheFactory:values=>({load:async key=>{
+    const snapshot=clone(values.get(key)??null)
+    if(key===cacheKey(A)){sourceLoads++;await blocked.promise}
+    return snapshot
+  },save:async(key,value)=>values.set(key,clone(value)),remove:async key=>values.delete(key)})})
+  t.after(()=>{blocked.resolve();f.api.dispose()})
+  await f.api.getState();await flush();f.fire(10_000);await flush()
+  f.data.records.find(record=>record.source==='calendar').title='Fresh remote event'
+  const refreshed=await f.api.refresh()
+  assert.equal(refreshed.records.find(record=>record.source==='calendar').title,'Fresh remote event')
+  blocked.resolve();await flush()
+  assert.equal((await f.api.getState()).records.find(record=>record.source==='calendar').title,'Fresh remote event')
+  assert.equal(sourceLoads,1,'an explicit refresh does not queue another copy of a stalled local transfer')
+})
+
+test('planner sync starts while an unrelated local source transfer is in progress',async t=>{
+  const blocked=deferred()
+  const f=fixture({sourceBlocked:blocked,settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false}})
+  t.after(()=>{blocked.resolve();f.api.dispose()})
+  f.values.get(cacheKey(A)).records.find(record=>record.source==='calendar').title='Completed local transfer'
+  await f.api.getState();await f.api.resumeSync('open');await flush();f.fire(10_000);await flush()
+  assert.equal(f.counts().authReads,1)
+  assert.equal(f.counts().plannerReads,1)
+  assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal((await f.api.getState()).deviceSync.activity,undefined)
+  blocked.resolve();await flush()
+  assert.equal((await f.api.getState()).records.find(record=>record.source==='calendar').title,'Completed local transfer')
+  assert.equal(f.counts().plannerReads,1)
+})
+
+test('an explicitly local task creation does not fall back to a network write', async t => {
+  const f = fixture({nativeClient:{createTask:() => assert.fail('A local-only request cannot reach a native source write')}})
+  t.after(() => f.api.dispose())
+  await f.api.getState(); await flush()
+  await assert.rejects(f.api.createTask({collectionId:'tasks',title:'Fixture task',requireRemote:false}),
+    error => error.code === 'UNAVAILABLE' && /cannot be saved on this device/.test(error.message))
+  assert.equal(f.counts().authReads,0)
+})
+
+test('refresh retries a failed local source transfer with the existing account',async t=>{
+  let sourceLoads=0
+  const f=fixture({cacheFactory:values=>({load:async key=>{
+    if(key===cacheKey(A)&&++sourceLoads===1)throw Object.assign(new Error('Fixture cache timeout'),{code:'TIMEOUT'})
+    return clone(values.get(key)??null)
+  },save:async(key,value)=>values.set(key,clone(value)),remove:async key=>values.delete(key)}),sourceRead:async()=>{
+    const state=await f.api.getState()
+    assert.equal(state.records.find(record=>record.source==='calendar').title,'Recovered local event')
+    throw Object.assign(new Error('Fixture offline'),{code:'NETWORK'})
+  }})
+  t.after(()=>f.api.dispose())
+  f.values.get(cacheKey(A)).records.find(record=>record.source==='calendar').title='Recovered local event'
+  await f.api.getState();await flush()
+  assert.ok((await f.api.getState()).statuses.every(status=>status.errorStage==='local-cache'))
+  const recovered=await f.api.retryConnection()
+  assert.equal(sourceLoads,2)
+  assert.equal(recovered.records.find(record=>record.source==='calendar').title,'Recovered local event')
+  assert.equal(Boolean(recovered.connection.reconnectRequired),false)
 })
 
 test('authorization is single-flight and background job configuration never blocks source or planner work', async t => {

@@ -2,16 +2,16 @@ import {nextTick,onBeforeUnmount,onMounted} from 'vue'
 import type {DiagnosticInput,WorkspaceApi} from '@nextspace/contracts'
 
 // View-only measurements. The pure host recorder validates and bounds the log.
-export function useUiDiagnostics(api:WorkspaceApi){
-  let frame=0,active=false,last=0,windowStart=0,frames=0,slow=0,maxDelay=0,scrolls=0,generation=0
+export function useUiDiagnostics(api:WorkspaceApi,{sparse=false}={}){
+  let frame=0,active=false,last=0,windowStart=0,frames=0,slow=0,maxDelay=0,scrolls=0,generation=0,lastFrameSample=0,lastScrollSample=0
   const pending=new Set<number>()
   type Action='page'|'panel'
   const intents=new Map<Action,number>()
   const actions:Record<Action,number>={page:0,panel:0}
-  function reset(){last=0;windowStart=performance.now();frames=0;slow=0;maxDelay=0;scrolls=0}
+  function reset(){last=0;windowStart=performance.now();lastFrameSample=windowStart;lastScrollSample=windowStart;frames=0;slow=0;maxDelay=0;scrolls=0}
   function flush(time:number){
-    if(frames)api.recordDiagnostic?.({kind:'ui',stage:'frame',durationMs:time-windowStart,frames,count:slow,maxDelayMs:maxDelay})
-    if(scrolls)api.recordDiagnostic?.({kind:'ui',stage:'scroll',durationMs:time-windowStart,count:scrolls})
+    if(frames&&(!sparse||slow||time-lastFrameSample>=15000)){api.recordDiagnostic?.({kind:'ui',stage:'frame',durationMs:time-windowStart,frames,count:slow,maxDelayMs:maxDelay});lastFrameSample=time}
+    if(scrolls&&(!sparse||slow||time-lastScrollSample>=5000)){api.recordDiagnostic?.({kind:'ui',stage:'scroll',durationMs:time-windowStart,count:scrolls});lastScrollSample=time}
     frames=0;slow=0;maxDelay=0;scrolls=0;windowStart=time
   }
   function tick(time:number){if(!active)return;if(!api.getDiagnostics?.().recording||document.hidden){sync();return}if(last){const delay=time-last;frames++;if(delay>50)slow++;maxDelay=Math.max(maxDelay,delay)}last=time;if(time-windowStart>=1000)flush(time);frame=requestAnimationFrame(tick)}

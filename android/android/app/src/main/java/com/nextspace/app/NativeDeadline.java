@@ -5,6 +5,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -17,7 +18,9 @@ final class NativeDeadline {
     // Files Binder and direct HTTP use separate capacity. The provider can ignore interruption.
     enum Lane { AUTHORIZATION, FOREGROUND, BACKGROUND }
     private static final ThreadPoolExecutor AUTH = executor("authorization", 1, 4);
-    private static final ThreadPoolExecutor FOREGROUND = executor("foreground-io", 2, 8);
+    static final int FOREGROUND_BULK_READS = 2;
+    private static final ThreadPoolExecutor FOREGROUND = executor("foreground-io", FOREGROUND_BULK_READS + 1, 8);
+    private static final Semaphore FOREGROUND_BULK_PERMITS = new Semaphore(FOREGROUND_BULK_READS);
     private static final ThreadPoolExecutor BACKGROUND = executor("background-io", 2, 2);
     private static final ThreadPoolExecutor CLEANUP = executor("transport-cleanup", 2, 8);
     private static final FilesLane FILES = new FilesLane(executor("files-provider", 1, 2), System::nanoTime);
@@ -70,6 +73,16 @@ final class NativeDeadline {
     }
     static <T> T run(Lane lane, Callable<T> work, Runnable cancel, long milliseconds) throws Exception {
         return run(executor(lane), work, cancel, milliseconds);
+    }
+    static <T> T runForegroundBulkRead(Callable<T> work, Runnable cancel, long milliseconds) throws Exception {
+        return run(Lane.FOREGROUND, () -> {
+            // Keep one slot available until the actual read exits, even if the
+            // bridge stopped waiting for that read at its deadline.
+            if (!FOREGROUND_BULK_PERMITS.tryAcquire())
+                throw NativeSyncPolicy.failure("NETWORK", "An earlier Nextcloud source read is still finishing. Retry shortly.");
+            try { return work.call(); }
+            finally { FOREGROUND_BULK_PERMITS.release(); }
+        }, cancel, milliseconds);
     }
     static <T> T runFiles(Callable<T> work, Runnable cancel, long milliseconds) throws Exception {
         return FILES.run(work, cancel, milliseconds);

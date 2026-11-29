@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createPerformanceDiagnostics, sanitizeDiagnosticInput} from '../packages/core/src/performance-diagnostics.mjs'
+import {createPerformanceDiagnostics, diagnosticDurationMs, sanitizeDiagnosticInput} from '../packages/core/src/performance-diagnostics.mjs'
 test('diagnostics is off by default and only whitelisted scalar measurements enter JSON', () => {
   let now = 100
   const log = createPerformanceDiagnostics({now:()=>now, platform:'android', appVersion:'0.6.4'})
@@ -83,4 +83,22 @@ test('transport overflow accounting is bounded and cannot change a stopped recor
   assert.equal(log.summary().eventCount,0)
   log.stop();log.recordDropped(2);assert.equal(log.summary().dropped,5003)
   log.clear();log.recordDropped(2);assert.equal(log.summary().dropped,0)
+})
+
+test('restored Android diagnostics include a process gap without extending capture or leaking arbitrary fields', () => {
+  let clock=0,wall=10000
+  const make=()=>createPerformanceDiagnostics({platform:'android',appVersion:'0.6.35',now:()=>clock,wallNow:()=>wall})
+  const initial=make();initial.start();clock=100;wall+=100
+  initial.record({kind:'restore',stage:'source-restore',code:'TIMEOUT',success:false,privatePath:'unshared secret'})
+  const report=initial.checkpoint();assert.equal(report.includes('unshared'),false)
+  const resumed=make();clock=0;wall+=8600
+  assert.equal(resumed.restore(report,8600).elapsedMs,8700)
+  assert.equal(resumed.recentFailures()[0].code,'TIMEOUT')
+  resumed.record({kind:'restore',stage:'process-restart'})
+  assert.equal(JSON.parse(resumed.read()).events.at(-1).atMs,8700)
+  wall+=diagnosticDurationMs('android')
+  assert.equal(resumed.summary().stopReason,'duration')
+  assert.equal(resumed.summary().elapsedMs,86400000)
+  assert.equal(make().restore(report,86400000).recording,false)
+  assert.equal(make().restore(report.slice(0,-1),5).eventCount,0)
 })

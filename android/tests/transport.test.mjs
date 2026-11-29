@@ -50,6 +50,18 @@ test('explicit refresh priority is bounded and user requests default to high pri
   assert.deepEqual(priorities,['high','low','high'])
 })
 
+test('Deck detach carries a scoped absolute budget and an expired step never reaches the host', async () => {
+  const calls=[], target=`${account.serverUrl}/index.php/apps/deck/api/v1.1/boards/7/stacks/8/cards/9/attachments/file/10`
+  const fetch=createSsoFetch({request:async input=>{calls.push(input);return response({url:input.url,status:204,bodyBase64:''})}},account,{nativeEdits:'notes-dates-scheduling'})
+  const deadlineAt=Date.now()+25_000
+  assert.equal((await fetch(target,{method:'DELETE',deadlineAt})).status,204)
+  assert.equal(calls[0].deadlineAt,deadlineAt)
+  await assert.rejects(fetch(target,{method:'DELETE',deadlineAt:Date.now()}),{code:'TIMEOUT'})
+  await assert.rejects(fetch(target,{method:'DELETE',deadlineAt:Infinity}),{code:'VALIDATION'})
+  await assert.rejects(fetch(url,{deadlineAt}),{code:'SECURITY'})
+  assert.equal(calls.length,1)
+})
+
 test('bridge refuses source writes and credential headers before invoking native code', async () => {
   const fetch = createSsoFetch({request: async () => assert.fail('Unsafe request reached native code')}, account)
   for (const method of ['PUT', 'POST', 'DELETE', 'PATCH', 'MOVE', 'MKCOL', 'REPORT']) await assert.rejects(fetch(url, {method}), {code: 'SECURITY'})

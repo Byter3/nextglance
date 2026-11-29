@@ -36,7 +36,7 @@ public class NextcloudSsoPlugin extends Plugin {
     @PluginMethod public synchronized void chooseAttachment(PluginCall call){
         if(attachmentAccount!=null){call.reject("A file picker is already open.","UNAVAILABLE");return;}
         try{
-            String name=call.getString("accountName");ensureCurrent(name,generation);
+            String name=call.getString("accountName");requireActiveRequest();ensureAuthorization(name,authorizationGeneration);
             attachment=null;attachmentAccount=name;attachmentEpoch=accountGeneration;
             android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT);
             intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);intent.setType("*/*");
@@ -62,23 +62,25 @@ public class NextcloudSsoPlugin extends Plugin {
     }
     @PluginMethod public void uploadAttachment(PluginCall call){
         final Attachment selected;final long expected;
-        try{synchronized(this){selected=attachment;attachment=null;expected=generation;ensureCurrent(call.getString("accountName"),expected);if(selected==null||!selected.token.equals(call.getString("token"))||!selected.account.equals(call.getString("accountName"))||selected.epoch!=accountGeneration||System.currentTimeMillis()-selected.created>300000)throw new BridgeFailure("CANCELLED","Choose the attachment again; its selection expired.");}}
+        try{synchronized(this){selected=attachment;expected=authorizationGeneration;requireActiveRequest();ensureAuthorization(call.getString("accountName"),expected);if(selected==null||!selected.token.equals(call.getString("token"))||!selected.account.equals(call.getString("accountName"))||selected.epoch!=accountGeneration||System.currentTimeMillis()-selected.created>300000)throw new BridgeFailure("CANCELLED","Choose the attachment again; its selection expired.");attachment=null;}}
         catch(Exception error){reject(call,error);return;}
         TimedCall timed=new TimedCall(call,"Attachment upload");
         try{timed.pending(requests.submit(()->{
             try{
-                ensureCurrent(selected.account,expected);NativeSourceTransport transport;
-                synchronized(this){if(sourceTransport==null||sourceTransport.isClosed())sourceTransport=new NativeSourceTransport(getContext(),NativeSyncRuntime.savedAccount(getContext()),()->ensureCurrent(selected.account,expected));transport=sourceTransport;}
+                NativeSourceTransport transport = transportFor(selected.account,expected);
+                String cardId = String.valueOf(call.getData().get("cardId"));
+                String attachmentId;
                 try(java.io.InputStream file=getContext().getContentResolver().openInputStream(selected.uri)){
                     if(file==null)throw new BridgeFailure("UNAVAILABLE","The selected file is unavailable.");
-                    transport.upload(String.valueOf(call.getData().get("boardId")),String.valueOf(call.getData().get("stackId")),String.valueOf(call.getData().get("cardId")),selected.name,file,selected.size,timed.remaining());
+                    attachmentId = transport.upload(String.valueOf(call.getData().get("boardId")), String.valueOf(call.getData().get("stackId")), cardId, selected.name, file, selected.size, timed.remaining());
                 }
-                ensureCurrent(selected.account,expected);JSObject result=new JSObject();result.put("uploaded",true);timed.resolve(result);
+                ensureAuthorization(selected.account,expected);
+                JSObject result=new JSObject();result.put("uploaded",true);result.put("attachmentId",attachmentId);timed.resolve(result);
             }catch(Exception error){timed.reject(error);}
         }),requests);}catch(RejectedExecutionException error){timed.reject(new BridgeFailure("NETWORK","Too many requests are pending. Choose the attachment again."));}
     }
     private NativeCacheFile privateCache;
-    private synchronized NativeCacheFile privateCache(){if(privateCache==null)privateCache=new NativeCacheFile(getContext().getFilesDir());return privateCache;}
+    private synchronized NativeCacheFile privateCache(){if(privateCache==null)privateCache=new NativeCacheFile(getContext());return privateCache;}
     @PluginMethod public void cacheFile(PluginCall call){
         final long epoch; synchronized(this){epoch=accountGeneration;}
         final NativeCacheArguments numeric;
@@ -97,15 +99,32 @@ public class NextcloudSsoPlugin extends Plugin {
                     String chunk=call.getString("chunk");if(chunk==null||chunk.length()>((NativeCacheFile.CHUNK+2)/3)*4||chunk.length()%4!=0||!chunk.matches("[A-Za-z0-9+/]*={0,2}"))throw new BridgeFailure("CACHE_FORMAT","Invalid cache chunk.");
                     cache.append(path,token,epoch,owner,numeric.offset(),Base64.decode(chunk,Base64.NO_WRAP),guard);break;
                 }
-                case "commit":cache.commit(path,token,epoch,owner,guard);break;
+                case "commit":{
+                    org.json.JSONArray slots=call.getData().optJSONArray("slots");
+                    if(slots!=null){
+                        if(slots.length()!=2)throw new BridgeFailure("VALIDATION","Invalid cache slot revisions.");
+                        for(int slot=0;slot<2;slot++) {
+                            String member=path.substring(0,path.length()-6)+slot+".json";
+                            Object expected=slots.get(slot);
+                            boolean same=expected==JSONObject.NULL?cache.size(member)==null:expected instanceof String && expected.equals(cache.revision(member));
+                            if(!same)throw new BridgeFailure("CANCELLED","Saved data changed while waiting to write.");
+                        }
+                    }
+                    cache.commit(path,token,epoch,owner,guard);result.put("revision",cache.revision(path));break;
+                }
                 case "abort":cache.abort(path,token,epoch,owner);break;
-                case "remove":cache.remove(path,guard);break;
+                case "remove":{
+                    String expected=call.getString("revision");
+                    if(expected==null||expected.equals(cache.revision(path)))cache.remove(path,guard);
+                    break;
+                }
                 default:throw new BridgeFailure("VALIDATION","Unknown private cache operation.");
             }
             return result;
         }));
     }
-    private String diagnosticExport;
+    private final Object diagnosticExportState = new Object();
+    private String preparedDiagnosticExport;
     private boolean diagnosticChooserOpen;
     private String plannerExport;
     private boolean plannerChooserOpen;
@@ -144,40 +163,79 @@ public class NextcloudSsoPlugin extends Plugin {
         }catch(Exception error){reject(call,error);}
     }
     @PluginMethod
+    public void prepareDiagnosticsExport(PluginCall call) {
+        localWork(call, diagnosticRequests, "Preparing diagnostics export", timed -> {
+            synchronized (diagnosticExportState) {
+                if (diagnosticChooserOpen) throw new BridgeFailure("UNAVAILABLE", "A diagnostics save dialog is already open.");
+                timed.check();
+                try { preparedDiagnosticExport = NativeDiagnosticExport.prepare(getContext(), call.getString("report"), System.currentTimeMillis()); }
+                catch (java.io.IOException error) { throw new BridgeFailure("CACHE_WRITE_FAILED", "The diagnostics report could not be prepared. Use Copy log instead."); }
+                JSObject result = new JSObject(); result.put("token", preparedDiagnosticExport); return result;
+            }
+        });
+    }
+    @PluginMethod
     public void saveDiagnostics(PluginCall call) {
-        if(diagnosticChooserOpen){call.reject("A diagnostics save dialog is already open.","UNAVAILABLE");return;}
-        try {
-            String report=NativeDiagnostics.checked(call.getString("report"));
-            android.content.Intent intent=new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
-            intent.addCategory(android.content.Intent.CATEGORY_OPENABLE);intent.setType("application/json");
-            intent.putExtra(android.content.Intent.EXTRA_TITLE,"NextGlance-diagnostics-"+java.time.Instant.now().toString().replace(':','-')+".json");
-            diagnosticExport=report;diagnosticChooserOpen=true;startActivityForResult(call,intent,"diagnosticsCreated");
-        }catch(Exception error){diagnosticChooserOpen=false;diagnosticExport=null;reject(call,error);}
+        synchronized (diagnosticExportState) {
+            if (diagnosticChooserOpen) { call.reject("A diagnostics save dialog is already open.", "UNAVAILABLE"); return; }
+            String token = call.getString("token");
+            if (!NativeDiagnosticExport.validToken(token) || !token.equals(preparedDiagnosticExport) || call.getData().length() != 1) {
+                call.reject("Prepare the diagnostics report again before saving.", "VALIDATION"); return;
+            }
+            preparedDiagnosticExport = null;
+            try {
+                android.content.Intent intent = new android.content.Intent(android.content.Intent.ACTION_CREATE_DOCUMENT);
+                intent.addCategory(android.content.Intent.CATEGORY_OPENABLE); intent.setType("application/json");
+                intent.putExtra(android.content.Intent.EXTRA_TITLE, "NextGlance-diagnostics-" + java.time.Instant.now().toString().replace(':','-') + ".json");
+                diagnosticChooserOpen = true; startActivityForResult(call, intent, "diagnosticsCreated");
+            } catch (Exception error) {
+                diagnosticChooserOpen = false; call.reject("The diagnostics save dialog could not be opened. Use Copy log instead.", "UNAVAILABLE");
+            }
+        }
     }
     @ActivityCallback
     private void diagnosticsCreated(PluginCall call, ActivityResult activity) {
-        String report=diagnosticExport;diagnosticExport=null;diagnosticChooserOpen=false;
-        if(call==null)return;
-        if(activity.getResultCode()!=android.app.Activity.RESULT_OK||activity.getData()==null||activity.getData().getData()==null){JSObject result=new JSObject();result.put("saved",false);result.put("cancelled",true);call.resolve(result);return;}
-        android.net.Uri uri=activity.getData().getData();
-        localWork(call,controls,"Diagnostics export",timed->{
-            String checked=NativeDiagnostics.checked(report);timed.check();
-            try(java.io.OutputStream output=getContext().getContentResolver().openOutputStream(uri,"wt")){if(output==null)throw new java.io.IOException();output.write(checked.getBytes(java.nio.charset.StandardCharsets.UTF_8));}
-            JSObject result=new JSObject();result.put("saved",true);return result;
-        });
+        synchronized (diagnosticExportState) {
+            diagnosticChooserOpen = false;
+            if (call == null || !"saveDiagnostics".equals(call.getMethodName())) return;
+            String token = call.getString("token");
+            android.net.Uri uri = activity.getData() == null ? null : activity.getData().getData();
+            boolean confirmed = activity.getResultCode() == android.app.Activity.RESULT_OK;
+            localWork(call, diagnosticRequests, "Diagnostics export", timed -> {
+                JSObject result = new JSObject();
+                if (!confirmed) {
+                    try { NativeDiagnosticExport.consume(getContext(), token, System.currentTimeMillis(), false); } catch (Exception ignored) { /* Cancellation stays neutral. */ }
+                    result.put("saved", false); result.put("cancelled", true); return result;
+                }
+                if (uri == null || !"content".equals(uri.getScheme())) throw new BridgeFailure("VALIDATION", "Choose a document through the Android save dialog.");
+                try {
+                    byte[] report = NativeDiagnosticExport.consume(getContext(), token, System.currentTimeMillis(), true);
+                    var resolver = getContext().getContentResolver();
+                    NativeDiagnosticExport.writeVerified(report, () -> resolver.openOutputStream(uri,"w"), () -> resolver.openInputStream(uri), timed::check);
+                } catch (java.io.IOException error) {
+                    throw new BridgeFailure("CACHE_WRITE_FAILED", "The diagnostics file could not be written and verified. Try a local folder or use Copy log.");
+                }
+                result.put("saved", true); return result;
+            });
+        }
     }
     private static final int MAX_RESPONSE = 24 * 1024 * 1024;
     private static final String PREFS = "nextspace-account-selection";
     private final NativeRequestQueue requests = new NativeRequestQueue(2, 16);
+    private final NativeRequestQueue directBulkReads = new NativeRequestQueue(NativeDeadline.FOREGROUND_BULK_READS, 16);
     private final ThreadPoolExecutor accounts = new ThreadPoolExecutor(1, 1, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(4));
     private final ThreadPoolExecutor browserAuthorization = NativeDeadline.executor("browser-authorization", 1, 4);
     private final ThreadPoolExecutor cacheRequests = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32));
+    private final ThreadPoolExecutor editAdmission = NativeDeadline.executor("edit-admission", 1, 8);
     private final ThreadPoolExecutor controls = NativeDeadline.executor("sync-control", 1, 4);
+    private final ThreadPoolExecutor diagnosticRequests = NativeDeadline.executor("diagnostic-checkpoint", 1, 4);
     private final java.util.Set<TimedCall> pendingCalls = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<TimedCall> automaticReads = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private NativeSourceTransport sourceTransport;
     private final java.util.concurrent.ScheduledExecutorService deadlines = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     private long generation;
     private long accountGeneration;
+    private long authorizationGeneration;
     private boolean active = true;
     private final NativeHttp directHttp = new NativeHttp();
     private NativeCredentialStore credentialStore;
@@ -217,7 +275,7 @@ public class NextcloudSsoPlugin extends Plugin {
     public void pollLogin(PluginCall call) {
         execute(call, timed -> {
             NativeLoginFlow.Polled polled = login().poll(call.getString("flowId"));
-            if (!polled.pending()) synchronized (this) { NativeSyncRuntime.cancelAll(getContext()); generation++; accountGeneration++; closeApi(); }
+            if (!polled.pending()) directAuthorizationChanged();
             JSObject result = polled.pending() ? new JSObject() : accountResult(polled.account(), "direct");
             result.put("pending", polled.pending());
             return result;
@@ -227,45 +285,80 @@ public class NextcloudSsoPlugin extends Plugin {
     @PluginMethod
     public void cancelLogin(PluginCall call) {
         NativeLoginFlow.Account committed = login().cancel(call.getString("flowId"));
-        if (committed != null) { NativeSyncRuntime.cancelAll(getContext()); synchronized (this) { generation++; accountGeneration++; closeApi(); } }
+        if (committed != null) directAuthorizationChanged();
         JSObject result = committed == null ? new JSObject() : accountResult(committed, "direct");
         result.put("pending", false);
         call.resolve(result);
     }
 
+    private synchronized void directAuthorizationChanged() {
+        generation++;
+        accountGeneration++;
+        authorizationGeneration++;
+        NativeSyncRuntime.authorizationChanged();
+        closeApi();
+    }
+
     private final class TimedCall {
         final PluginCall call;
         final String stage;
-        final long deadline = android.os.SystemClock.elapsedRealtime() + NativeSyncPolicy.REQUEST_MILLIS;
+        final long deadline;
+        final long budget;
         final java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean();
         final java.util.concurrent.ScheduledFuture<?> timeout;
         volatile java.util.concurrent.Future<?> pending;
         volatile ThreadPoolExecutor owner;
         TimedCall(PluginCall call) { this(call, "Nextcloud request"); }
-        TimedCall(PluginCall call, String stage) {
-            this.call = call; this.stage = stage; pendingCalls.add(this);
+        TimedCall(PluginCall call, String stage) { this(call, stage, NativeSyncPolicy.REQUEST_MILLIS); }
+        TimedCall(PluginCall call, String stage, long budget) {
+            this.call = call; this.stage = stage; this.budget = budget;
+            deadline = android.os.SystemClock.elapsedRealtime() + budget;
+            pendingCalls.add(this);
             timeout = deadlines.schedule(() -> {
                 if (!done.compareAndSet(false, true)) return;
                 java.util.concurrent.Future<?> task = pending; if (task != null) task.cancel(true);
-                ThreadPoolExecutor queue = owner; if (queue != null) queue.purge(); pendingCalls.remove(this);
-                call.reject(stage + " did not finish within 45 seconds. Saved data remains available; retry this operation.", "TIMEOUT");
-            }, NativeSyncPolicy.REQUEST_MILLIS, TimeUnit.MILLISECONDS);
+                ThreadPoolExecutor queue = owner; if (queue != null) queue.purge(); finished();
+                call.reject(timeoutMessage(), "TIMEOUT");
+            }, budget, TimeUnit.MILLISECONDS);
+        }
+        String timeoutMessage() {
+            if (budget != NativeSyncPolicy.REQUEST_MILLIS) return "The Deck attachment check reached its deadline.";
+            if ("Nextcloud change".equals(stage) || "Attachment upload".equals(stage))
+                return stage + " was not confirmed. Refresh the item before attempting the change again.";
+            return stage + " did not finish within 45 seconds. Saved data remains available; retry this operation.";
         }
         void pending(java.util.concurrent.Future<?> value, ThreadPoolExecutor queue) { pending = value; owner = queue; if (done.get()) { value.cancel(true); queue.purge(); } }
         void check() throws Exception {
-            if (android.os.SystemClock.elapsedRealtime() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", stage + " did not finish within 45 seconds. Saved data is preserved; retry this operation.");
+            if (android.os.SystemClock.elapsedRealtime() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", timeoutMessage());
             if (done.get() || Thread.currentThread().isInterrupted()) throw NativeSyncPolicy.failure("CANCELLED", stage + " was stopped. Saved data is preserved.");
         }
         long remaining() { return Math.max(1, deadline - android.os.SystemClock.elapsedRealtime()); }
-        void resolve(JSObject value) { if (done.compareAndSet(false, true)) { timeout.cancel(false); pendingCalls.remove(this); call.resolve(value); } }
-        void reject(Exception error) { if (done.compareAndSet(false, true)) { timeout.cancel(false); pendingCalls.remove(this); NextcloudSsoPlugin.reject(call, error); } }
-        void cancel() { java.util.concurrent.Future<?> task = pending; if (task != null) task.cancel(true); reject(new BridgeFailure("CANCELLED", stage + " was stopped. Saved data is preserved.")); }
+        long elapsed() { return Math.max(0, android.os.SystemClock.elapsedRealtime() - (deadline - budget)); }
+        private void finished() { pendingCalls.remove(this); automaticReads.remove(this); }
+        void resolve(JSObject value) { if (done.compareAndSet(false, true)) { timeout.cancel(false); finished(); call.resolve(value); } }
+        void reject(Exception error) { if (done.compareAndSet(false, true)) { timeout.cancel(false); finished(); NextcloudSsoPlugin.reject(call, error); } }
+        void rejectRequestQueue(boolean diagnostic) {
+            if (!diagnostic) { reject(new BridgeFailure("NETWORK", "Too many Nextcloud requests are pending. Try refreshing again.")); return; }
+            if (done.compareAndSet(false, true)) {
+                timeout.cancel(false); pendingCalls.remove(this);
+                JSObject evidence = new JSObject(); evidence.put("queueFull", true); evidence.put("queueDurationMs", elapsed());
+                call.reject("Too many Nextcloud requests are pending. Try refreshing again.", "NETWORK", evidence);
+            }
+        }
+        void cancel() {
+            java.util.concurrent.Future<?> task = pending; if (task != null) task.cancel(true);
+            ThreadPoolExecutor queue = owner; if (queue != null) queue.purge();
+            reject(new BridgeFailure("CANCELLED", stage + " was stopped. Saved data is preserved."));
+        }
     }
     private void execute(PluginCall call, LocalWork work) {
         TimedCall timed = new TimedCall(call, "Browser authorization");
         try { timed.pending(browserAuthorization.submit(() -> {
             try { timed.check(); JSObject result = work.run(timed); timed.check(); timed.resolve(result); }
-            catch (Exception error) { timed.reject(error); }
+            catch (Exception error) {
+                if (error instanceof NativeLoginFlow.Failure || error instanceof BridgeFailure) timed.reject(error);
+                else timed.reject(new BridgeFailure("FORMAT", "NextGlance could not complete browser authorization. Check the server address and sign in again."));
+            }
         }), browserAuthorization); }
         catch (RejectedExecutionException error) { timed.reject(new BridgeFailure("NETWORK", "Browser authorization is already pending. Retry shortly.")); }
     }
@@ -373,6 +466,7 @@ public class NextcloudSsoPlugin extends Plugin {
                         closeApi();
                         generation++;
                         accountGeneration++;
+                        authorizationGeneration++;
                     }
                 }
                 call.resolve(accountResult(account == null ? null : credentials().current(), "sso"));
@@ -387,6 +481,7 @@ public class NextcloudSsoPlugin extends Plugin {
         try { credentials().clearSelection(); } catch (Exception failure) { reject(call, failure); return; }
         generation++;
         accountGeneration++;
+        authorizationGeneration++;
         closeApi();
         // These are this application's imported tokens only. Never remove the Files app's account.
         AccountImporter.clearAllAuthTokens(getContext());
@@ -395,15 +490,41 @@ public class NextcloudSsoPlugin extends Plugin {
 
     @PluginMethod
     public void request(PluginCall call) {
-        TimedCall timed = new TimedCall(call);
-        final long expected;
-        synchronized (this) { expected = generation; }
+        final long expected, readGeneration;
+        final boolean direct;
+        final String base;
+        synchronized (this) {
+            expected = authorizationGeneration;
+            readGeneration = generation;
+            direct = "direct".equals(preferences().getString("transport", "sso"));
+            base = preferences().getString("serverUrl", null);
+        }
+        String method = call.getString("method", "GET").toUpperCase(Locale.ROOT);
+        final TimedCall timed;
+        try {
+            if (call.getData().has("deadlineAt")) {
+                if (base == null) throw new BridgeFailure("CANCELLED", "The selected Nextcloud account changed.");
+                long budget = NativeRequestPolicy.detachRequestBudget(base, call.getString("url"), method, call.getData().opt("deadlineAt"), System.currentTimeMillis());
+                timed = new TimedCall(call, "Nextcloud request", budget);
+            } else timed = List.of("PUT", "POST", "DELETE", "MKCOL").contains(method) ? new TimedCall(call, "Nextcloud change") : new TimedCall(call);
+        } catch (Exception invalid) { reject(call, invalid); return; }
         try {
             String priority = call.getString("priority", "high");
             if (!"high".equals(priority) && !"low".equals(priority)) { timed.reject(new BridgeFailure("VALIDATION", "Invalid request priority.")); return; }
-            timed.pending(requests.submitRead(() -> performRequest(call, timed, expected), "low".equals(priority)), requests);
+            boolean low = "low".equals(priority);
+            boolean bulkRead = direct && low && List.of("GET", "HEAD", "PROPFIND", "REPORT").contains(method);
+            synchronized (this) {
+                requireActiveRequest();
+                ensureRequestCurrent(call.getString("accountName"), expected, low ? readGeneration : null);
+                if (low) { automaticReads.add(timed); if (timed.done.get()) automaticReads.remove(timed); }
+            }
+            Long foreground = low ? readGeneration : null;
+            if (bulkRead) timed.pending(directBulkReads.submit(() -> performRequest(call, timed, expected, foreground, true)), directBulkReads);
+            else timed.pending(requests.submitRead(() -> performRequest(call, timed, expected, foreground, false), low), requests);
+        } catch (BridgeFailure cancelled) {
+            timed.reject(cancelled);
         } catch (RejectedExecutionException error) {
-            timed.reject(new BridgeFailure("NETWORK", "Too many Nextcloud requests are pending. Try refreshing again."));
+            timed.rejectRequestQueue(Boolean.TRUE.equals(call.getBoolean("diagnostic", false)));
         }
     }
 
@@ -423,11 +544,139 @@ public class NextcloudSsoPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void diagnosticCheckpoint(PluginCall call) {
+        String operation = call.getString("operation", "");
+        if (!List.of("load", "save", "clear").contains(operation)) { call.reject("Invalid troubleshooting storage operation.", "VALIDATION"); return; }
+        localWork(call, diagnosticRequests, "Troubleshooting checkpoint", timed -> {
+            JSObject result = new JSObject();
+            long now = System.currentTimeMillis();
+            try {
+                switch (operation) {
+                    case "load": {
+                        var saved = NativeDiagnosticCheckpoint.read(getContext(), now);
+                        if (saved != null) {
+                            result.put("report", saved.report()); result.put("gapMs", saved.gapMs());
+                            result.put("processRestart", saved.processRestart()); result.put("activityCreateMs", saved.activityCreateMs());
+                        }
+                        break;
+                    }
+                    case "save": NativeDiagnosticCheckpoint.save(getContext(), call.getString("report"), now); break;
+                    case "clear": NativeDiagnosticCheckpoint.clear(getContext()); break;
+                }
+                return result;
+            } catch (NativeLoginFlow.Failure invalid) { throw invalid; }
+            catch (Exception error) {
+                String code = "load".equals(operation) ? "CACHE_READ_FAILED" : "CACHE_WRITE_FAILED";
+                throw new BridgeFailure(code, "The troubleshooting checkpoint could not be accessed.");
+            }
+        });
+    }
+
+    @PluginMethod
     public void configureSync(PluginCall call) {
         localWork(call, controls, "Background sync settings", timed -> {
             var settings = com.google.gson.JsonParser.parseString(call.getObject("settings", new JSObject()).toString()).getAsJsonObject();
             var background = NativeSyncRuntime.configure(getContext(), call.getString("accountName"), settings, timed::check);
+            var session = NativeSyncRuntime.session(getContext(), call.getString("accountName"));
+            scheduleDurableEdits(session, false);
+            if (NativeSyncDatabase.forContext(session.context()).hasReadyWork(NativeSyncRuntime.key(session)))
+                scheduleDurableEdits(session, true);
             JSObject result = new JSObject(); result.put("background", new JSObject(background.toString())); return result;
+        });
+    }
+
+    @PluginMethod
+    public void durableSync(PluginCall call) {
+        final NativeSyncRuntime.Session session;
+        try { session = NativeSyncRuntime.session(getContext(), call.getString("accountName")); }
+        catch (Exception error) { reject(call, error); return; }
+        String operation = call.getString("operation", "");
+        ThreadPoolExecutor executor = switch (operation) {
+            case "enqueue", "retry", "discard" -> editAdmission;
+            default -> cacheRequests;
+        };
+        localWork(call, executor, "Saved edit storage", timed -> {
+            session.checkEdit();
+            timed.check();
+            var database = NativeSyncDatabase.forContext(session.context());
+            String key = NativeSyncRuntime.key(session);
+            boolean supported = NativeDurableEdits.supported();
+            JSObject result = new JSObject();
+            result.put("supported", supported);
+            try {
+                switch (operation) {
+                    case "list" -> {
+                        var queue = database.queue(key, call.getString("revision"));
+                        result.put("revision", queue.revision());
+                        if (queue.entries() != null) result.put("entries", new org.json.JSONArray(queue.entries().toString()));
+                    }
+                    case "enqueue" -> {
+                        if (!supported)
+                            throw new BridgeFailure("UNAVAILABLE", "This Android JavaScript provider cannot send saved edits in the background.");
+                        var entry = com.google.gson.JsonParser.parseString(call.getObject("entry", new JSObject()).toString()).getAsJsonObject();
+                        new NativeDurableEditPolicy(session.account(), entry, false);
+                        scheduleDurableEdits(session, false);
+                        session.checkEdit();
+                        timed.check();
+                        var row = database.enqueue(key, entry);
+                        result.put("entry", new JSObject(row.toString()));
+                        result.put("scheduled", scheduleDurableEdits(session, true));
+                    }
+                    case "retry" -> {
+                        String id = call.getString("id");
+                        boolean changed = false;
+                        if (supported) {
+                            var row = database.get(key, id);
+                            if (row != null) {
+                                if (!NativeDurableEditPolicy.canRetry(row))
+                                    throw new BridgeFailure("CONFLICT", "Nextcloud may already have created this item. Review it before sending another creation.");
+                                session.checkEdit();
+                                timed.check();
+                                changed = database.retry(key, id);
+                            }
+                        }
+                        result.put("changed", changed);
+                        if (changed) result.put("scheduled", scheduleDurableEdits(session, true));
+                    }
+                    case "discard", "acknowledge" -> {
+                        String id = call.getString("id");
+                        boolean changed = "discard".equals(operation) ? database.discard(key, id) : database.acknowledge(key, id);
+                        result.put("changed", changed);
+                        if (changed && "discard".equals(operation) && database.hasReadyWork(key))
+                            result.put("scheduled", scheduleDurableEdits(session, true));
+                    }
+                    case "kick" -> {
+                        scheduleDurableEdits(session, false);
+                        if (database.hasReadyWork(key))
+                            result.put("scheduled", scheduleDurableEdits(session, true));
+                    }
+                    default -> throw new BridgeFailure("VALIDATION", "The saved edit action is invalid.");
+                }
+                session.checkEdit();
+                return result;
+            } catch (android.database.sqlite.SQLiteException error) {
+                throw new BridgeFailure("list".equals(operation) ? "CACHE_READ_FAILED" : "CACHE_WRITE_FAILED",
+                        "The saved edit storage could not be accessed. Check Android storage and try again.");
+            }
+        });
+    }
+
+    private static boolean scheduleDurableEdits(NativeSyncRuntime.Session session, boolean now) {
+        try {
+            return now ? NativeDurableEdits.wake(session) : NativeDurableEdits.armRecovery(session);
+        } catch (Exception unavailable) {
+            // Scheduler availability never changes the outcome of a committed edit.
+            return false;
+        }
+    }
+
+    @PluginMethod
+    public void enqueuePlannerUpload(PluginCall call) {
+        localWork(call,controls,"Pending planner upload",timed->{
+            var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));
+            timed.check();
+            NativePlannerUploads.enqueue(session);
+            return new JSObject();
         });
     }
 
@@ -504,37 +753,58 @@ public class NextcloudSsoPlugin extends Plugin {
         return values;
     }
 
-    private void performRequest(PluginCall call, TimedCall timed, long expected) {
+    private void performRequest(PluginCall call, TimedCall timed, long expected, Long foreground, boolean bulkRead) {
         String target = call.getString("url"), name = call.getString("accountName");
+        long queueMs = Boolean.TRUE.equals(call.getBoolean("diagnostic", false)) ? timed.elapsed() : -1;
         try {
             timed.check();
             String method = call.getString("method", "GET").toUpperCase(Locale.ROOT), body = call.getString("body");
             Map<String, List<String>> headers = requestHeaders(call.getObject("headers", new JSObject()));
             Integer limit = call.getInt("maxBytes", MAX_RESPONSE);
             if (limit == null) throw new BridgeFailure("VALIDATION", "Invalid response size limit.");
-            NativeSourceTransport transport;
-            synchronized (this) {
-                ensureCurrent(name, expected);
-                if (sourceTransport == null || sourceTransport.isClosed()) sourceTransport = new NativeSourceTransport(getContext(), NativeSyncRuntime.savedAccount(getContext()), () -> ensureCurrent(name, expected));
-                transport = sourceTransport;
-            }
-            NativeSourceTransport.Reply response = transport.request(target, method, headers, body, limit, timed.remaining());
-            ensureCurrent(name, expected);
+            ensureRequestCurrent(name, expected, foreground);
+            NativeSourceTransport transport = transportFor(name, expected);
+            timed.check();
+            NativeSourceTransport.Reply response = transport.request(target, method, headers, body, limit, timed.remaining(), bulkRead);
+            ensureRequestCurrent(name, expected, foreground);
             if (response.status() == 401) NativeSyncRuntime.cancelAll(getContext());
             if (List.of("PUT", "POST", "DELETE").contains(method) && response.status() >= 200 && response.status() < 300) {
                 NativeSyncRuntime.mutated(getContext(), name, target);
             }
             JSObject resultHeaders = new JSObject(); response.headers().forEach(resultHeaders::put);
-            timed.resolve(result(response.status(), response.statusSource(), resultHeaders, target, response.body()));
+            JSObject output = result(response.status(), response.statusSource(), resultHeaders, target, response.body());
+            if (queueMs >= 0) output.put("queueDurationMs", queueMs);
+            timed.resolve(output);
         } catch (Exception error) {
-            try { ensureCurrent(name, expected); } catch (BridgeFailure stale) { timed.reject(stale); return; }
+            try { ensureRequestCurrent(name, expected, foreground); } catch (BridgeFailure stale) { timed.reject(stale); return; }
             timed.reject(error);
         }
     }
 
-    private synchronized void ensureCurrent(String name, long expected) throws BridgeFailure {
-        if (!active || generation != expected || name == null || !name.equals(preferences().getString("name", null)))
-            throw new BridgeFailure("CANCELLED", "This request belongs to an inactive app session. Refresh after returning to NextGlance.");
+    private synchronized void requireActiveRequest() throws BridgeFailure {
+        if (!active) throw new BridgeFailure("CANCELLED", "NextGlance was in the background before this request was sent. Return to the app and retry.");
+    }
+
+    private synchronized void ensureAuthorization(String name, long expected) throws BridgeFailure {
+        ensureRequestCurrent(name, expected, null);
+    }
+
+    private synchronized void ensureRequestCurrent(String name, long expected, Long foreground) throws BridgeFailure {
+        checkedRequestSession(name, preferences().getString("name", null), expected, authorizationGeneration, foreground, generation, active);
+    }
+
+    static void checkedRequestSession(String name, String selected, long expected, long authorized, Long foreground, long activity, boolean visible) throws BridgeFailure {
+        if (authorized != expected || name == null || !name.equals(selected))
+            throw new BridgeFailure("CANCELLED", "The selected Nextcloud account or authorization changed.");
+        if (foreground != null && (!visible || activity != foreground))
+            throw new BridgeFailure("CANCELLED", "The automatic source request was paused in the background.");
+    }
+
+    private synchronized NativeSourceTransport transportFor(String name, long expected) throws Exception {
+        ensureAuthorization(name, expected);
+        if (sourceTransport == null || sourceTransport.isClosed())
+            sourceTransport = new NativeSourceTransport(getContext(), NativeSyncRuntime.savedAccount(getContext()), () -> ensureAuthorization(name, expected));
+        return sourceTransport;
     }
 
     private SingleSignOnAccount checkedAccount(String name) throws Exception {
@@ -558,23 +828,28 @@ public class NextcloudSsoPlugin extends Plugin {
 
     @Override
     protected void handleOnStop() {
-        // Release only foreground transport. Scheduled jobs own their independent native session.
-        // A late result from that activity generation cannot repopulate a new account/session.
-        synchronized (this) { active = false; generation++; attachment=null; closeApi(); }
+        List<TimedCall> reads;
+        synchronized (this) { active = false; generation++; reads = List.copyOf(automaticReads); }
+        // Admitted user requests retain their own deadline and account guard.
+        for (TimedCall read : reads) read.cancel();
         NativeSyncRuntime.foreground(false);
+        NativeDeadline.cleanup(()->NativePlannerUploads.rearm(getContext(),true));
     }
 
     @Override
     protected void handleOnDestroy() {
         login().invalidate();
-        synchronized (this) { active = false; generation++; accountGeneration++; attachment=null; closeApi(); }
+        synchronized (this) { active = false; generation++; accountGeneration++; authorizationGeneration++; attachment=null; closeApi(); }
         NativeSyncRuntime.foreground(false);
         for (TimedCall pending : pendingCalls) pending.cancel();
         requests.shutdownNow();
+        directBulkReads.shutdownNow();
         accounts.shutdownNow();
         browserAuthorization.shutdownNow();
         cacheRequests.shutdownNow();
+        editAdmission.shutdownNow();
         controls.shutdownNow();
+        diagnosticRequests.shutdownNow();
         deadlines.shutdownNow();
     }
 

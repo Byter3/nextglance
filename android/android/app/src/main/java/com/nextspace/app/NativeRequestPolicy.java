@@ -21,11 +21,28 @@ import com.google.gson.stream.JsonToken;
 final class NativeRequestPolicy {
     private static final int MAX_QUERY = 1024 * 1024;
     private static final int MAX_METADATA = 8 * 1024 * 1024;
+    private static final String DECK_MEMBER = "boards/[1-9]\\d*/stacks/[1-9]\\d*/cards/[1-9]\\d*";
+    private static final String DECK_FILE_DETACH = "index\\.php/apps/deck/api/v1\\.1/" + DECK_MEMBER + "/attachments/file/[1-9]\\d*";
+    private static final String DECK_DETACH_READ = "index\\.php/apps/deck/api/v1\\.(?:0/" + DECK_MEMBER + "|1/" + DECK_MEMBER + "(?:/attachments)?)";
     static String davReadMode(String transport) {
         return "direct".equals(transport) ? "report" : "propfind-get";
     }
     static String nativeEdits(String transport) {
         return "direct".equals(transport) || "sso".equals(transport) ? "notes-dates-scheduling" : null;
+    }
+
+    static long detachRequestBudget(String base, String target, String method, Object deadlineAt, long now) throws Exception {
+        double deadline = deadlineAt instanceof Number number ? number.doubleValue() : Double.NaN;
+        if (!Double.isFinite(deadline) || deadline <= 0 || deadline > 9007199254740991d || Math.rint(deadline) != deadline)
+            throw NativeSyncPolicy.failure("VALIDATION", "Invalid Deck attachment deadline.");
+        URI uri = checkedTarget(base, target);
+        int offset = trimTrailingSlashes(new URI(base).getPath()).length() + 1;
+        String path = uri.getPath().length() < offset ? "" : uri.getPath().substring(offset);
+        if (uri.getRawQuery() != null || !("DELETE".equals(method) && path.matches(DECK_FILE_DETACH) || "GET".equals(method) && path.matches(DECK_DETACH_READ)))
+            throw NativeSyncPolicy.failure("SECURITY", "This deadline is only valid for Deck attachment checks.");
+        long remaining = (long) deadline - now;
+        if (remaining <= 0) throw NativeSyncPolicy.failure("TIMEOUT", "The Deck attachment check reached its deadline.");
+        return Math.min(25_000L, remaining);
     }
 
     static void checkedRequest(String transport, String base, String username, String target, String method,
@@ -118,7 +135,7 @@ final class NativeRequestPolicy {
             throw new NativeLoginFlow.Failure("LIMIT", "The native write exceeds its body limit.");
 
         boolean share="POST".equals(method)&&"ocs/v2.php/apps/files_sharing/api/v1/shares".equals(path)&&"format=json".equals(uri.getRawQuery());
-        boolean detach="DELETE".equals(method)&&path.matches("index\\.php/apps/deck/api/v1\\.1/boards/[1-9]\\d*/stacks/[1-9]\\d*/cards/[1-9]\\d*/attachments/file/[1-9]\\d*");
+        boolean detach="DELETE".equals(method)&&path.matches(DECK_FILE_DETACH);
         if(uri.getRawQuery()!=null&&!share)throw new NativeLoginFlow.Failure("VALIDATION","Unsupported native query parameters.");
         if(share){
             JsonObject value=jsonBody(headers,body);List<String> allowed=List.of("path","shareType","shareWith","permissions");fields(value,allowed,allowed);

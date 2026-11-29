@@ -1,3 +1,5 @@
+const { isDeepStrictEqual } = require('node:util')
+
 function safeUrl(raw, server = false) {
   if (typeof raw !== 'string' || raw.length > 4096) throw new Error('Enter a valid Nextcloud HTTPS address.')
   let url
@@ -45,6 +47,12 @@ class LoginFlowRegistry {
   finish(entry) { if (this.entries.get(entry.id) === entry) this.entries.delete(entry.id) }
 }
 
+function sourceRecordCounts(records) {
+  const counts = new Map()
+  for (const record of records) counts.set(record.source, (counts.get(record.source) || 0) + 1)
+  return counts
+}
+
 function reconcileCache(before, incoming, sourceNames) {
   const statuses = sourceNames.map(source => {
     const status = incoming.statuses.find(status => status.source === source) || { source, state: 'error', count: 0, message: 'This source did not return a status.' }
@@ -68,8 +76,9 @@ function reconcileCache(before, incoming, sourceNames) {
   const collections = new Map(before.collections.filter(collection => !successful.has(collection.source) && retainCollection(collection)).map(collection => [collection.id, collection]))
   for (const record of incoming.records) if (sourceNames.includes(record.source) && retainRecord(record)) records.set(recordKey(record), record)
   for (const collection of incoming.collections) if (sourceNames.includes(collection.source) && retainCollection(collection)) collections.set(collection.id, collection)
+  const counts = sourceRecordCounts(records.values())
   for (const status of statuses) {
-    status.count = [...records.values()].filter(record => record.source === status.source).length
+    status.count = counts.get(status.source) || 0
     if (denied.has(status.source)) status.message = `${status.message || 'Access to this source was denied.'} Its cached content was removed from this device.`
     else if (!successful.has(status.source) && status.count) status.message = `${status.message || 'This source is unavailable.'} Showing ${status.count} available or cached items; editing waits for a successful refresh.`
   }
@@ -92,15 +101,17 @@ function reconcileRefreshedCache(before, current, incoming, sourceNames) {
   const revoked = new Set(incoming.statuses.flatMap(status => status.revokedCollectionIds || []))
   const allowed = item => !denied.has(item.source) && !revoked.has(item.collectionId || item.id)
   for (const record of current.records) {
-    if (allowed(record) && JSON.stringify(previous.get(key(record))) !== JSON.stringify(record)) records.set(key(record), record)
+    const identity = key(record)
+    if (allowed(record) && !isDeepStrictEqual(previous.get(identity), record)) records.set(identity, record)
   }
   const previousCollections = new Map(before.collections.map(item => [item.id, item]))
   const collections = new Map(result.cache.collections.map(item => [item.id, item]))
   for (const collection of current.collections) {
-    if (allowed(collection) && JSON.stringify(previousCollections.get(collection.id)) !== JSON.stringify(collection)) collections.set(collection.id, collection)
+    if (allowed(collection) && !isDeepStrictEqual(previousCollections.get(collection.id), collection)) collections.set(collection.id, collection)
   }
   result.cache.records = [...records.values()]; result.cache.collections = [...collections.values()]
-  result.cache.statuses = result.cache.statuses.map(status => ({...status, count: result.cache.records.filter(record => record.source === status.source).length}))
+  const counts = sourceRecordCounts(result.cache.records)
+  result.cache.statuses = result.cache.statuses.map(status => ({...status, count: counts.get(status.source) || 0}))
   return result
 }
 

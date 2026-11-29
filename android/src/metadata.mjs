@@ -178,7 +178,8 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
     }
     // When the durable local snapshot is also the upload basis, store it once.
     if (persisted.publication && jsonEqual(next.publication.local, next.workspace)) delete persisted.publication.local
-    try { await (context ? context.wait(cache.save(key, persisted, {isCurrent: () => {context.check(); return true}})) : cache.save(key, persisted)) }
+    const write = () => cache.save(key, persisted, {requireAdopted:true,...(context?{isCurrent: () => {context.check(); return true}}:{})})
+    try { await (context ? context.wait(write()) : write()) }
     catch (error) { error.syncStage = 'local-cache'; throw error }
     active(); context?.check(); value = next
     if (publish) return state()
@@ -337,6 +338,26 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
   return {
     load,
     getState: () => { requireLoaded(); return state() },
+    hasPendingUpload: () => {
+      requireLoaded()
+      return value.ready && !value.conflict && value.status !== 'conflict' && !blockedFolder(value.errorCode) &&
+        Boolean(value.publication || !sharedEqual(value.workspace, value.baseline))
+    },
+    adoptSaved: ({isCurrent = () => true, stopped} = {}) => exclusive(async () => {
+      requireLoaded()
+      if (!isCurrent() || typeof cache.loadChanged !== 'function') return false
+      const reading = cache.loadChanged(key)
+      const saved = await (stopped ? Promise.race([reading, stopped]) : reading)
+      active()
+      if (!isCurrent() || !saved.changed || !saved.value) return false
+      const next = cache.validatedLoads ? saved.value : validateEnvelope(saved.value, key)
+      if (next.revision < value.revision) return false
+      if (typeof saved.confirm !== 'function' || !saved.confirm()) throw problem('Saved planner data changed while reopening.', 'PLANNER_READ_CHANGED')
+      value = next
+      folder.cache.clear()
+      folder.setCheckpoint(value.checkpoint)
+      return true
+    }),
     saveWorkspace: (workspace, expectedRevision, records = observedRecords) => exclusive(async () => {
       requireLoaded(); requireRevision(expectedRevision)
       if (!value.ready) throw problem('Load your existing saved Spaces from Nextcloud before editing.', 'METADATA_NOT_READY')

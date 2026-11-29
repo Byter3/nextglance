@@ -25,26 +25,60 @@ export function checkedAccount(value) {
   return {name: value.name, serverUrl: normalizeServerUrl(value.serverUrl), username: value.username}
 }
 
-/** Private adapter/cache data is never returned to presentation consumers. */
-export function publicSnapshot(state) {
+function sourceAccess(state) {
   const explicit = Array.isArray(state.nativeWriteSources)
-  const verified = new Set(explicit ? state.nativeWriteSources : state.statuses.filter(status => status.state === 'connected' && status.cached !== true).map(status => status.source))
-  const collectionsById = new Map(state.collections.map(collection => [collection.id, collection]))
+  return {explicit, verified: new Set(explicit ? state.nativeWriteSources : state.statuses.filter(status => status.state === 'connected' && status.cached !== true).map(status => status.source))}
+}
+function projectRecords(records, collections, {explicit, verified}) {
+  const collectionsById = explicit ? new Map(collections.map(collection => [collection.id, collection])) : null
   // Source documents can be much larger than the visible records. Project them
   // out BEFORE copying, while still isolating every public snapshot from callers.
-  const records = state.records.map(({remote, identity, ...record}) => {
-    const publicIdentity = publicTaskIdentity({...record, identity})
+  return records.map(({remote, identity, ...record}) => {
+    const publicIdentity = publicTaskIdentity({source:record.source, identity})
     if (publicIdentity) record.identity = publicIdentity
     const category = record.source === 'notes' && typeof remote?.category === 'string' ? remote.category : undefined
     if (category !== undefined) record.remote = {category}
-    const collection = collectionsById.get(record.collectionId)
+    const collection = collectionsById?.get(record.collectionId)
     const permitted = !explicit || collection?.source === record.source && !collection.readonly
-    return verified.has(record.source) && permitted ? record : {...record, readonly: true}
+    if (!verified.has(record.source) || !permitted) record.readonly = true
+    return record
   })
-  const collections = state.collections.map(({remote, ...collection}) => {
-    return verified.has(collection.source) ? collection : {...collection, readonly: true}
+}
+function projectCollections(collections, {verified}) {
+  return collections.map(({remote, ...collection}) => {
+    if (!verified.has(collection.source)) collection.readonly = true
+    return collection
   })
-  return clone({...state, ...(state.metadata ? {metadata: {ready: state.metadata.ready}} : {}), records, collections})
+}
+function snapshotFields({records, collections, ...fields}) {
+  if (fields.metadata) fields.metadata = {ready: fields.metadata.ready}
+  return fields
+}
+
+/** Private adapter/cache data is never returned to presentation consumers. */
+export function publicSnapshot(state) {
+  const access = sourceAccess(state)
+  const records = projectRecords(state.records, state.collections, access)
+  const collections = projectCollections(state.collections, access)
+  return clone({...snapshotFields(state), records, collections})
+}
+
+/** Trusted worker port. Private rows are replaced on restore, refresh and edit.
+ * The detached projections stay in the worker until postMessage copies them.
+ */
+export function createWorkerSnapshot() {
+  let previous
+  return state => {
+    const access = sourceAccess(state), serverUrl = state.connection?.serverUrl, username = state.connection?.username
+    const sameAccess = previous && previous.serverUrl === serverUrl && previous.username === username && previous.access.explicit === access.explicit &&
+      previous.access.verified.size === access.verified.size && [...access.verified].every(source => previous.access.verified.has(source))
+    const sameCollections = sameAccess && previous.privateCollections === state.collections
+    const sameRecords = sameCollections && previous.privateRecords === state.records
+    const records = sameRecords ? previous.records : clone(projectRecords(state.records, state.collections, access))
+    const collections = sameCollections ? previous.collections : clone(projectCollections(state.collections, access))
+    previous = {access, serverUrl, username, privateRecords:state.records, privateCollections:state.collections, records, collections}
+    return {...clone(snapshotFields(state)), records, collections}
+  }
 }
 
 function validateSourceCache(value, accountKey) {

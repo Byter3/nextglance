@@ -24,8 +24,11 @@ export interface NextspaceHostOptions {
   manualConnection?: boolean
   canMutateNative?: boolean
   nativeOperations?: readonly (keyof WorkspaceApi)[]
+  deckDescriptionBaseline?: boolean
   canExportWorkspace?: boolean
   mobileHost?: boolean
+  nativeActivityLifecycle?: boolean
+  systemAppearance?: {read: () => Promise<boolean>; subscribe: (listener: (dark: boolean) => void) => () => void}
   weekendPreferences?: WeekendPreferencesPort
   selectAccount?: () => Promise<State>
   subscribe?: (listener: (state: State) => void) => () => void

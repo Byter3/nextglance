@@ -14,7 +14,7 @@ test('UI diagnostics only samples during recording, aggregates scroll/frame stal
   t.mock.method(globalThis,'setInterval',()=>{throw new Error('Diagnostics must not install an idle polling loop')})
   const recorder=createPerformanceDiagnostics({now:()=>clock,platform:'android',appVersion:'0.6.4'}),api={getDiagnostics:()=>recorder.summary(),recordDiagnostic:event=>recorder.record(event)}
   const renderer=createRenderer({insert(){},remove(){},patchProp(){},createElement:()=>({}),createText:()=>({}),createComment:()=>({}),setText(){},setElementText(){},parentNode:()=>null,nextSibling:()=>null})
-  const app=renderer.createApp({setup(){hook=useUiDiagnostics(api);return()=>null}});app.mount({})
+  const app=renderer.createApp({setup(){hook=useUiDiagnostics(api,{sparse:true});return()=>null}});app.mount({})
   t.after(()=>{app.unmount();Object.assign(globalThis,saved)})
   const tick=time=>{clock=time;const callbacks=[...frames.values()];frames.clear();callbacks.forEach(fn=>fn(time))}
   assert.equal(frames.size,0)

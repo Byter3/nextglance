@@ -60,11 +60,23 @@ function relativePath(account, target) {
   return parts.join('/')
 }
 
+const deckMember = 'boards/[1-9]\\d*/stacks/[1-9]\\d*/cards/[1-9]\\d*'
+const detachMember = new RegExp(`^index\\.php/apps/deck/api/v1\\.1/${deckMember}/attachments/file/[1-9]\\d*$`)
+const detachRead = new RegExp(`^index\\.php/apps/deck/api/v1\\.(?:0/${deckMember}|1/${deckMember}(?:/attachments)?)$`)
+
+export function checkDeckDetachDeadline(account, target, method, deadlineAt, now = Date.now()) {
+  if (!Number.isSafeInteger(deadlineAt) || deadlineAt <= 0) throw fail('Invalid Deck attachment deadline.', 'VALIDATION')
+  const path = relativePath(account, target)
+  if (new URL(target).search || !(method === 'DELETE' && detachMember.test(path) || method === 'GET' && detachRead.test(path)))
+    throw fail('This deadline is only valid for Deck attachment checks.')
+  if (deadlineAt <= now) throw fail('The Deck attachment check reached its deadline.', 'TIMEOUT')
+}
+
 /** Admit only request representations used by Notes/tags, dates and scheduling. */
 export function checkNativeWrite(account, target, method, headers, body) {
   const path = relativePath(account, target), query = new URL(target).search
   const share=method==='POST'&&path==='ocs/v2.php/apps/files_sharing/api/v1/shares'&&query==='?format=json'
-  const detach=method==='DELETE'&&/^index\.php\/apps\/deck\/api\/v1\.1\/boards\/[1-9]\d*\/stacks\/[1-9]\d*\/cards\/[1-9]\d*\/attachments\/file\/[1-9]\d*$/.test(path)
+  const detach=method==='DELETE'&&detachMember.test(path)
   if(query&&!share)throw fail('Unsupported native query parameters.')
   if (body != null && (typeof body !== 'string' || bytes(body) > MAX_BODY)) throw fail('The native write exceeds its body limit.', 'LIMIT')
 

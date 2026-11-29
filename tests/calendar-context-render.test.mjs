@@ -24,3 +24,27 @@ test('actual Calendar/Month and Overview render pinned labels and the collapsed 
     assert.match(overview,/aria-label="Expand work list"/);assert.match(overview,/timeline-point-title/)
   }finally{await server.close()}
 })
+
+test('the inspector checks each displayed booking against calendar history only once',async()=>{
+  const server=await createServer({root:fileURLToPath(new URL('../packages/ui',import.meta.url)),configFile:false,plugins:[vue()],server:{middlewareMode:true,ws:false},logLevel:'error',optimizeDeps:{noDiscovery:true}})
+  try{
+    const {default:CalendarConnections}=await server.ssrLoadModule('/src/CalendarConnections.vue')
+    const card={id:'card',kind:'card',title:'Draft review'}
+    const event={id:'booking',kind:'event',title:'Review session',start:'2026-11-09T11:00:00Z',end:'2026-11-09T12:00:00Z'}
+    const overlapping={...event,id:'meeting',title:'Studio meeting',end:'2026-11-09T11:30:00Z'}
+    let historyReads=0
+    const history={id:'historical-booking',kind:'event',get start(){historyReads++;return '2000-01-01T10:00:00Z'},end:'2000-01-01T11:00:00Z'}
+    const records=[card,event,overlapping,history]
+    const relations=[{id:'related-booking',type:'scheduled_during',fromId:card.id,toId:event.id}]
+    const render=record=>renderToString(createSSRApp({render:()=>h(CalendarConnections,{record,records,relations,locked:false,canSchedule:true,calendarAvailable:true,pending:false,colorFor:()=>'#123456'})}))
+    const cardPanel=await render(card)
+    assert.match(cardPanel,/Overlaps 1 other busy booking/)
+    assert.match(cardPanel,/Studio meeting/)
+    assert.equal(historyReads,1)
+    historyReads=0
+    const eventPanel=await render(event)
+    assert.match(eventPanel,/Overlapping busy bookings/)
+    assert.match(eventPanel,/Studio meeting/)
+    assert.equal(historyReads,1)
+  }finally{await server.close()}
+})

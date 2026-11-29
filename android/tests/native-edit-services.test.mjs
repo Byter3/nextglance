@@ -8,9 +8,11 @@ import {reconcileIdentities} from '@nextspace/core/identity.mjs'
 import {createSchedulingJournal,schedulingRequest,checkedSchedulingJournal} from '../src/scheduling.mjs'
 import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {mergeEditedRefresh} from '../src/native-edits.mjs'
+import {runHeadlessNativeEdit} from '../src/headless-native-edit.mjs'
 
 const base = 'https://fixture.invalid/nextcloud', dav = `${base}/remote.php/dav/`, principal = `${dav}principals/users/tester/`, home = `${dav}calendars/tester/`, calendar = `${home}work/`
 const notes = `${base}/index.php/apps/notes/api/v1/notes`, cards = `${base}/index.php/apps/deck/api/v1.0/boards/1/stacks/2/cards/3`
+const attachmentCard = cards.replace('/api/v1.0/', '/api/v1.1/')
 const clone = value => structuredClone(value), tick = () => new Promise(resolve => setImmediate(resolve))
 const deferred = () => { let resolve; const promise = new Promise(yes => { resolve = yes }); return {promise, resolve} }
 const escape = value => String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
@@ -18,7 +20,7 @@ const row = (href, props) => `<d:response><d:href>${href}</d:href><d:propstat><d
 const multi = rows => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">${rows}</d:multistatus>`, {status:207})
 const ics = lines => ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Fixture//EN',...lines,'END:VCALENDAR',''].join('\r\n')
 
-async function fixture({isNative = false, metadataReady = true} = {}) {
+async function fixture({isNative = false, metadataReady = true, durable = false} = {}) {
   let time = 0, noteSequence = 1, fileSequence = 1, capabilities = {davReadMode:'report',nativeEdits:'notes-dates-scheduling'}
   const calls = [], cacheValues = new Map(), sources = new Map([[`${calendar}task.ics`, {etag:'"file-1"', body:ics(['BEGIN:VTODO','UID:task','SUMMARY:Work item','END:VTODO'])}]])
   const f = {
@@ -47,11 +49,13 @@ async function fixture({isNative = false, metadataReady = true} = {}) {
     if(url===`${base}/ocs/v2.php/apps/files_sharing/api/v1/shares?format=json`&&input.method==='POST'){f.attachments=[{id:4,type:'file',data:'brief.md',extendedData:{fileid:7,path:'/Notes/brief.md'}}];f.card={...f.card,lastModified:f.card.lastModified+1,attachmentCount:1};return Response.json({ocs:{meta:{statuscode:200},data:{id:4}}})}
     if(url.includes('/deck/api/v1.1/')&&url.includes('/attachments')){
       if(input.method==='DELETE'){
-        assert.equal(url,`${cards.replace('/api/v1.0/','/api/v1.1/')}/attachments/file/4`)
-        f.attachments=[];f.card={...f.card,lastModified:f.card.lastModified+1,attachmentCount:0};return new Response(null,{status:204})
+        assert.equal(url,`${attachmentCard}/attachments/file/4`)
+        if(f.beforeDetach)await f.beforeDetach()
+        f.attachments=[];f.card={...f.card,lastModified:f.card.lastModified+1,attachmentCount:0,ETag:`"card-${f.card.lastModified+1}"`};return new Response(null,{status:204})
       }
       return Response.json(f.attachments)
     }
+    if(url===attachmentCard)return Response.json({...f.card,attachments:f.attachments.map(item=>({...item,cardId:f.card.id}))},{headers:{ETag:f.card.ETag}})
     if(url===dav)return multi(row(dav,`<d:current-user-principal><d:href>${principal}</d:href></d:current-user-principal>`))
     if(url===principal)return multi(row(principal,`<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>${f.scheduling?`<c:calendar-user-address-set><d:href>mailto:${f.scheduling.email}</d:href></c:calendar-user-address-set><c:schedule-outbox-URL><d:href>${home}outbox/</d:href></c:schedule-outbox-URL><d:displayname>Fixture owner</d:displayname>`:''}`))
     if(url===home+'outbox/')return multi(row(url,`<d:current-user-privilege-set>${f.scheduling?.send===false?'':'<d:privilege><c:schedule-send/></d:privilege>'}</d:current-user-privilege-set>`))
@@ -70,7 +74,7 @@ async function fixture({isNative = false, metadataReady = true} = {}) {
         if(headers.get('If-None-Match')==='*' && existing || headers.has('If-Match') && headers.get('If-Match')!==existing?.etag)return new Response(null,{status:412})
         const etag=`"file-${++fileSequence}"`; sources.set(url,{body:input.body,etag})
         if(f.loseCreate&&headers.has('If-None-Match')){f.loseCreate=false;throw new Error('Lost response after native commit')}
-        return new Response(null,{status:201,headers:{ETag:etag}})
+        return new Response(null,{status:201,headers:{ETag:f.createEtag===false&&headers.has('If-None-Match')?'':etag}})
       }
       if(f.failEventReads&&existing?.body.includes('BEGIN:VEVENT'))return new Response(null,{status:503})
       return existing?new Response(existing.body,{headers:{ETag:f.calendarRepresentationEtag??existing.etag,'Content-Type':'text/calendar'}}):new Response(null,{status:404})
@@ -120,7 +124,10 @@ async function fixture({isNative = false, metadataReady = true} = {}) {
       return Response.json(f.card,{headers:{ETag:f.card.ETag}})
     }
     if(url===cards.slice(0,-1)+'5')return Response.json(f.extraCards.find(card=>card.id===5))
-    if(url===`${base}/ocs/v2.php/apps/related_resources/related/deck/1?format=json`)return Response.json({ocs:{meta:{statuscode:200},data:[{providerId:'files',itemId:'9',title:'Project brief',url:'/nextcloud/apps/files/?fileid=9'}]}})
+    if(url===`${base}/ocs/v2.php/apps/related_resources/related/deck/1?format=json`){
+      if(f.beforeRelated)await f.beforeRelated()
+      return Response.json({ocs:{meta:{statuscode:200},data:[{providerId:'files',itemId:'9',title:'Project brief',url:'/nextcloud/apps/files/?fileid=9'}]}})
+    }
     if(url===cards.slice(0,-2)&&input.method==='POST'){
       const value=JSON.parse(input.body)
       f.createdCard={...f.card,...value,id:4,stackId:2,lastModified:1,ETag:'"created-card-1"',assignedUsers:value.users.map(user=>({participant:{uid:user.id}}))}
@@ -136,7 +143,35 @@ async function fixture({isNative = false, metadataReady = true} = {}) {
   const flow=await host.command('beginLogin',{serverUrl:base});time=1800
   const authorized=await host.command('pollLogin',{flowId:flow.flowId})
   const native={getAccount:async()=>({...await host.command('getAccount'),capabilities}),request:args=>{if(f.transportFailure)throw Object.assign(new Error('Host authorization unavailable'),{code:f.transportFailure});return host.command('request',args)},disconnect:()=>host.command('disconnect')}
-  const cache={load:async(key,validate)=>{const value=clone(cacheValues.get(key));return value&&validate?validate(value):value},save:async(key,value)=>{if(f.failCache || f.failJournal&&key===schedulingKey(authorized.account))throw new Error('Disk unavailable');f.cacheWrites++;f.cacheKeys.push(key);cacheValues.set(key,clone(value))},remove:async key=>cacheValues.delete(key)}
+  if(durable){
+    const entries=new Map()
+    native.durableSync=async({operation,accountName,entry,id})=>{
+      assert.equal(accountName,authorized.account.name)
+      if(operation==='list')return {supported:true,entries: [...entries.values()].map(clone)}
+      if(operation==='acknowledge')return {supported:true,changed:entries.delete(id)}
+      if(operation==='enqueue'){
+        const row={entry:clone(entry),status:'pending',attempts:0,mayHaveSent:false,nextAttemptAt:0}
+        entries.set(entry.id,row)
+        return {supported:true,entry:clone(row)}
+      }
+      throw Error('Unexpected durable command')
+    }
+    f.pendingNative=entries
+    f.drainNative=async()=>{
+      for(const row of entries.values()){
+        if(row.status!=='pending')continue
+        row.status='sending'
+        const outcome=await runHeadlessNativeEdit({account:authorized.account,entry:clone(row.entry),mayHaveSent:row.mayHaveSent,now:Date.now()},async(kind,input)=>{
+          if(kind==='intent-to-send'){row.mayHaveSent=true;return {sent:true}}
+          assert.equal(kind,'request')
+          const result=await native.request({accountName:authorized.account.name,...input})
+          return {status:result.status,headers:result.headers,body:Buffer.from(result.bodyBase64,'base64').toString('utf8')}
+        })
+        row.status=outcome.status;row.outcome=outcome
+      }
+    }
+  }
+  const cache={load:async(key,validate)=>{const value=clone(cacheValues.get(key));return value&&validate?validate(value):value},save:async(key,value)=>{if(f.failCache || f.failJournal&&key===schedulingKey(authorized.account))throw new Error('Disk unavailable');if(f.beforeCacheSave)await f.beforeCacheSave(key);f.cacheWrites++;f.cacheKeys.push(key);cacheValues.set(key,clone(value))},remove:async key=>cacheValues.delete(key)}
   function metadata({key,client}) {
     let saved=clone(cacheValues.get(key))||{workspace:createPlannerWorkspace(),revision:0,metadata:{ready:metadataReady},storage:{syncStatus:'synced'}}
     const save=()=>cacheValues.set(key,clone(saved))
@@ -154,6 +189,51 @@ async function fixture({isNative = false, metadataReady = true} = {}) {
   f.request=()=>({requestId:'11111111-1111-4111-8111-111111111111',recordId:f.record('task').id,collectionId:f.state.collections.find(c=>c.source==='calendar').id,title:'Focused work',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z',expectedRevision:f.state.revision})
   return f
 }
+
+test('Android controller closes between durable save and upload, then adopts the confirmed edit once',async t=>{
+  const f=await fixture({isNative:true,durable:true});t.after(f.close)
+  const wait=async predicate=>{
+    for(let tries=0;tries<70;tries++){
+      const state=await f.api.getState()
+      if(predicate(state))return state
+      await new Promise(resolve=>setTimeout(resolve,20))
+    }
+    assert.fail('The durable edit did not reach the expected state')
+  }
+  const original=f.record('task'),before=f.writes().length
+  await wait(state=>state.queuedNativeOperations?.includes('setTaskCompleted'))
+  const queued=await f.api.setTaskCompleted({id:original.id,completed:true})
+  assert.ok(queued.queuedNativeEditId)
+  assert.equal(queued.records.find(item=>item.id===original.id).completed,true)
+  assert.equal(queued.pendingNativeEdits[0].status,'pending')
+  assert.equal(f.writes().length,before,'the foreground controller does not send the queued write')
+  f.api.dispose()
+  await f.drainNative()
+  assert.equal(f.pendingNative.get(queued.queuedNativeEditId).status,'confirmed')
+  assert.equal(f.writes().length,before+1)
+  f.api=f.create()
+  await wait(state=>state.records.find(item=>item.id===original.id)?.completed&&f.pendingNative.size===0)
+  assert.equal(f.writes().length,before+1,'reopening adopts the receipt without transmitting another write')
+})
+
+test('ordinary Deck, Notes and Calendar operations share the same detached upload path',async t=>{
+  const f=await fixture({isNative:true,durable:true});t.after(f.close)
+  for(let tries=0;!(await f.api.getState()).queuedNativeOperations?.includes('setCardCompleted')&&tries<50;tries++)
+    await new Promise(resolve=>setTimeout(resolve,20))
+  const before=f.writes().length, card=f.record('card'), note=f.record('note')
+  const cardEdit=await f.api.setCardCompleted({id:card.id,completed:true})
+  const noteEdit=await f.api.updateNote({id:note.id,title:note.title,content:'Saved from the phone',etag:note.etag})
+  const event=await f.api.createEvent({title:'Planning meeting',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z',collectionId:f.state.collections.find(item=>item.source==='calendar').id})
+  const queuedIds=[cardEdit,noteEdit,event].map(state=>state.queuedNativeEditId)
+  assert.equal(new Set(queuedIds).size,3)
+  assert.ok(queuedIds.every(id=>f.pendingNative.has(id)))
+  assert.ok(event.records.find(item=>item.id===event.createdRecordId)?.readonly)
+  assert.equal(f.writes().length,before)
+  await f.api.setAppActive(false)
+  await f.drainNative()
+  for(const id of queuedIds) assert.equal(f.pendingNative.get(id).status,'confirmed',JSON.stringify(f.pendingNative.get(id).outcome))
+  assert.equal(f.writes().length,before+3)
+})
 
 test('notes expose only safe category and save acknowledged content/version without full refresh',async t=>{
   const f=await fixture();t.after(f.close);const note=f.record('note'),before=f.calls.filter(c=>c.url.startsWith(notes+'?')).length
@@ -269,6 +349,18 @@ test('a created event with failed metadata link retries by reading and preserves
   const saved=await f.api.createLinkedEvent(input)
   assert.equal(saved.workspace.name,'Newer organization');assert.equal(f.calls.filter(c=>c.method==='PUT'&&c.url.endsWith('.ics')).length,before)
   assert.equal(saved.workspace.relations.length,1)
+})
+
+test('retry of a saved single-event booking refuses an externally converted recurring resource',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const input=f.request();f.failLinks=true
+  await assert.rejects(f.api.createLinkedEvent(input),/request is saved/)
+  const href=calendar+'nextspace-'+input.requestId+'.ics',previous=f.sources.get(href)
+  f.sources.set(href,{body:previous.body.replace('END:VEVENT','RRULE:FREQ=WEEKLY\r\nEND:VEVENT'),etag:'"external-series"'})
+  f.failLinks=false;const writes=f.writes().length
+  await assert.rejects(f.api.createLinkedEvent(input),{code:'CONFLICT'})
+  assert.equal(f.writes().length,writes)
+  assert.equal((await f.api.getState()).workspace.relations.length,0)
 })
 
 test('failed journal persistence prevents native creation; changed retry details never create another booking',async t=>{
@@ -395,6 +487,25 @@ test('account transition waits for in-flight native mutation and never exposes i
   const state=await f.api.getState();assert.equal(state.connection.username,'other');assert.ok(!state.records.some(r=>r.id===note.id))
 })
 
+test('an issued Android event edit is adopted once after the Activity stops and returns',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const collectionId=f.state.collections.find(collection=>collection.source==='calendar').id
+  const created=await f.api.createEvent({collectionId,title:'Draft briefing',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z'})
+  const event=created.records.find(record=>record.id===created.createdRecordId)
+  const original=f.native.request, arrived=deferred(), release=deferred(), before=f.writes().length
+  f.native.request=async input=>{
+    const result=await original(input)
+    if(input.method==='PUT'&&input.url.endsWith('.ics')){arrived.resolve();await release.promise}
+    return result
+  }
+  const changing=f.api.updateEvent({id:event.id,etag:event.etag,title:'Confirmed briefing'})
+  await arrived.promise
+  await f.api.setAppActive(false);await f.api.setAppActive(true);release.resolve()
+  const saved=await changing
+  assert.equal(saved.records.find(record=>record.id===event.id).title,'Confirmed briefing')
+  assert.equal(f.writes().slice(before).filter(call=>call.method==='PUT'&&call.url.endsWith('.ics')).length,1)
+})
+
 test('pending scheduling identity remap accepts only equivalent work without changing its durable fingerprint',async()=>{
   const values=new Map();let revision=0,mapped=false,fail=true,creates=0
   let workspace={relations:[]}
@@ -478,7 +589,7 @@ for (const missing of [false,true]) test(`independent acknowledged edit recovery
   const recovered=await f.api.getState()
   assert.equal(recovered.records.find(record=>record.id===note.id).body,'Acknowledged edit')
   assert.equal(recovered.records.find(record=>record.id===note.id).readonly,true)
-  if(!missing)assert.equal(recovered.storage.errorCode,'CACHE_UNREADABLE')
+  if(!missing){assert.equal(recovered.statuses.find(status=>status.source==='notes').errorCode,'CACHE_UNREADABLE');assert.equal(recovered.storage.errorCode,undefined)}
   f.note={...f.note,content:'Newer server change',etag:'server-after-edit'}
   await f.api.refresh()
   assert.equal(f.cacheValues.get(key).acknowledgedSequence,1)
@@ -546,6 +657,70 @@ test('native Deck note attachment is read back and preserves a fresh editable ca
   await f.api.setCardCompleted({id:card.id,completed:false})
 })
 
+test('targeted task review adopts only the current task revision and keeps planner state and order',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const task=f.record('task'),path=`${calendar}task.ics`,before=await f.api.getState(),start=f.calls.length
+  f.sources.set(path,{etag:'"edited-on-server"',body:ics(['BEGIN:VTODO','UID:task','SUMMARY:Updated task','DESCRIPTION:Remote detail','END:VTODO'])})
+  const reviewed=await f.api.refreshRecordForEdit({id:task.id})
+  assert.deepEqual(reviewed.records.map(record=>record.id),before.records.map(record=>record.id))
+  assert.deepEqual(reviewed.workspace,before.workspace)
+  assert.deepEqual(reviewed.records.filter(record=>record.id!==task.id),before.records.filter(record=>record.id!==task.id))
+  const current=reviewed.records.find(record=>record.id===task.id)
+  assert.equal(current.title,'Updated task');assert.equal(current.body,'Remote detail');assert.equal(current.etag,'"edited-on-server"')
+  assert.deepEqual(f.calls.slice(start).map(call=>[call.method,call.url]),[['PROPFIND',calendar],['GET',path]])
+  await f.api.setTaskCompleted({id:task.id,completed:true})
+  const write=f.calls.findLast(call=>call.method==='PUT'&&call.url===path)
+  assert.equal(new Headers(write.headers).get('If-Match'),'"edited-on-server"')
+})
+
+test('targeted Deck review follows the same card and preserves revoked permissions',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const card=f.record('card'),before=await f.api.getState(),start=f.calls.length
+  f.card={...f.card,description:'Changed remotely',lastModified:3,stackId:6,ETag:'"moved"'}
+  const reviewed=await f.api.refreshRecordForEdit({id:card.id})
+  assert.deepEqual(reviewed.workspace,before.workspace)
+  assert.deepEqual(reviewed.records.filter(record=>record.id!==card.id),before.records.filter(record=>record.id!==card.id))
+  const current=reviewed.records.find(record=>record.id===card.id)
+  assert.equal(current.stackId,'6');assert.equal(current.body,'Changed remotely');assert.equal(current.etag,'"moved"')
+  assert.ok(f.calls.slice(start).every(call=>call.method==='GET'&&call.url.includes('/apps/deck/')))
+  f.denyDeckEdit=true
+  await assert.rejects(f.api.refreshRecordForEdit({id:card.id}),{code:'PERMISSION'})
+  const denied=await f.api.getState()
+  assert.equal(denied.collections.find(collection=>collection.id===card.collectionId).readonly,true)
+  assert.ok(denied.nativeWriteSources.includes('tasks'))
+  assert.deepEqual(denied.workspace,before.workspace)
+})
+
+test('a slow related read cannot delay detach, and completion uses the verified detach revision', {timeout:5000}, async t=>{
+  const f=await fixture({isNative:true}), card=f.record('card'), note=f.record('note')
+  const relatedStarted=deferred(), releaseRelated=deferred(), detachStarted=deferred(), releaseDetach=deferred()
+  t.after(()=>{releaseRelated.resolve();releaseDetach.resolve();f.close()})
+  await f.api.attachDeckFile({id:card.id,noteId:note.id})
+  f.beforeRelated=async()=>{relatedStarted.resolve();await releaseRelated.promise}
+  f.beforeDetach=async()=>{detachStarted.resolve();await releaseDetach.promise}
+  const related=f.api.readRelatedResources({id:card.id})
+  await relatedStarted.promise
+  const from=f.calls.length
+  const unlink=f.api.removeDeckAttachment({id:card.id,attachmentId:'4'})
+  await detachStarted.promise
+  const done=f.api.setCardCompleted({id:card.id,completed:true})
+  await tick()
+  assert.equal(f.calls.slice(from).some(call=>call.method==='PUT'),false)
+  releaseDetach.resolve()
+  assert.deepEqual(await unlink,{attachments:[]})
+  const completed=await done
+  assert.equal(completed.records.find(record=>record.id===card.id)?.completed,true)
+  assert.deepEqual(completed.records.find(record=>record.id===card.id)?.attachmentFileIds,[])
+  const deckCalls=f.calls.slice(from).filter(call=>call.url.includes('/apps/deck/'))
+  assert.deepEqual(deckCalls.slice(0,3).map(({method,url})=>[method,url]),[
+    ['GET',attachmentCard],['DELETE',`${attachmentCard}/attachments/file/4`],['GET',attachmentCard],
+  ])
+  assert.equal(deckCalls.filter(call=>call.method==='GET'&&call.url===cards).length,1,'only the completion preflight reads the v1.0 card')
+  assert.equal(new Headers(deckCalls.find(call=>call.method==='PUT').headers).get('If-Match'),'"card-3"')
+  releaseRelated.resolve()
+  assert.equal((await related).resources[0]?.title,'Project brief')
+})
+
 test('an event restored through XML REPORT can be deleted against unchanged CRLF GET data',async t=>{
   const f=await fixture();t.after(f.close)
   const start=new Date(Date.now()+3600000).toISOString(),end=new Date(Date.now()+7200000).toISOString()
@@ -594,6 +769,33 @@ test('cancelling attachment picker preserves existing attachment list and perfor
   const result=await f.api.uploadDeckAttachment({id:f.record('card').id});assert.equal(result.cancelled,true);assert.equal(result.attachments.length,1)
 })
 
+test('upload waits for the picker outside the mutation queue, then verifies the attachment and fresh card', {timeout:5000}, async t=>{
+  const f=await fixture({isNative:true}), card=f.record('card'), entered=deferred(), picked=deferred()
+  t.after(()=>{picked.resolve({cancelled:true});f.close()})
+  f.native.chooseAttachment=async()=>{entered.resolve();return picked.promise}
+  let writes=0
+  f.native.uploadAttachment=async()=>{
+    writes++
+    f.attachments=[{id:4,type:'file',data:'brief.md',extendedData:{fileid:7,path:'/Notes/brief.md'}}]
+    f.card={...f.card,lastModified:f.card.lastModified+1,attachmentCount:1,ETag:'"uploaded"'}
+    return {uploaded:true,attachmentId:'4'}
+  }
+  const before=f.calls.length, uploading=f.api.uploadDeckAttachment({id:card.id})
+  await entered.promise
+  assert.equal(f.calls.length,before,'the picker opens before remote reads')
+  await f.api.setCardCompleted({id:card.id,completed:true})
+  const afterCompletion=f.calls.length
+  picked.resolve({token:'selection',name:'brief.md',size:12})
+  const result=await uploading
+  assert.equal(writes,1)
+  assert.equal(result.attachments[0].id,'4')
+  const current=(await f.api.getState()).records.find(item=>item.id===card.id)
+  assert.deepEqual(current.attachmentFileIds,['7'])
+  assert.equal(current.etag,'"uploaded"')
+  assert.equal(current.completed,true)
+  assert.deepEqual(f.calls.slice(afterCompletion).filter(call=>call.url.includes('/apps/deck/')).map(call=>call.url),[cards,attachmentCard])
+})
+
 test('native event details and reminders persist through booking, edits and restart without changing linked work',async t=>{
   const f=await fixture({isNative:true});t.after(f.close)
   const start=new Date(Date.now()+3600000).toISOString(),end=new Date(Date.now()+7200000).toISOString(),workTitle=f.record('task').title
@@ -629,7 +831,12 @@ test('native task creation and exact Markdown/checklist edits are durable withou
   const collectionId=f.state.collections.find(collection=>collection.source==='tasks').id
   const description='## Brief\n\n- [ ] Prepare draft\n- [x] Confirm scope\n\n**Preserve** whitespace  \n'
   const reads=f.calls.filter(call=>call.method==='REPORT').length
+  f.api.startDiagnostics()
   const created=await f.api.createTask({title:' New task ',description,collectionId,start:'2030-06-11',due:'2030-06-12'})
+  const report=JSON.parse(f.api.readDiagnostics())
+  for(const stage of ['mutation-queue','native-write','confirmation','local-adopt'])
+    assert.ok(report.events.some(event=>event.source==='tasks'&&event.stage===stage&&event.durationMs>=0))
+  assert.equal(JSON.stringify(report).includes('New task'),false)
   const task=created.records.find(record=>record.id===created.createdRecordId)
   assert.equal(task.title,'New task');assert.equal(task.body,description);assert.equal(task.start,'2030-06-11');assert.equal(task.due,'2030-06-12')
   const first=f.sources.get([...f.sources.keys()].find(href=>href!==(calendar+'task.ics')))
@@ -709,6 +916,40 @@ test('ordinary event creation uses native details and durable identity without a
   assert.ok(f.cacheValues.get(sourceEditsKey(f.account)).entries.some(entry=>entry.record.id===event.id))
 })
 
+for (const strongAcknowledgement of [true, false]) test(`linked event ${strongAcknowledgement?'reuses strong PUT acknowledgement':'reads the exact resource when PUT omits the validator'}`,async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  f.createEtag=strongAcknowledgement
+  const start=f.calls.length
+  f.api.startDiagnostics()
+  const result=await f.api.createLinkedEvent(f.request())
+  const requests=f.calls.slice(start).filter(call=>call.url.startsWith(calendar))
+  assert.deepEqual(requests.map(call=>call.method),strongAcknowledgement?['PROPFIND','PUT']:['PROPFIND','PUT','GET'])
+  const created=result.records.find(record=>record.kind==='event')
+  assert.ok(result.workspace.relations.some(relation=>relation.toId===created.id))
+  const report=JSON.parse(f.api.readDiagnostics())
+  for(const stage of ['mutation-queue','native-write','confirmation','local-adopt'])assert.ok(report.events.some(event=>event.source==='calendar'&&event.stage===stage&&event.durationMs>=0))
+  assert.equal(JSON.stringify(report).includes('Focused work'),false)
+})
+
+test('editing a series from an occurrence durably replaces projected details without changing occurrence dates',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const starts=new Date(Date.now()-86400_000),ends=new Date(starts.getTime()+3600_000)
+  const href=calendar+'series.ics',asIcsDate=date=>date.toISOString().replace(/[-:]|\.\d{3}/g,'')
+  f.sources.set(href,{etag:'"series-1"',body:ics(['BEGIN:VEVENT','UID:fixture-series','SUMMARY:Weekly briefing',`DTSTART:${asIcsDate(starts)}`,`DTEND:${asIcsDate(ends)}`,'RRULE:FREQ=WEEKLY','END:VEVENT'])})
+  const before=await f.api.refresh(),occurrences=before.records.filter(record=>record.eventSeries?.repeat==='weekly')
+  assert.ok(occurrences.length>1)
+  const selected=occurrences[1],fromRequest=f.calls.length
+  const updated=await f.api.updateEvent({id:selected.id,etag:selected.etag,title:'Project briefing',busy:false})
+  const requests=f.calls.slice(fromRequest).filter(call=>call.url===href)
+  assert.equal(requests.filter(call=>call.method==='PUT').length,1)
+  assert.equal(new Headers(requests.find(call=>call.method==='PUT').headers).get('If-Match'),selected.etag)
+  const byId=new Map(updated.records.map(record=>[record.id,record]))
+  for(const previous of occurrences){const current=byId.get(previous.id);assert.equal(current.title,'Project briefing');assert.equal(current.start,previous.start);assert.equal(current.busy,false)}
+  f.api.dispose();f.api=f.create()
+  const restored=await f.api.getState()
+  for(const previous of occurrences)assert.equal(restored.records.find(record=>record.id===previous.id)?.title,'Project briefing')
+})
+
 test('scheduling attendees freeze in journal while absent legacy input retains its exact fingerprint',()=>{
   const input={requestId:'11111111-1111-4111-8111-111111111111',recordId:'work',collectionId:'calendar',title:'Work',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z'}
   const old=schedulingRequest(input)
@@ -719,6 +960,55 @@ test('scheduling attendees freeze in journal while absent legacy input retains i
   const journal={schemaVersion:1,requests:[{requestId:input.requestId,status:'pending',payload:current.payload,digest:sha256(JSON.stringify(current.payload))}]}
   assert.deepEqual(checkedSchedulingJournal(journal).requests[0].payload.attendees,[{email:'guest@example.test',name:'Guest'}])
   assert.throws(()=>schedulingRequest({...input,attendees:[{email:'GUEST@example.test'},{email:'guest@example.test'}]}),{code:'VALIDATION'})
+  const recurring=schedulingRequest({...input,busy:false,repeat:'weekly'})
+  assert.equal(recurring.payload.busy,false);assert.equal(recurring.payload.repeat,'weekly')
+})
+
+test('linked Calendar categories survive durable reservation, acknowledgement and exact retry', async t => {
+  const f=await fixture();t.after(f.close)
+  const input={...f.request(),tags:[' Studio ','Delivery, urgent','Studio']}
+  f.failLinks=true
+  await assert.rejects(f.api.createLinkedEvent(input), /request is saved/)
+  const journal=f.cacheValues.get(schedulingKey(f.account))
+  assert.equal(journal.requests[0].status,'created')
+  assert.deepEqual(checkedSchedulingJournal(journal).requests[0].payload.tags,['Studio','Delivery, urgent'])
+  f.failLinks=false
+  await assert.rejects(f.api.createLinkedEvent({...input,tags:['Different']}),{code:'CONFLICT'})
+  const result=await f.api.createLinkedEvent(input)
+  const event=result.records.find(record=>record.kind==='event')
+  assert.deepEqual(event.tags,['Studio','Delivery, urgent'])
+  assert.equal(f.writes().filter(call=>call.url.endsWith(`${input.requestId}.ics`)).length,1)
+})
+
+test('tagged task acknowledgement and linked booking commit while an unrelated source archive is blocked', {timeout:4000}, async t => {
+  const f=await fixture({isNative:true});t.after(f.close)
+  const started=deferred(), unblocked=deferred()
+  f.sources.set(`${calendar}new-source.ics`,{etag:'"new-source"',body:ics(['BEGIN:VTODO','UID:new-source','SUMMARY:Another fixture task','END:VTODO'])})
+  f.beforeCacheSave=async key=>{
+    if(key!==cacheKey(f.account))return
+    started.resolve();await unblocked.promise
+  }
+  const refreshing=f.api.refresh()
+  try {
+    await started.promise
+    const collectionId=f.state.collections.find(collection=>collection.source==='tasks').id
+    const saved=await f.api.createTask({title:'Tagged fixture task',collectionId,tags:['Studio','Delivery, urgent']})
+    assert.deepEqual(saved.records.find(record=>record.id===saved.createdRecordId).tags,['Studio','Delivery, urgent'])
+    const journal=f.cacheValues.get(sourceEditsKey(f.account))
+    assert.ok(journal.entries.some(entry=>entry.record.id===saved.createdRecordId),'Acknowledgement persists before the archive is free')
+    const booked=await f.api.createLinkedEvent({...f.request(),recordId:saved.createdRecordId,expectedRevision:saved.revision,tags:['Studio']})
+    const event=booked.records.find(record=>record.kind==='event')
+    assert.deepEqual(event.tags,['Studio'])
+    assert.ok(booked.workspace.relations.some(link=>link.fromId===saved.createdRecordId&&link.toId===event.id))
+  } finally {unblocked.resolve();await refreshing}
+})
+
+test('a confirmed tag-only task edit reuses the existing planner identity projection', async t => {
+  const f=await fixture({isNative:true});t.after(f.close)
+  const task=f.record('task'), before=f.reconciliations
+  const result=await f.api.updateRecordAppearance({id:task.id,etag:task.etag,tags:['Studio']})
+  assert.deepEqual(result.records.find(record=>record.id===task.id).tags,['Studio'])
+  assert.equal(f.reconciliations,before)
 })
 
 test('organizer invitation booking and native deletion survive private recovery with participants intact',async t=>{

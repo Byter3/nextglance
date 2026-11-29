@@ -2,7 +2,7 @@
 
 The Android client shares its planner interface, portable core and Nextcloud protocol with Windows and the Nextcloud web client. Current package evidence and artifact locations are recorded in [Releases](../docs/RELEASES.md). Generated APKs remain local under `android/release/` and are excluded from source control.
 
-The current release target is **0.6.32 / versionCode 34**. Foreground and background sync share one Nextcloud Files request slot. **Use direct connection** in Settings & connection lets the same account sign in directly through its server and keep its saved planner. For packaged artifacts, signing, tests and remaining device checks, see [Releases](../docs/RELEASES.md).
+The current release target is **0.6.42 / versionCode 44**. Upgrading keeps the device-local SQLite data and existing sign-in. A fresh store fills from Nextcloud and shows verified CalDAV records as they arrive. The account wallpaper is restored independently, and system appearance follows Android's light or dark setting when no explicit theme is selected. See [Releases](../docs/RELEASES.md) for packages, signing and remaining device checks.
 
 Calendar history defaults to All history. Settings & connection can limit the number of past days for this account on this device. Foreground and background reads reuse existing downloaded calendar files and surface safety limits if a projection cannot finish. Native source data can refresh independently when planner metadata needs attention.
 
@@ -18,17 +18,18 @@ Overview, Calendar, Timeline, Board, List, Spaces, source/tag groups and status 
 
 - Notes content, Markdown checklists, native Files tags and expanded editing.
 - Task/card creation, descriptions, dates, completion and native statuses/stacks.
-- Calendar creation, editing, deletion, reminders and supported organizer/attendee operations; linked scheduling preserves its recoverable create-and-link journal.
+- Calendar creation, editing, deletion, Busy/Free, repeat presets, reminders and supported organizer/attendee operations. Linked scheduling preserves its recoverable create-and-link journal.
+- Tags on new tasks and events. Tasks created from a Deck card and events scheduled from existing work start with that item's tag names. You can change the selection before saving.
 - Native Deck dependencies, labels, colors, note/file attachments, upload and detach.
 - Collectives page text/images, native related-resource recommendations and planner metadata export to a chosen file.
 
-Permissions, complex recurrence and delegated scheduling restrictions remain explicit. Unsupported native behavior opens in Nextcloud instead of creating a different custom representation.
+The event editor opens a supported recurring event as a series and shows the master dates. Update details and availability there. Use Nextcloud Calendar for individual occurrences, complex recurrence and recurring invitation or deletion operations.
 
 ## Home widgets
 
 Long-press an empty area of your Android home screen, choose **Widgets → NextGlance**, and add a widget. Choose its name, page (Overview, Calendar, Timeline, Board or List), Space and sources. Each widget has independent filters: for example, a Calendar with only calendar events and a Board with Tasks plus Deck. Configure dates, unified statuses, project tags, grouping, density, theme and transparency in its settings. The default translucent surface matches the app; a solid surface is available for stronger contrast.
 
-Tap an item to open its details in the regular planner. Tap the title to open the configured Space and page with your app filters. **+** opens the app editor with eligible widget destinations. Use **Today**, **Week**, **Month**, or **Agenda** for Calendar, or **Today** and **Week** for the split Overview. In Month, resize the widget to fit the grid and itinerary, then tap a date to see that day's items. **Open day** opens the full Calendar. For a short or overlapping time block, use the widget title to open the planner. Removing a widget removes its own settings and display.
+Tap an item to select it on the widget's configured planner page and Space. The planner keeps its own filters. **+** opens the editor with eligible widget destinations. Use **Today**, **Week**, **Month**, or **Agenda** for Calendar, or **Today** and **Week** for the split Overview. Compact Day, Week and Overview widgets show scrollable rows with item titles. At sizes that fit a chart, use the Chart or Rows button to switch presentations. In Month, tap a date to see that day's itinerary. **Open day** opens the full Calendar. Removing a widget removes its own settings and display.
 
 Widgets use saved data and the existing account sync schedule. They do not each start a network sync or keep a WebView running. Source and planner timestamps describe their last verified data. Planner organization is refreshed on ordinary app entry; background source refreshes currently retain the last verified planner metadata. On devices without a supported background JavaScript provider, opening NextGlance updates widget projections. Android decides background timing, so refreshes are not guaranteed at exact intervals.
 
@@ -36,13 +37,21 @@ Choose weekend days in **Settings & connection → Appearance**. Saturday and Su
 
 ## Storage and synchronization
 
-Native snapshots, pending edit recovery and device preferences live in account-specific private device storage. Shared organization and cross-source links use workspace schema 2 / folder protocol 1 under `/Workspace/Nextspace/`. Source data stays native to Nextcloud. Identifiers, application ID `com.nextspace.app` and signing identity are preserved across upgrades.
+The app-private SQLite database holds account-specific launch snapshots, source archives, planner data, device sync preferences and outgoing edits. Large documents are streamed in bounded chunks. Incremental resource bodies use a separate private cache. Shared organization and cross-source links use workspace schema 2 / folder protocol 1 under `/Workspace/Nextspace/`. Source data stays native to Nextcloud. Identifiers, application ID `com.nextspace.app` and signing identity are preserved across upgrades.
 
 The first cached display is separate from authorization and data freshness. Verified current collection permissions enable target-checked edits during a longer source refresh. Reads/parsing/cache work run in the background worker; confirmed edits are persisted before success. Incremental scans reuse exact ETags and certified inventories. Partial reads never claim a complete source or delete unseen data.
 
 On opening, Tasks/Calendar/Deck access is checked separately from content refresh. Recently synchronized cached content follows the selected interval; it does not require a full refresh just to verify permissions. Returning to the app adopts newer validated background data while preserving drafts and acknowledged edits. Cache reads prefer the newest valid generation, with corruption fallback. See the [sync investigation](../docs/ANDROID-SYNC-REVIEW.md) for measured fixture results and remaining device checks.
 
 Background intervals and Wi-Fi preference are available in Settings. Android controls actual job timing. Native background reads use PROPFIND/GET with ETag reuse; foreground independent authorization also supports REPORT. On API 26+ with a capable JavaScriptSandbox provider, background reads update the usable private read/launch state without opening a WebView. Older or unsupported providers retain downloaded resources and report that projection is unavailable. See [SSO.md](android/SSO.md) for provider limitations.
+
+With a direct connection and a supported Android JavaScript provider, saved planner changes such as Spaces and dependencies can upload after you close NextGlance. On API 26 and later with a compatible JavaScript provider, submitted supported native edits also have a durable queue. A locally saved edit stays available across app close and process loss. A single app-context worker uses the account and source checks for an immediate attempt and scheduled retry. Android controls the wake-up timing based on battery, connectivity and your Wi-Fi preference.
+
+The durable path covers task creation, status, descriptions and dates, ordinary calendar event creation and edits, Deck card creation, completion, descriptions, dates and moves, and note creation and content edits. Linked creation, scheduling with attendees, recurring event operations, attachments and deletes keep their existing interactive flow. An uncertain Deck or Notes creation may need review to identify the server item. Devices without the required background JavaScript features can use the interactive path. Android can defer jobs while the device is idle or offline, and Settings **Force stop** pauses them until the app is opened again.
+
+### Record a sync or editing slowdown
+
+Open **Settings & connection → Troubleshooting** and start recording. Reproduce the slowdown or switch out of NextGlance and return. The app keeps up to 24 hours of elapsed capture in a rolling buffer of 5,000 entries. If Android restarts the app, recording resumes from the latest confirmed local checkpoint. Return to Troubleshooting to stop, copy or save the report. It includes timings, counts and error codes. Item text, server URLs and account details are excluded.
 
 ## Clean-checkout setup
 

@@ -7,22 +7,25 @@ import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Future;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /** OS-scheduled read-only sync plus isolated shared projection; no Activity or WebView. */
 public final class NativeSourceSyncService extends JobService {
-    private static final java.util.concurrent.ThreadPoolExecutor WORK = NativeDeadline.executor("background-jobs", 1, 2);
+    private static final ThreadPoolExecutor DIRECT_WORK = NativeDeadline.executor("background-direct-sources", 2, 2);
+    private static final ThreadPoolExecutor FILES_WORK = NativeDeadline.executor("background-files-sources", 1, 2);
     private final Map<Integer, Work> running = new ConcurrentHashMap<>();
     private final class Work implements Runnable {
         final JobParameters parameters; final AtomicBoolean cancelled = new AtomicBoolean();
+        final ThreadPoolExecutor executor;
         final AtomicBoolean completed = new AtomicBoolean(); volatile boolean stoppedBySystem;
         volatile long deadline; volatile boolean retry;
         volatile Future<?> future; volatile NativeSourceTransport transport; volatile NativeHeadlessProjector projector;
         String deniedCollection;
         final Runnable cancellation = this::cancel;
-        Work(JobParameters parameters) { this.parameters = parameters; }
+        Work(JobParameters parameters, ThreadPoolExecutor executor) { this.parameters = parameters; this.executor = executor; }
         void finish() { if (!stoppedBySystem && completed.compareAndSet(false, true)) jobFinished(parameters, retry); }
-        void cancel() { cancelled.set(true); NativeHeadlessProjector projection=projector;if(projection!=null)projection.closeAsync(); NativeSourceTransport value = transport; if (value != null) value.close(); Future<?> pending = future; if (pending != null) pending.cancel(true); WORK.purge(); running.remove(parameters.getJobId(), this); NativeSyncRuntime.unregister(parameters.getJobId(), cancellation); finish(); }
+        void cancel() { cancelled.set(true); NativeHeadlessProjector projection=projector;if(projection!=null)projection.closeAsync(); NativeSourceTransport value = transport; if (value != null) value.close(); Future<?> pending = future; if (pending != null) pending.cancel(true); executor.purge(); running.remove(parameters.getJobId(), this); NativeSyncRuntime.unregister(parameters.getJobId(), cancellation); finish(); }
         @Override public void run() {
             deadline=SystemClock.elapsedRealtime()+NativeSyncPolicy.JOB_MILLIS;
             NativeSyncRuntime.Session session = null; String attempt = null; String kind = parameters.getExtras().getString("kind");
@@ -75,10 +78,11 @@ public final class NativeSourceSyncService extends JobService {
         }
     }
     @Override public boolean onStartJob(JobParameters parameters) {
-        if (NativeSyncRuntime.isForeground()) return false;
-        Work work = new Work(parameters); Work previous = running.put(parameters.getJobId(), work); if (previous != null) previous.cancel();
+        if (NativeSyncRuntime.isForeground() || !NativeSyncRuntime.currentSourceJob(parameters.getExtras())) return false;
+        ThreadPoolExecutor executor = NativeSyncRuntime.isDirect(this) ? DIRECT_WORK : FILES_WORK;
+        Work work = new Work(parameters, executor); Work previous = running.put(parameters.getJobId(), work); if (previous != null) previous.cancel();
         NativeSyncRuntime.register(parameters.getJobId(), work.cancellation);
-        try { work.future = WORK.submit(work); if (work.cancelled.get()) work.future.cancel(true); return true; }
+        try { work.future = executor.submit(work); if (work.cancelled.get()) work.future.cancel(true); return true; }
         catch (java.util.concurrent.RejectedExecutionException busy) { running.remove(parameters.getJobId(), work); NativeSyncRuntime.unregister(parameters.getJobId(), work.cancellation); return false; }
     }
     @Override public boolean onStopJob(JobParameters parameters) {

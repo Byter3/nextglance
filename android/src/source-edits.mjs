@@ -43,12 +43,35 @@ export function createSourceEdits({cache, key, accountKey, serverUrl}) {
   let value = {version:1,accountKey,sequence:0,entries:[]}, invalid = false
   const validate = input => checkedSourceEdits(input, accountKey, serverUrl)
   validate.requireIntact = true
+  async function saveBatch(records, collection, minimumSequence, {isCurrent, fold, withFold = work => work(), deleted = false}) {
+    if (invalid) fail()
+    const previousSequence = Math.max(value.sequence, minimumSequence || 0)
+    const sequence = previousSequence + records.length
+    if (!records.length || !integer(sequence)) throw problem('Native edit history reached its sequence limit.', 'CACHE_GENERATION')
+    const keys = new Set(records.map(nativeKey))
+    const retained = value.entries.filter(entry => !keys.has(nativeKey(entry.record)))
+    const next = retained.length + records.length > SOURCE_EDIT_LIMIT ? null : compactCopy({
+      version: 1, accountKey, sequence,
+      entries: [...retained, ...records.map((record, index) => ({sequence: previousSequence + index + 1, record, collection, ...(deleted ? {deleted:true} : {})}))],
+    })
+    if (!next || bytes(next) > SOURCE_EDIT_BYTES) {
+      // Both archive generations must cover these edits before the overlay can
+      // be cleared. A failed second rotation leaves existing recovery intact.
+      return withFold(async () => {
+        await fold(sequence); await fold(sequence)
+        const empty = {version:1,accountKey,sequence,entries:[]}
+        await cache.save(key,empty,{isCurrent}); value=empty; return sequence
+      })
+    }
+    const checked = validate(next)
+    await cache.save(key,checked,{isCurrent}); value=checked; return sequence
+  }
   return {
     get invalid() {return invalid},
     get sequence() {return value.sequence},
     excludes(record){return value.entries.some(entry=>entry.deleted&&(entry.record.id===record.id||record.identity?.key&&nativeKey(entry.record)===nativeKey(record)))},
     async load() {
-      try {value = await cache.load(key, validate) || value}
+      try {value = await cache.load(key, validate) || value; invalid = false}
       catch (error) {invalid = true; throw error}
     },
     apply(archive) {
@@ -64,21 +87,8 @@ export function createSourceEdits({cache, key, accountKey, serverUrl}) {
       return {...archive, records:[...records.values()],collections:[...collections.values()],acknowledgedSequence:value.sequence,
         ...(archive.davCheckpoint ? {davCheckpoint:{...archive.davCheckpoint,collections:archive.davCheckpoint.collections.filter(collection=>!affected.has(collection.href))}} : {})}
     },
-    async save(record, collection, minimumSequence, {isCurrent, fold, deleted = false}) {
-      if (invalid) fail()
-      const sequence = Math.max(value.sequence,minimumSequence || 0)+1
-      if (!integer(sequence)) throw problem('Native edit history reached its sequence limit.', 'CACHE_GENERATION')
-      const next = compactCopy({version:1,accountKey,sequence,entries:[...value.entries.filter(entry=>nativeKey(entry.record)!==nativeKey(record)),{sequence,record,collection,...(deleted?{deleted:true}:{})}]})
-      if (next.entries.length > SOURCE_EDIT_LIMIT || bytes(next) > SOURCE_EDIT_BYTES) {
-        // Both archive generations must cover these edits before the overlay can
-        // be cleared. A failed second rotation leaves existing recovery intact.
-        await fold(sequence); await fold(sequence)
-        const empty = {version:1,accountKey,sequence,entries:[]}
-        await cache.save(key,empty,{isCurrent}); value=empty; return sequence
-      }
-      const checked = validate(next)
-      await cache.save(key,checked,{isCurrent}); value=checked; return sequence
-    },
+    save: (record, collection, minimumSequence, options) => saveBatch([record], collection, minimumSequence, options),
+    saveBatch,
     async clear() {await cache.remove(key);value={version:1,accountKey,sequence:0,entries:[]};invalid=false},
   }
 }

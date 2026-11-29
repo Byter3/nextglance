@@ -10,12 +10,12 @@ function fixture(){let body='',writes=0,gets=0;const client=new NextcloudClient(
   if(options.method==='PUT'){writes++;assert.equal(options.headers['If-None-Match'],'*');assert.ok(url.endsWith(`${requestId}.ics`));if(body)return new Response('',{status:412});body=options.body;return new Response('',{status:201,headers:{ETag:'"one"'}})}
   gets++;return new Response(body,{headers:{ETag:'"two"'}})
 }});return {client,get body(){return body},set body(value){body=value},get writes(){return writes},get gets(){return gets}}}
-test('conditional native task retry preserves edited content and completion with same UID',async()=>{
-  const f=fixture(),input={title:'Prepare cut',completed:true,requestId}
+test('conditional native task retry preserves edited content, completion and tags with same UID',async()=>{
+  const f=fixture(),input={title:'Prepare cut',completed:true,tags:['Draft'],requestId}
   const created=await f.client.createTask(input,collection);assert.equal(created.uid,requestId)
   const calendar=new ICAL.Component(ICAL.parse(f.body)),task=calendar.getFirstSubcomponent('vtodo');assert.equal(task.getFirstPropertyValue('status'),'COMPLETED');assert.equal(task.getFirstPropertyValue('percent-complete'),100);assert.ok(task.getFirstPropertyValue('completed'))
-  task.updatePropertyWithValue('summary','Changed in Tasks');task.updatePropertyWithValue('status','IN-PROCESS');task.updatePropertyWithValue('percent-complete',30);task.removeAllProperties('completed');f.body=calendar.toString()
-  const retried=await f.client.createTask(input,collection);assert.equal(retried.reused,true);assert.equal(retried.record.title,'Changed in Tasks');assert.equal(retried.record.completed,false);assert.equal(f.writes,2);assert.equal(f.gets,1)
+  task.updatePropertyWithValue('summary','Changed in Tasks');task.updatePropertyWithValue('status','IN-PROCESS');task.updatePropertyWithValue('percent-complete',30);task.removeAllProperties('completed');task.getFirstProperty('categories').setValues(['Review']);f.body=calendar.toString()
+  const retried=await f.client.createTask(input,collection);assert.equal(retried.reused,true);assert.equal(retried.record.title,'Changed in Tasks');assert.equal(retried.record.completed,false);assert.deepEqual(retried.record.tags,['Review']);assert.equal(f.writes,2);assert.equal(f.gets,1)
 })
 test('same resource with wrong marker or mixed native contents is never reused or overwritten',async()=>{
   const f=fixture();await f.client.createTask({title:'Review',requestId},collection)

@@ -1,3 +1,7 @@
+export function expandedMarkdownKind(kind) {
+  return kind === 'note' || kind === 'card' ? kind : null
+}
+
 /** Ordinary note edits change text/title, never the native folder or Files tags.
  * Keep the editor-start version and baseline for conditional field merging.
  * Validation remains at the native mutation boundary; do not normalize a

@@ -1,7 +1,7 @@
 import {restoreSourceStatuses,sourceReadLabel,syncPresentationState} from '@nextspace/core/cached-sources.mjs'
 import {calendarViewportDays,visibleAllDayLayout,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
 import {normalizeWidgetConfig,projectWidget,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
-import {normalizeTaskLabel,taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
+import {normalizeTaskLabel,pendingManualCardTaskEntries,taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
 import {linkedNavigation} from '@nextspace/core/linked-navigation.mjs'
 import {dependencyGroups} from '@nextspace/core/dependency-groups.mjs'
 import {calendarDateWindow,calendarLaneWindow} from '@nextspace/core/calendar-rendering.mjs'
@@ -20,7 +20,11 @@ import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
 import {reconcileIdentities,projectNativeIdentities,promoteNativeIdentities} from '@nextspace/core/identity.mjs'
 import {taskStatusProgress, nativeStatus} from '@nextspace/core/status-mapping.mjs'
 import {isClosed, allRelations, canAddRelation, scopeRecordIds, boardColumns, boardCollectionsForScope, localDay, dayItems, filterCompletedWork, createEmptyState, selectPlanner} from '@nextspace/core/planner.mjs'
-import {dependencyCandidates} from '@nextspace/core/relation-picker.mjs'
+import {dependencyCandidates,planCreationDependencies} from '@nextspace/core/relation-picker.mjs'
+import {inheritedCalDavTags,taskCategoryOptions} from '@nextspace/core/known-tags.mjs'
+import {normalizeCalDavTags} from '@nextspace/core/caldav-tags.mjs'
+import {creationAccess} from '@nextspace/core/creation-access.mjs'
+import {canRetryRecordEdit,deckDescriptionMatches,matchesDeckDescriptionDraft,recoverLocalEdit} from '@nextspace/core/record-edits.mjs'
 import {calendarContentEquivalent,calendarDeletePreflight} from '@nextspace/nextcloud-client/calendar-representation.mjs'
 import {normalizeEventDetails,normalizeEventReminders,linkedEventDescription,newEventDetails} from '@nextspace/core/event-details.mjs'
 import {normalizeEventAttendees,normalizeEventParticipation,eventSchedulingAccess} from '@nextspace/core/event-scheduling.mjs'
@@ -30,17 +34,17 @@ import {normalizeColor, sourceColor, itemColor} from '@nextspace/core/record-pre
 import {captureScopePreferences,parseScopePreferences,scopePreferencesFor} from '@nextspace/core/scope-preferences.mjs'
 import {calendarPeriod,shiftCalendarAnchor} from '@nextspace/core/calendar-period.mjs'
 import {timelineFloatingProjection,timelineFloatingPreview} from '@nextspace/core/timeline-presentation.mjs'
-import {isDeviceViewPatch} from '@nextspace/core/view-updates.mjs'
+import {isDeviceViewPatch,plannerNavigationAvailable,creationRequiresRemote} from '@nextspace/core/view-updates.mjs'
 import {buildScopeDraft} from '@nextspace/core/scope-editor.mjs'
 import {mergeWorkspaces} from '@nextspace/core/workspace-merge.mjs'
 import {canRefreshSources,sourceRefreshFeedback} from '@nextspace/core/source-refresh.mjs'
 import {checkCalendarQuery} from '@nextspace/nextcloud-client/dav-query-policy.mjs'
-import {canUseNativeOperation,canWriteNativeSource,completionOperation,eventDeleteOperation,taskDeleteOperation,eventEditOperation,eventRespondOperation,deckAttachmentOperation} from '@nextspace/core/native-operations.mjs'
+import {attachmentRemovalPending,canUseNativeOperation,canWriteNativeSource,completionOperation,eventDeleteOperation,taskDeleteOperation,eventEditOperation,eventRespondOperation,deckAttachmentOperation} from '@nextspace/core/native-operations.mjs'
 import {shiftSchedulePreview} from '@nextspace/core/schedule-preview.mjs'
-import {connectionEntry, isConnectionAuthorized} from '@nextspace/core/auth-entry.mjs'
+import {browserPollCanRetry, connectionEntry, isConnectionAuthorized} from '@nextspace/core/auth-entry.mjs'
 import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
-import {buildNoteContentUpdate} from '@nextspace/core/note-content-edit.mjs'
-import {davDownloadReservation} from '@nextspace/nextcloud-client/dav-scan-policy.mjs'
+import {buildNoteContentUpdate,expandedMarkdownKind} from '@nextspace/core/note-content-edit.mjs'
+import {davDownloadReservation,roundRobinDavJobs} from '@nextspace/nextcloud-client/dav-scan-policy.mjs'
 import {reduceTouchGesture,touchTimelineZoom,touchHourZoom,touchPinchAxes,touchCalendarDateZoom} from '@nextspace/core/touch-gestures.mjs'
 import {createDateCanvas,panDateCanvas,positionDateCanvas,dateCanvasAnchor,touchCoastStep} from '@nextspace/core/date-canvas.mjs'
 import {syncDiagnostic} from '@nextspace/nextcloud-client/sync-diagnostics.mjs'
@@ -59,6 +63,14 @@ import {isWeekendDateKey,normalizeWeekendMask,setWeekendDay} from '@nextspace/co
 import {workCompletionVisible,normalizeCompletedDays,normalizeCalendarHistoryDays,normalizeCalendarWindow} from '@nextspace/core/history.mjs'
 const output = value => ({output: value})
 const operations = new Map([
+  ['caldav.normalizeTags',{fields:[],run:state=>output(normalizeCalDavTags(state.tags)??null)}],
+  ['deck.descriptionMatches',{fields:[],run:state=>output(deckDescriptionMatches(state.baseDescription,state.current.description))}],
+  ['deck.descriptionDraftMatches',{fields:[],run:state=>output(matchesDeckDescriptionDraft(state.baseline,state.current,state.scope))}],
+  ['creation.inheritedCalDavTags',{fields:[],run:state=>output(inheritedCalDavTags(state.record))}],
+  ['dav.downloadOrder',{fields:['groupSize'],run:(state,input)=>output(roundRobinDavJobs(state.inventories,input.groupSize).map(job=>[job.inventory.id,job.resource]))}],
+  ['creation.access',{fields:[],run:state=>output(creationAccess(state))}],
+  ['record.editRetry',{fields:[],run:state=>output(canRetryRecordEdit(state.baseline,state.fresh,state.patches))}],
+  ['record.recoverLocalEdit',{fields:[],run:state=>output(recoverLocalEdit(state))}],
   ['identity.nativeCatalog',{fields:['promote'],run:(state,input)=>{const {records,workspace}=(input.promote?promoteNativeIdentities:projectNativeIdentities)(state.workspace,state.records,()=>{throw Error('Portable identities must not allocate a random ID')});return output({ids:records.map(record=>record.id),registered:workspace.identities.map(identity=>identity.id)})}}],
   ['history.boardDays',{fields:[],run:state=>output(normalizeCompletedDays(state.value))}],
   ['history.boardRows',{fields:[],run:state=>output(state.records.filter(record=>workCompletionVisible(record,state.days,Date.parse(state.now),state.showCancelled)).map(record=>record.id))}],
@@ -106,6 +118,8 @@ const operations = new Map([
   ['dependency.candidates',{fields:[],run:state=>output(dependencyCandidates(state.workspace,state.records,state.scopeId).map(record=>record.id))}],
   ['calendar.contentEquivalent',{fields:[],run:state=>output(calendarContentEquivalent(state.left,state.right))}],
   ['calendar.deletePreflight',{fields:[],run:state=>output(calendarDeletePreflight(state))}],
+  ['task.categoryOptions',{fields:[],run:state=>output(taskCategoryOptions(state.records,state.collections,state.assigned))}],
+  ['creation.dependencies',{fields:[],run:state=>output(planCreationDependencies(state))}],
   ['event.details',{fields:[],run:state=>output(normalizeEventDetails(state.input,state.options))}],
   ['event.reminders',{fields:[],run:state=>output(normalizeEventReminders(state))}],
   ['event.linkedDescription',{fields:[],run:state=>output(linkedEventDescription(state))}],
@@ -144,7 +158,7 @@ const operations = new Map([
   ['board.columns', {fields: ['options'], run: (state,input) => output(boardColumns(state.records,state.collections,input.options).map(column=>({id:column.id,title:column.title,count:column.records.length})))}],
   ['board.collections', {fields: ['scopeId'], run: (state,input) => output(boardCollectionsForScope(state.workspace,state.records,state.collections,input.scopeId).map(collection=>collection.id))}],
   ['sync.restoreStatuses', {fields:[], run:state=>output(restoreSourceStatuses(state.statuses,state.records))}],
-  ['sync.sourceLabel', {fields:[], run:state=>output(sourceReadLabel(state))}],
+  ['sync.sourceLabel', {fields:[], optionalFields:['refreshing'], run:(state,input)=>output(sourceReadLabel(state,input.refreshing))}],
   ['sync.presentation', {fields:[], run:state=>output(syncPresentationState(state))}],
   ['sync.settings', {fields: [], run: state => output(normalizeSyncSettings(state))}],
   ['sync.validateSettings', {fields: [], run: state => output(validateSyncSettings(state))}],
@@ -172,8 +186,14 @@ const operations = new Map([
   ['sync.noticePresentation', {fields: [], run: state => output(syncNoticePresentation(syncNotice(state)))}],
   ['dav.reserveDownload', {fields: ['resourceBytes'], run: (state,input) => output(davDownloadReservation(state,input.resourceBytes))}],
   ['note.contentUpdate', {fields: ['draft'], run: (state,input) => output(buildNoteContentUpdate(input.draft,state))}],
+  ['content.expandedMarkdownKind', {fields: [], run: state => output(expandedMarkdownKind(state.kind))}],
+  ['view.navigationAvailable',{fields:[],run:state=>output(plannerNavigationAvailable(state))}],
+  ['creation.requiresRemote',{fields:[],run:state=>output(creationRequiresRemote(state))}],
+  ['creation.pendingManualCardTasks',{fields:[],run:state=>output(pendingManualCardTaskEntries(state.workspace,state.cardId).map(entry=>entry.key))}],
   ['theme.normalize', {fields: [], run: state => output(normalizeTheme(state))}],
   ['auth.entry', {fields: [], run: state => output(connectionEntry(state))}],
+  ['auth.browserPollRetry', {fields: [], run: state => output(browserPollCanRetry(state))}],
+  ['deck.attachmentPending', {fields: [], run: state => output(attachmentRemovalPending(state.pending,state.account,state.cardId))}],
   ['auth.authorized', {fields: [], run: state => output(isConnectionAuthorized(state))}],
   ['native.operationAllowed', {fields: ['method'], run: (state,input) => output(canUseNativeOperation({...state, operation:input.method}))}],
   ['native.completionOperation', {fields: [], run: state => output(completionOperation(state.record,state.collections))}],

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import ICAL from 'ical.js';
 import {nativePermissionResponse} from './native-permission-fixtures.mjs';
 import {NextcloudClient} from '@nextspace/nextcloud-node/nextcloud.mjs';
-import {normalizeEventDetails,normalizeEventReminders,linkedEventDescription,newEventDetails} from '@nextspace/core/event-details.mjs';
+import {adoptCalendarSeriesEdit,normalizeEventDetails,normalizeEventReminders,linkedEventDescription,newEventDetails} from '@nextspace/core/event-details.mjs';
 
 const server='https://cloud.example.test', href=server+'/remote.php/dav/calendars/alex/work/event.ics';
 const collection={id:'calendar-work',source:'calendar',title:'Work',remote:{href:server+'/remote.php/dav/calendars/alex/work/'}};
@@ -22,6 +22,18 @@ function fixture(raw=document()) {
   return {client,state,record:parse(raw),parse};
 }
 
+test('durable event recovery reads the exact current member with a strong revision',async()=>{
+  const {client,state,record}=fixture()
+  state.readRaw=document().replace('LOCATION:Room A','LOCATION:Studio')
+  const result=await client.refreshRecordForEdit(record,collection)
+  assert.equal(result.record.id,record.id)
+  assert.equal(result.record.location,'Studio')
+  assert.equal(result.record.etag,'"updated"')
+  assert.ok(state.calls.every(call=>!['PUT','POST','DELETE'].includes(call.method)))
+  state.readRaw=state.readRaw.replace('UID:event-1','UID:other')
+  await assert.rejects(client.refreshRecordForEdit(record,collection),{code:'UNAVAILABLE'})
+})
+
 test('event details share bounded validation and creation defaults without changing omitted legacy fields',()=>{
   assert.deepEqual(normalizeEventDetails({title:'  Planning ',location:'',description:'',reminders:[30,0,15]},{requireTitle:true}),{title:'Planning',location:'',description:'',reminders:[0,15,30]});
   assert.deepEqual(normalizeEventDetails({}),{});
@@ -31,7 +43,7 @@ test('event details share bounded validation and creation defaults without chang
   assert.equal(linkedEventDescription(record),'Scheduled work: Plan delivery\nSource: Studio\nhttps://cloud.example.test/apps/deck/board/1/card/2');
   assert.equal(linkedEventDescription({...record,collectionTitle:'',url:'https://user:secret@cloud.example.test'}),'Scheduled work: Plan delivery\nSource: Deck');
   for(const url of ['javascript:alert(1)','/relative','not a url'])assert.equal(linkedEventDescription({...record,url}).split('\n').length,2);
-  assert.deepEqual(newEventDetails(),{title:'',location:'',description:'',reminders:[15]});
+  assert.deepEqual(newEventDetails(),{title:'',location:'',description:'',reminders:[15],busy:true,repeat:'none'});
   const first=newEventDetails(record);first.reminders.push(30);assert.deepEqual(newEventDetails(record).reminders,[15]);
 });
 
@@ -91,4 +103,55 @@ test('failed or foreign readback reports an acknowledged save without replaying 
     await assert.rejects(client.updateEvent({title:'New'},record),{code:'UNAVAILABLE',message:'Event was saved but could not be verified. Refresh before retrying.'});
     assert.deepEqual(state.calls.map(value=>value.method||'GET'),['PROPFIND','PUT','GET']);assert.equal(record.title,'Original');
   }
+});
+
+test('a repeating free event uses native fields and returns the first occurrence of the exact series',async()=>{
+  const {client,state}=fixture();
+  const requestId='314e5079-726e-4a76-9f45-9989db60d79f';
+  const saved=await client.createEvent({title:'Office hours',requestId,busy:false,repeat:'weekly',start:'2026-11-20T10:00:00Z',end:'2026-11-20T11:00:00Z'},collection);
+  assert.equal(event(saved.raw).getFirstPropertyValue('transp'),'TRANSPARENT');
+  assert.equal(event(saved.raw).getFirstPropertyValue('rrule').toString(),'FREQ=WEEKLY');
+  const record=await client.createdRecord('calendar',saved,collection);
+  assert.equal(record.busy,false);
+  assert.equal(record.eventSeries.repeat,'weekly');
+  assert.equal(record.start,'2026-11-20T10:00:00.000Z');
+  assert.equal(record.eventAccess.editDetails,true);
+  assert.equal(record.eventAccess.delete,false);
+  assert.deepEqual(state.calls.map(value=>value.method),['PROPFIND','PUT']);
+  assert.equal((await client.readCreatedEvent({...saved,requestId,repeat:'weekly'},collection)).id,record.id);
+  await assert.rejects(client.readCreatedEvent({...saved,requestId,repeat:'daily'},collection),{code:'CONFLICT'});
+});
+
+test('a simple series edit preserves all occurrence identities and native dates',async()=>{
+  const raw=document(alarm(15),'RRULE:FREQ=WEEKLY\r\n');
+  const {client,state,record:first}=fixture(raw);
+  const records=client.calendarRecords(raw,href,first.etag,collection,new Date('2026-11-20'),new Date('2026-12-01'));
+  const second=records[1];
+  assert.equal(second.eventSeries.start,first.start);
+  const saved=await client.updateEvent({id:second.id,etag:second.etag,busy:false,location:'Room B'},second,collection);
+  const changed=await client.savedRecord(second,collection,saved);
+  const sibling=adoptCalendarSeriesEdit(first,second,changed);
+  assert.equal(changed.id,second.id);
+  assert.equal(changed.start,second.start);
+  assert.equal(sibling.id,first.id);
+  assert.equal(sibling.start,first.start);
+  assert.equal(sibling.location,'Room B');
+  assert.equal(sibling.busy,false);
+  assert.deepEqual(sibling.reminders,[15]);
+  const newer={...first,etag:'"newer"'};
+  assert.equal(adoptCalendarSeriesEdit(newer,second,changed),newer);
+  assert.deepEqual(event(saved.raw).getFirstProperty('dtstart').toJSON(),event(raw).getFirstProperty('dtstart').toJSON());
+  assert.deepEqual(state.calls.map(value=>value.method||'GET'),['PROPFIND','PUT','GET']);
+});
+
+test('recurrence patterns, exceptions and invitations stay outside the series edit path',async()=>{
+  for(const extra of ['RRULE:FREQ=WEEKLY;BYDAY=MO,WE\r\n','RRULE:FREQ=DAILY\r\nEXDATE:20261121T100000\r\n','RRULE:FREQ=DAILY\r\nORGANIZER:mailto:owner@example.test\r\n']){
+    const {client,state,record}=fixture(document('',extra));
+    assert.equal(record.eventSeries,undefined);
+    await assert.rejects(client.updateEvent({id:record.id,etag:record.etag,busy:false},record,collection),{code:'VALIDATION'});
+    assert.equal(state.calls.length,0);
+  }
+  const {client,state,record}=fixture(document('','RRULE:FREQ=DAILY\r\n'));
+  for(const input of [{repeat:'none'},{start:record.start,end:record.end},{attendees:[]},{busy:false,etag:'"stale"'}])await assert.rejects(client.updateEvent({id:record.id,etag:record.etag,...input},record,collection));
+  assert.equal(state.calls.length,0);
 });

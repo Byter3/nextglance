@@ -1,5 +1,119 @@
 # NextGlance feature parity and phased implementation
 
+## Responsive editing and sync — VIEW-20 / SYNC-27
+
+- [x] Expanded Deck and Note editing, pinned formatting controls, and dismissible save feedback. Touch-browser Markdown composition and shared editor tests passed.
+- [x] Shared tests verify navigation during independent work, with draft and account gates preserved. All three specification harnesses passed.
+- [x] Android fixtures verify local task admission, reservation acknowledgment before blocked cloud sync, and retry using the same request. Controller and JVM tests cover independent source work and ordered publication.
+- [x] Windows IPC fixtures verify the local task and Deck description queue, restart-safe recovery, native publication, and overlapping description review.
+- [x] RELEASE-42 local packages verified. Windows passed isolated startup in both packaged forms, Android passed 244 JVM tests and retained its signing certificate, and the bundled Nextcloud app passed an isolated browser session with a conditional Deck save.
+- [ ] Physical Android and Windows timings and live Nextcloud acceptance.
+
+## Windows Deck description conflicts — EDIT-27
+
+- [x] Shared App tests accept metadata-only changes and retain the draft after an overlapping or queued description change.
+- [x] Portable protocol tests and an isolated Windows IPC-to-Deck fixture verify the native target, fresh validator, preservation of other server fields and rejection of overlapping edits.
+- [x] RELEASE-41 Windows portable and unpacked startup tests passed. File version, stable shortcut, bundled source and assets, and prior artifact hashes matched.
+- [ ] Live Nextcloud Deck description editing.
+
+## CalDAV creation and Android latency — EDIT-26 / SYNC-26
+
+- [x] Form and protocol fixtures verify tagged creation and inheritance in standalone, dependent, checklist, and linked-scheduling flows where supported.
+- [x] Native category write/readback, immutable retry, legacy journal compatibility, and Android adoption during a blocked archive pass are covered by fixtures.
+- [x] Cold bootstrap fixtures verify two bounded direct reads, collection checkpoint reuse, and continuing status. Android JVM checks cover reserved interactive request capacity.
+- [x] RELEASE-40 local packages verified. The Windows shortcut matches the portable EXE, Android retains the existing signer, and prior package hashes match. Isolated Windows startup, Android JVM tests, and the Web session fixture passed.
+- [ ] Physical-device first sync, linked scheduling and category edit latency.
+
+## Android first sync and appearance — SYNC-25 / PRESENT-26
+
+- [x] Early account appearance survives incomplete source reads, restores independently on reopen and rejects stale account results in fixtures.
+- [x] Android native configuration bridge and shared appearance precedence pass Java compilation and TypeScript checks.
+- [x] Cold CalDAV fixtures verify grouped requests, partial source publication, bounded continuation and retention until complete results.
+- [x] RELEASE-39 Android 0.6.39/versionCode41 packaged locally and verified for identity, signing and bundled assets. The native unit suite passed.
+- [ ] Physical-device DayNight appearance, background image and first-sync timing.
+
+## Android local-first sync — SYNC-24
+
+- [x] Fresh SQLite working copy and account-isolated slot and queue SQL fixtures. Legacy cache imports are excluded.
+- [x] Durable save and publication fixtures cover controller close before send, response loss, reopened adoption, exact recovery and unrelated edits.
+- [x] Android native policy tests and real portable CalDAV, Deck and Notes protocol fixtures.
+- [x] Pending and review presentation and offline creation gating verified in the shared UI fixture.
+- [ ] Physical-device cache bootstrap and reopen timing, SQLite tests, Android scheduler lifecycle and actual-server delivery.
+
+Queued operations cover task completion, status, description and dates, Deck completion, move, description and dates, ordinary event details and dates, Notes content and category, and standalone creation for the four source families. Linking and multi-step creation, complex event operations, deletion, tags and attachments retain their interactive flows. Planner metadata retains its conditional folder receipt and shares the new SQLite storage. Durable uploads currently require API 26+ and a compatible JavaScriptSandbox provider. Cached launch uses the compact projection. Per-viewport indexed queries and early edit admission before saved-resource validation require further work.
+
+## Android creation, export and sync reliability — SYNC-22 / SYNC-23 / DIAG-04 / EDIT-25
+
+- [x] Cached composer and exact-source submission gating, including a failed edit on another item and preserved destination selection.
+- [x] Bounded cache reads and overlapping independent sync work, with account and permission fixtures.
+- [x] Durable planner protocol fixtures cover the receipt, conditional publication, lost acknowledgement and adoption of a newer disk generation.
+- [x] Private export authorization and exact stream verification tested, including empty and truncated document streams.
+- [x] Targeted task and Deck retry fixtures cover updated revisions, overlapping fields and revocation.
+- [ ] Android document chooser recreation and actual storage provider behavior.
+- [ ] Physical-device export, creation latency, background delivery and live-server edit recovery.
+
+## Android startup and troubleshooting — SYNC-21 / DIAG-03
+
+- [x] Startup shell, local restore timeout/retry, and lifecycle/account separation fixtures.
+- [x] Bounded private capture across process reload, automatic expiry, sanitized report export and clear in worker and native fixtures.
+- [x] Snapshot publication and renderer work checked with a representative large fictional planner.
+- [ ] Physical Android startup, keyboard and live-server timing.
+
+The real worker fixture restores 7,000 fictional records from a 9.7 MB archive without stopping a presentation heartbeat. A separate 9,950-record benchmark measured median unchanged source projection at 31.25 ms before status-only reuse and under 0.01 ms with reuse in Node. These timings cover isolated operations.
+
+## Description input, event save feedback and creation — EDIT-23 / EDIT-24
+
+- [x] Composition-safe editors and no optimistic self-conflict in event editor.
+- [x] Shared scoped creation dependency and native task tag vectors through all client harnesses.
+- [x] Browser fixtures cover scoped dependency staging, one native creation, planner save retry and assigning loaded task category names.
+
+The [0.6.36 release record](../docs/RELEASES.md#0636--windows-android-and-nextcloud) tracks local Windows, Android and Nextcloud package verification for these changes.
+
+## Calendar availability, repeat and recurring edits — EDIT-22
+
+- [x] Shared validation, Busy/Free and preset vectors across all three client harnesses.
+- [x] Native fixtures cover conditional writes, master identity, exact retry matching and unsupported recurrence safeguards.
+- [x] Existing and new event forms verified with fictional data.
+- [ ] Live-server verification with recurring resources and different calendar time zones.
+
+## Android foreground, attachments and widgets — SYNC-20 / PERF-23 / WIDGET-10
+
+- [x] Automatic resume coalescing, durable local adoption and long privacy-safe diagnostics in worker and JVM fixtures.
+- [x] Event acknowledgement and exact Deck attachment creation across timeouts and picker lifecycle in native/HTTP fixtures.
+- [x] Native widget chart/rows selection in JVM fixtures and configured-page taps with ordinary planner selection in the browser fixture.
+- [ ] Physical Android launcher, account and network testing.
+
+## Desktop and hosted planner refresh work — PERF-22
+
+- [x] Verify unchanged shared scope counts and time-based filtering with reduced recomputation.
+- [x] Verify Windows cache fences and benchmark reconciliation with fictional data.
+- [x] Verify hosted initialization, empty state reuse, manual refresh and theme request suppression.
+- [ ] Physical laptop and hosted deployment resource measurements.
+
+With fictional records and identical projection output, the shared selector median fell from 22.5 ms to 8.3 ms (8,300 records, 40 scopes). Windows cache reconciliation median fell from 23.9 ms to 9.8 ms (8,000 records, 13.4 MB cache). A Chromium style fixture checks the single wallpaper layer, no filter for an empty wallpaper and high-contrast behavior. Web HTTP fixtures check native theme inheritance and initial, timed and explicit refresh behavior.
+
+## Deck detach latency and inspector availability — PERF-21
+
+- [x] Verify fresh combined card reads and concurrent fallback, elapsed budget and uncertainty handling.
+- [x] Verify attachment-scoped pending state, navigation and stale-read fencing.
+- [x] Verify Android interactive capacity, card revision adoption and mutation ordering.
+- [ ] Physical-device and live-server timing.
+
+Connector and host fixtures confirm three remote calls with complete Deck card responses and preserve safe compatibility paths. Shared App fixtures exercise closing, reopening, requesting completion, and retaining failure feedback. Android JVM fixtures hold low-priority work and expire queued detach requests without dispatch.
+
+The [0.6.34 release record](../docs/RELEASES.md#0634--windows-android-and-nextcloud) records verification for both performance changes and all three packages.
+
+## Android browser authorization completion — SYNC-19
+
+- [x] Verify retrying a transient poll or identity check reuses the same native flow and preserves the previous account on terminal failure.
+- [x] Verify switching pauses automatic Files checks, keeps the explicit mutation barrier, and publishes direct authorization before any source refresh finishes.
+- [x] Verify Settings keeps a pending attempt, coalesces checks, and checks again on foreground return.
+- [ ] Physical Android browser and live-server acceptance.
+
+The native JVM fixtures verify the one-use credential and failure paths. Android controller fixtures block old transport reads and direct refresh while checking the account transition, retained writes and foreground scheduling. A shared App fixture exercises retry and foreground return, and all three clients run the shared retry decision vectors.
+
+The [0.6.33 Android release record](../docs/RELEASES.md#0633--android) records APK verification.
+
 ## Android Files transport isolation and direct sign-in — SYNC-18
 
 - [x] Verify single-slot Files execution, released/stalled calls, cooldown, and direct transport isolation.

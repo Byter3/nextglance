@@ -32,8 +32,22 @@ final class NativeHttp implements NativeLoginFlow.Network {
         RequestBody payload = body == null && !List.of("POST", "PUT", "PATCH").contains(method) ? null : RequestBody.create(body == null ? "" : body, (MediaType) null);
         return requestBody(base,target,method,headers,payload,credential,maxBytes,cancellation);
     }
-    Response upload(String base,String target,Map<String,List<String>> headers,InputStream input,NativeLoginFlow.Credential credential,int maxBytes,NativeRequestCancellation cancellation)throws Exception{
-        RequestBody payload=new RequestBody(){public MediaType contentType(){return null;}public void writeTo(okio.BufferedSink sink)throws java.io.IOException{byte[] buffer=new byte[8192];for(int n;(n=input.read(buffer))!=-1;){try{cancellation.check();}catch(Exception error){throw new java.io.IOException("Upload cancelled.",error);}sink.write(buffer,0,n);}}};
+    Response upload(String base,String target,Map<String,List<String>> headers,NativeMultipart.Payload upload,NativeLoginFlow.Credential credential,int maxBytes,NativeRequestCancellation cancellation)throws Exception{
+        RequestBody payload = new RequestBody() {
+            @Override public MediaType contentType() { return null; }
+            @Override public long contentLength() { return upload.length(); }
+            @Override public boolean isOneShot() { return true; }
+            @Override public void writeTo(okio.BufferedSink sink) throws java.io.IOException {
+                byte[] buffer = new byte[8192];
+                while (true) {
+                    try { cancellation.check(); }
+                    catch (Exception error) { throw new java.io.IOException("Upload cancelled.", error); }
+                    int count = upload.stream().read(buffer);
+                    if (count == -1) return;
+                    sink.write(buffer, 0, count);
+                }
+            }
+        };
         return requestBody(base,target,"POST",headers,payload,credential,maxBytes,cancellation);
     }
     private Response requestBody(String base,String target,String method,Map<String,List<String>> headers,RequestBody payload,NativeLoginFlow.Credential credential,int maxBytes,NativeRequestCancellation cancellation)throws Exception{

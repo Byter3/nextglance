@@ -2,6 +2,45 @@
   "format": "nextspace-test-vectors",
   "version": 1,
   "cases": [
+    {"id":"saved-manual-task-resume-selection","behavior":"Only an unfinished manual card task request is offered for an exact retry","specRef":"SYNC-27","initialState":{"cardId":"card","workspace":{"properties":{"card":{"cardTasks":{"manual-11111111-1111-4111-8111-111111111111":{"version":1,"requestId":"11111111-1111-4111-8111-111111111111","collectionId":"studio","title":"Finish review","description":"","completed":false},"manual-22222222-2222-4222-8222-222222222222":{"version":1,"requestId":"22222222-2222-4222-8222-222222222222","collectionId":"studio","title":"Completed request","description":"","completed":false,"taskIdentityKey":"tasks:complete"}}}}}},"input":{"operation":"creation.pendingManualCardTasks"},"expected":{"output":["manual-11111111-1111-4111-8111-111111111111"]}},
+    {"id":"saved-planner-navigates-during-sync","behavior":"A usable planner can navigate while hydration and native writes run","specRef":"SYNC-27","initialState":{"hasState":true,"restoring":true,"saving":true,"loginWaiting":false,"modalOpen":false},"input":{"operation":"view.navigationAvailable"},"expected":{"output":true}},
+    {"id":"planner-navigation-honors-modal","behavior":"An open modal retains control of an unfinished draft","specRef":"SYNC-27","initialState":{"hasState":true,"modalOpen":true},"input":{"operation":"view.navigationAvailable"},"expected":{"output":false}},
+    {"id":"planner-navigation-account-transition","behavior":"An account transition continues to fence navigation","specRef":"SYNC-27","initialState":{"hasState":true,"loginWaiting":true},"input":{"operation":"view.navigationAvailable"},"expected":{"output":false}},
+    {"id":"task-create-local-in-member-list","behavior":"A task created in an existing project list needs no new membership write","specRef":"SYNC-27","initialState":{"kind":"task","collectionId":"studio","project":{"collectionIds":["studio"]}},"input":{"operation":"creation.requiresRemote"},"expected":{"output":false}},
+    {"id":"task-create-project-identity-required","behavior":"Task membership outside the project's lists needs its confirmed identity","specRef":"SYNC-27","initialState":{"kind":"task","collectionId":"other","project":{"collectionIds":["studio"]}},"input":{"operation":"creation.requiresRemote"},"expected":{"output":true}},
+    {"id":"task-create-widget-local-eligible","behavior":"A widget alone does not impose an identity dependency for a task","specRef":"SYNC-27","initialState":{"kind":"task","collectionId":"studio","widget":true},"input":{"operation":"creation.requiresRemote"},"expected":{"output":false}},
+    {"id":"task-create-dependent-identity-required","behavior":"A staged dependency must wait for the canonical native task identity","specRef":"SYNC-27","initialState":{"kind":"task","collectionId":"studio","needsServer":true},"input":{"operation":"creation.requiresRemote"},"expected":{"output":true}},
+    {"id":"expanded-markdown-deck-card","behavior":"A Deck card's Markdown can move to the expanded description editor","specRef":"VIEW-20","initialState":{"kind":"card"},"input":{"operation":"content.expandedMarkdownKind"},"expected":{"output":"card"}},
+    {"id":"expanded-markdown-note","behavior":"A note retains the expanded note editor","specRef":"VIEW-20","initialState":{"kind":"note"},"input":{"operation":"content.expandedMarkdownKind"},"expected":{"output":"note"}},
+    {"id":"expanded-markdown-task","behavior":"The note and Deck pop-out does not change the task editor","specRef":"VIEW-20","initialState":{"kind":"task"},"input":{"operation":"content.expandedMarkdownKind"},"expected":{"output":null}},
+    {"id":"deck-description-metadata-only","behavior":"An unrelated card version change does not invalidate the original Markdown","specRef":"EDIT-27","initialState":{"baseDescription":"# Draft\n- [ ] Review","current":{"description":"# Draft\n- [ ] Review","etag":"fresh-label-revision","title":"Renamed card"}},"input":{"operation":"deck.descriptionMatches"},"expected":{"output":true}},
+    {"id":"deck-description-overlap","behavior":"A concurrent Markdown change stays a conflict","specRef":"EDIT-27","initialState":{"baseDescription":"# Draft\n- [ ] Review","current":{"description":"# Draft\n- [x] Review"}},"input":{"operation":"deck.descriptionMatches"},"expected":{"output":false}},
+    {"id":"deck-description-empty","behavior":"An absent native description matches the original empty Markdown","specRef":"EDIT-27","initialState":{"baseDescription":"","current":{}},"input":{"operation":"deck.descriptionMatches"},"expected":{"output":true}},
+    {"id":"deck-description-whitespace","behavior":"Native nonempty Markdown is compared without trimming","specRef":"EDIT-27","initialState":{"baseDescription":"Review","current":{"description":"Review "}},"input":{"operation":"deck.descriptionMatches"},"expected":{"output":false}},
+    {"id":"deck-description-draft-same-record","behavior":"A Deck draft follows the same canonical card after a revision update","specRef":"EDIT-27","initialState":{"baseline":{"account":"fixture-a","collectionId":"studio","nativeKey":"deck:3","description":"Review"},"current":{"source":"deck","kind":"card","collectionId":"studio","identity":{"key":"deck:3"},"body":"Review","etag":"new"},"scope":{"account":"fixture-a","draftId":"resolved-card","currentId":"resolved-card"}},"input":{"operation":"deck.descriptionDraftMatches"},"expected":{"output":true}},
+    {"id":"deck-description-draft-changed-account","behavior":"A Deck draft cannot apply to an identical-looking card under a different account","specRef":"EDIT-27","initialState":{"baseline":{"account":"fixture-a","collectionId":"studio","nativeKey":"deck:3","description":"Review"},"current":{"source":"deck","kind":"card","collectionId":"studio","identity":{"key":"deck:3"},"body":"Review"},"scope":{"account":"fixture-b","draftId":"resolved-card","currentId":"resolved-card"}},"input":{"operation":"deck.descriptionDraftMatches"},"expected":{"output":false}},
+    {"id":"caldav-continuing-timeout-display","behavior":"An incomplete CalDAV source queued to continue displays syncing while keeping its underlying time limit","specRef":"SYNC-26","initialState":{"source":"calendar","state":"error","errorCode":"TIMEOUT"},"input":{"operation":"sync.sourceLabel","refreshing":true},"expected":{"output":"Syncing"}},
+    {"id":"caldav-continuation-permission-persists","behavior":"A genuine collection denial is visible during a CalDAV pass","specRef":"SYNC-26","initialState":{"source":"tasks","state":"error","errorCode":"PERMISSION","revokedCollectionIds":["fixture-list"]},"input":{"operation":"sync.sourceLabel","refreshing":true},"expected":{"output":"error"}},
+    {"id":"caldav-paused-timeout-display","behavior":"A CalDAV timeout without an active continuation remains a real retry state","specRef":"SYNC-26","initialState":{"source":"calendar","state":"error","errorCode":"TIMEOUT"},"input":{"operation":"sync.sourceLabel","refreshing":false},"expected":{"output":"error"}},
+    {"id":"caldav-category-creation-normalized","behavior":"Native category names are trimmed and exact duplicates are removed","specRef":"EDIT-26","initialState":{"tags":[" Studio ","Studio","studio","Field, edit"]},"input":{"operation":"caldav.normalizeTags"},"expected":{"output":["Studio","studio","Field, edit"]}},
+    {"id":"caldav-category-creation-empty","behavior":"An explicit empty category selection remains an empty list","specRef":"EDIT-26","initialState":{"tags":[]},"input":{"operation":"caldav.normalizeTags"},"expected":{"output":[]}},
+    {"id":"caldav-category-creation-omitted","behavior":"An older request without tags retains its omitted field","specRef":"EDIT-26","initialState":{},"input":{"operation":"caldav.normalizeTags"},"expected":{"output":null}},
+    {"id":"caldav-category-control-rejected","behavior":"A name containing a control character is invalid for a native category write","specRef":"EDIT-26","initialState":{"tags":["Studio\nReview"]},"input":{"operation":"caldav.normalizeTags"},"expected":{"error":{"code":"VALIDATION"}}},
+    {"id":"caldav-category-source-inheritance","behavior":"Related draft defaults copy names from loaded source tags and labels without IDs or colors","specRef":"EDIT-26","initialState":{"record":{"source":"deck","tags":["Production","Review"],"tagDetails":[{"id":"7","title":"Review","color":"#FF0000"},{"id":"9","title":"Delivery"}]}},"input":{"operation":"creation.inheritedCalDavTags"},"expected":{"output":["Production","Review","Delivery"]}},
+    {"id":"caldav-category-no-source-inheritance","behavior":"A standalone draft starts with no source categories","specRef":"EDIT-26","initialState":{},"input":{"operation":"creation.inheritedCalDavTags"},"expected":{"output":[]}},
+    {"id":"android-cold-dav-same-collection-batches","behavior":"A multiget batch keeps its collection together and rotates to other inventories","specRef":"SYNC-25","initialState":{"inventories":[{"id":"events","resources":["a","b","c","d","e"]},{"id":"tasks","resources":["x","y"]}]},"input":{"operation":"dav.downloadOrder","groupSize":4},"expected":{"output":[["events","a"],["events","b"],["events","c"],["events","d"],["tasks","x"],["tasks","y"],["events","e"]]}},
+    {"id":"android-durable-edit-already-applied","behavior":"An exact read proves the interrupted edit arrived","specRef":"SYNC-24","initialState":{"base":{"completed":false},"desired":{"completed":true},"current":{"completed":true,"title":"Other edit"}},"input":{"operation":"record.recoverLocalEdit"},"expected":{"output":{"decision":"confirmed","fields":[]}}},
+    {"id":"android-durable-edit-safe-retry","behavior":"An independent server change does not block the queued patch","specRef":"SYNC-24","initialState":{"base":{"title":"Original","due":"2026-11-27"},"desired":{"due":"2026-11-29"},"current":{"title":"New server title","due":"2026-11-27"}},"input":{"operation":"record.recoverLocalEdit"},"expected":{"output":{"decision":"retry","fields":["due"]}}},
+    {"id":"android-durable-edit-overlap","behavior":"Keep both values when the queued edit and server changed the same field","specRef":"SYNC-24","initialState":{"base":{"due":"2026-11-27","title":"Draft"},"desired":{"due":"2026-11-29","title":"Review"},"current":{"due":"2026-11-28","title":"Draft"}},"input":{"operation":"record.recoverLocalEdit"},"expected":{"output":{"decision":"review","fields":["due"]}}},
+    {"id":"android-durable-edit-missing-target","behavior":"A missing exact record cannot prove an edit applied or grant retry authority","specRef":"SYNC-24","initialState":{"base":{"completed":false},"desired":{"completed":true},"current":null},"input":{"operation":"record.recoverLocalEdit"},"expected":{"output":{"decision":"review","fields":[]}}},
+    {"id":"create-draft-before-source-verification","behavior":"A saved Android profile exposes an implemented creation form while there are no confirmed destinations","specRef":"SYNC-22","initialState":{"allowDraft":true,"implemented":["task","event"],"verified":[],"metadataWritable":false,"destinationWritable":false,"kind":"task"},"input":{"operation":"creation.access"},"expected":{"output":{"types":["task","event"],"canSubmit":false}}},
+    {"id":"create-on-verified-destination","behavior":"A verified writable destination enables the selected creation operation","specRef":"SYNC-22","initialState":{"allowDraft":true,"implemented":["task","event"],"verified":["task"],"metadataWritable":true,"destinationWritable":true,"kind":"task"},"input":{"operation":"creation.access"},"expected":{"output":{"types":["task","event"],"canSubmit":true}}},
+    {"id":"retry-native-edit-unrelated-change","behavior":"A different field changing on Nextcloud does not prevent retrying the draft against the new revision","specRef":"EDIT-25","initialState":{"baseline":{"id":"work","source":"tasks","collectionId":"list","title":"Review","status":"NEEDS-ACTION","etag":"old"},"fresh":{"id":"work","source":"tasks","collectionId":"list","title":"Review copy","status":"NEEDS-ACTION","etag":"new"},"patches":[{"status":"COMPLETED"}]},"input":{"operation":"record.editRetry"},"expected":{"output":true}},
+    {"id":"retry-native-edit-overlapping-change","behavior":"The server version of a touched field is preserved until the user reviews it","specRef":"EDIT-25","initialState":{"baseline":{"id":"work","source":"deck","collectionId":"board","stackId":"active"},"fresh":{"id":"work","source":"deck","collectionId":"board","stackId":"hold"},"patches":[{"stackId":"done"}]},"input":{"operation":"record.editRetry"},"expected":{"output":false}},
+    {"id":"native-task-tag-suggestions","behavior":"Task categories use loaded names and retain assigned spelling","specRef":"EDIT-24","initialState":{"assigned":["Studio"],"records":[{"id":"other","source":"tasks","tags":["studio","Review"]}],"collections":[{"id":"board","source":"deck","labels":[{"id":"native-label","title":"Approved","color":"#005588"}]}]},"input":{"operation":"task.categoryOptions"},"expected":{"output":[{"id":"Approved","title":"Approved"},{"id":"Review","title":"Review"},{"id":"Studio","title":"Studio"}]}},
+    {"id":"creation-dependency-directions-and-scope","behavior":"A new task can wait for in-scope work without offering a cycle or out-of-scope target","specRef":"EDIT-24","initialState":{"record":{"id":"new","kind":"task","source":"tasks"},"records":[{"id":"existing","kind":"card","source":"deck"},{"id":"outside","kind":"task","source":"tasks"}],"candidateIds":["existing"],"links":[{"targetId":"existing","direction":"incoming"},{"targetId":"existing","direction":"outgoing"},{"targetId":"outside","direction":"incoming"}],"relations":[]},"input":{"operation":"creation.dependencies"},"expected":{"output":{"accepted":[{"fromId":"new","toId":"existing","type":"depends_on"}],"rejected":[{"targetId":"existing","direction":"outgoing","message":"Would create a dependency cycle."},{"targetId":"outside","direction":"incoming","message":"Choose work from this Space’s sources."}]}}},
+    {"id":"event-repeat-and-free","behavior":"An explicit weekly free event preserves both native fields","specRef":"EDIT-22","initialState":{"input":{"title":"Office hours","repeat":"weekly","busy":false}},"input":{"operation":"event.details"},"expected":{"output":{"title":"Office hours","busy":false,"repeat":"weekly"}}},
+    {"id":"event-repeat-omitted","behavior":"An existing request preserves omitted repeat and availability","specRef":"EDIT-22","initialState":{"input":{"title":"Office hours"}},"input":{"operation":"event.details"},"expected":{"output":{"title":"Office hours"}}},
     {"id":"event-delete-headerless","behavior":"A matching full body after a successful conditional GET with no exposed ETag can be deleted","specRef":"EDIT-19","initialState":{"baseline":"SUMMARY:Planning\r\n","body":"SUMMARY:Planning","etag":"\"original\"","responseEtag":null},"input":{"operation":"calendar.deletePreflight"},"expected":{"output":"verified"}},
     {"id":"event-delete-representation-needs-dav","behavior":"A conflicting representation tag needs positive evidence of the original DAV revision","specRef":"EDIT-19","initialState":{"baseline":"SUMMARY:Planning","body":"SUMMARY:Planning","etag":"\"original\"","responseEtag":"\"original-gzip\""},"input":{"operation":"calendar.deletePreflight"},"expected":{"output":"check-dav"}},
     {"id":"event-delete-representation-dav-match","behavior":"The exact DAV revision and equivalent complete content permit deletion with the original validator","specRef":"EDIT-19","initialState":{"baseline":"SUMMARY:Planning\r\n","body":"SUMMARY:Planning","etag":"\"original\"","responseEtag":"\"proxy-variant\"","davEtag":"\"original\""},"input":{"operation":"calendar.deletePreflight"},"expected":{"output":"verified"}},
@@ -2319,6 +2358,38 @@
           "browserLabel": "Sign in with Nextcloud"
         }
       }
+    },
+    {
+      "id": "auth-android-browser-network-reuses-attempt",
+      "behavior": "An Android browser network failure retains its existing authorization attempt",
+      "specRef": "SYNC-19",
+      "initialState": {"nativeAndroid":true,"code":"NETWORK"},
+      "input": {"operation":"auth.browserPollRetry"},
+      "expected": {"output":true}
+    },
+    {
+      "id": "auth-android-browser-timeout-reuses-attempt",
+      "behavior": "An Android browser poll timeout allows the existing attempt to be checked again",
+      "specRef": "SYNC-19",
+      "initialState": {"nativeAndroid":true,"code":"TIMEOUT"},
+      "input": {"operation":"auth.browserPollRetry"},
+      "expected": {"output":true}
+    },
+    {
+      "id": "auth-android-browser-rejected-identity-ends-attempt",
+      "behavior": "A rejected Android browser identity must not continue polling",
+      "specRef": "SYNC-19",
+      "initialState": {"nativeAndroid":true,"code":"AUTH"},
+      "input": {"operation":"auth.browserPollRetry"},
+      "expected": {"output":false}
+    },
+    {
+      "id": "auth-other-host-browser-poll-failure-unchanged",
+      "behavior": "Other hosts retain their browser authorization failure handling",
+      "specRef": "SYNC-19",
+      "initialState": {"nativeAndroid":false,"code":"NETWORK"},
+      "input": {"operation":"auth.browserPollRetry"},
+      "expected": {"output":false}
     },
     {
       "id": "auth-files-account-offers-direct-switch",
@@ -8226,6 +8297,22 @@
       }
     },
     {
+      "id": "deck-unlink-same-account-card-pending",
+      "behavior": "A pending Deck unlink blocks another attachment action for the same card and account",
+      "specRef": "PERF-21",
+      "initialState": {"pending":[{"account":"account-a","cardId":"card-a"}],"account":"account-a","cardId":"card-a"},
+      "input": {"operation":"deck.attachmentPending"},
+      "expected": {"output":true}
+    },
+    {
+      "id": "deck-unlink-other-card-unblocked",
+      "behavior": "One card's pending unlink leaves another card's attachment actions available",
+      "specRef": "PERF-21",
+      "initialState": {"pending":[{"account":"account-a","cardId":"card-a"},{"account":"account-b","cardId":"card-b"}],"account":"account-a","cardId":"card-b"},
+      "input": {"operation":"deck.attachmentPending"},
+      "expected": {"output":false}
+    },
+    {
       "id": "native-attachment-removeDeckAttachment",
       "behavior": "Operation-specific native edit and actionable sync gates",
       "specRef": "EDIT-10 / SYNC-10",
@@ -9814,7 +9901,9 @@
           "description": "",
           "reminders": [
             15
-          ]
+          ],
+          "busy": true,
+          "repeat": "none"
         }
       }
     },
@@ -9837,7 +9926,9 @@
           "description": "Scheduled work: Prepare review\nSource: Tasks",
           "reminders": [
             15
-          ]
+          ],
+          "busy": true,
+          "repeat": "none"
         }
       }
     },

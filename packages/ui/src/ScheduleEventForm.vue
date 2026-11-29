@@ -8,7 +8,10 @@ import { convertCreationDateMode } from '@nextspace/core/creation-dates.mjs'
 import type { CreationDateDraft } from '@nextspace/core/creation-dates.mjs'
 import SchedulingWeek from './SchedulingWeek.vue'
 import {recordTags} from '@nextspace/core/record-presentation.mjs'
+import {inheritedCalDavTags} from '@nextspace/core/known-tags.mjs'
+import CreationTagsField from './CreationTagsField.vue'
 import {newEventDetails,normalizeEventDetails} from '@nextspace/core/event-details.mjs'
+import EventCalendarOptions from './EventCalendarOptions.vue'
 import EventReminders from './EventReminders.vue'
 import EventAttendees from './EventAttendees.vue'
 import {validateEventInvitees} from '@nextspace/core/event-scheduling.mjs'
@@ -17,7 +20,8 @@ const props=defineProps<{record:WorkspaceRecord;workspace:Workspace;collections:
 const emit=defineEmits<{schedule:[input:ScheduleRequest];link:[eventId:string];cancel:[];dirty:[value:boolean]}>()
 const defaultStart=new Date();defaultStart.setMinutes(0,0,0);defaultStart.setHours(defaultStart.getHours()+1)
 const defaults=newEventDetails(props.record)
-const draft=ref({requestId:props.pending?.requestId||crypto.randomUUID(),title:props.pending?.title||defaults.title,collectionId:props.pending?.collectionId||defaultCalendarForRecord(props.record,props.workspace,props.collections,props.scopeId)||'',start:props.pending?.allDay?props.pending.start:inputDateTime(props.pending?.start||defaultStart.toISOString()),end:props.pending?.allDay?props.pending.end:inputDateTime(props.pending?.end||new Date(+defaultStart+3600000).toISOString()),allDay:Boolean(props.pending?.allDay),description:props.pending?props.pending.description||'':defaults.description,location:props.pending?props.pending.location||'':defaults.location,reminders:props.pending?[...(props.pending.reminders||[])]:defaults.reminders,attendees:(props.pending?.attendees||[]).map(item=>({...item}))})
+const initialTags=props.pending?[...(props.pending.tags||[])]:inheritedCalDavTags(props.record)
+const draft=ref({requestId:props.pending?.requestId||crypto.randomUUID(),title:props.pending?.title||defaults.title,collectionId:props.pending?.collectionId||defaultCalendarForRecord(props.record,props.workspace,props.collections,props.scopeId)||'',start:props.pending?.allDay?props.pending.start:inputDateTime(props.pending?.start||defaultStart.toISOString()),end:props.pending?.allDay?props.pending.end:inputDateTime(props.pending?.end||new Date(+defaultStart+3600000).toISOString()),allDay:Boolean(props.pending?.allDay),description:props.pending?props.pending.description||'':defaults.description,location:props.pending?props.pending.location||'':defaults.location,reminders:props.pending?[...(props.pending.reminders||[])]:defaults.reminders,busy:props.pending?.busy??defaults.busy,repeat:props.pending?.repeat??defaults.repeat,attendees:(props.pending?.attendees||[]).map(item=>({...item})),tags:[...initialTags]})
 const query=ref(''),eventId=ref(''),validation=ref(''),attendeePending=ref(false)
 const eventCalendar=computed(()=>props.collections.find(c=>c.id===draft.value.collectionId&&c.source==='calendar'))
 const submittedRequest=ref<ScheduleRequest>()
@@ -29,7 +33,7 @@ let previousTimed:CreationDateDraft|undefined
 const linkedIds=computed(()=>new Set(props.relations.filter(r=>r.type==='scheduled_during'&&r.fromId===props.record.id).map(r=>r.toId)))
 const events=computed(()=>props.records.filter(r=>r.kind==='event'&&r.status?.toUpperCase()!=='CANCELLED'&&!linkedIds.value.has(r.id)&&(!query.value||`${r.title} ${r.collectionTitle}`.toLocaleLowerCase().includes(query.value.toLocaleLowerCase()))).sort((a,b)=>(a.start||'').localeCompare(b.start||'')).slice(0,100))
 const chosen=computed(()=>props.records.find(r=>r.id===eventId.value))
-function candidate(){const d=draft.value;const first=d.allDay?dateValue(d.start.slice(0,10)):new Date(d.start),last=d.allDay?dateValue(d.end.slice(0,10)):new Date(d.end);if(!Number.isFinite(+first)||!Number.isFinite(+last)||last<=first)return null;return {start:d.allDay?dayKey(first):first.toISOString(),end:d.allDay?dayKey(last):last.toISOString(),allDay:d.allDay}}
+function candidate(){const d=draft.value;const first=d.allDay?dateValue(d.start.slice(0,10)):new Date(d.start),last=d.allDay?dateValue(d.end.slice(0,10)):new Date(d.end);if(!Number.isFinite(+first)||!Number.isFinite(+last)||last<=first)return null;return {start:d.allDay?dayKey(first):first.toISOString(),end:d.allDay?dayKey(last):last.toISOString(),allDay:d.allDay,busy:d.busy}}
 function toggleAllDay(){const d=draft.value,current={start:d.start,end:d.end,allDay:!d.allDay};if(d.allDay)previousTimed=current;Object.assign(d,convertCreationDateMode(current,d.allDay,'event',previousTimed))}
 function chooseSlot(slot:{start:string;end:string;allDay:boolean}){if(props.busy||frozen.value)return;Object.assign(draft.value,slot);validation.value=''}
 const conflicts=computed(()=>{if(props.mode==='create'&&frozen.value)return [];const slot=props.mode==='link'?chosen.value:candidate();return slot?eventConflicts(slot,props.records):[]})
@@ -41,14 +45,18 @@ function submit(){
   // Local date controls are presentation only on resume. In a repeated DST hour,
   // reconstructing a persisted instant from them can select a different UTC offset.
   const saved=props.pending||(props.submitted?submittedRequest.value:undefined)
-  if(saved){emit('schedule',{...saved,...(saved.reminders?{reminders:[...saved.reminders]}:{}),...(saved.attendees?{attendees:saved.attendees.map(item=>({...item}))}:{})});return}
+  if(saved){emitSchedule(saved);return}
   if(attendeePending.value){validation.value='Add or clear the pending attendee before saving.';return}
   const dates=candidate()
   if(!dates){validation.value='Choose an end after the start.';return}
   if(!draft.value.title.trim()||!calendars.value.some(c=>c.id===draft.value.collectionId)){validation.value='Enter a title and choose a writable calendar.';return}
   let details;try{details={...normalizeEventDetails(draft.value,{requireTitle:true}),attendees:validateEventInvitees(draft.value.attendees,eventCalendar.value?.calendarScheduling)}}catch(reason){validation.value=reason instanceof Error?reason.message:'Check event details.';return}
-  submittedRequest.value={requestId:draft.value.requestId,recordId:props.record.id,title:details.title!,collectionId:draft.value.collectionId,...dates,...details}
-  emit('schedule',{...submittedRequest.value,...(submittedRequest.value.reminders?{reminders:[...submittedRequest.value.reminders]}:{}),...(submittedRequest.value.attendees?{attendees:submittedRequest.value.attendees.map(item=>({...item}))}:{})})
+  const {requestId,collectionId,tags}=draft.value
+  submittedRequest.value={requestId,recordId:props.record.id,title:details.title!,collectionId,...dates,...details,...(tags.length||initialTags.length?{tags:[...tags]}:{})}
+  emitSchedule(submittedRequest.value)
+}
+function emitSchedule(request:ScheduleRequest){
+  emit('schedule',{...request,...(request.reminders?{reminders:[...request.reminders]}:{}),...(request.attendees?{attendees:request.attendees.map(item=>({...item}))}:{}),...(request.tags?{tags:[...request.tags]}:{})})
 }
 </script>
 
@@ -61,12 +69,14 @@ function submit(){
         <p v-if="frozen" class="schedule-resume">This booking is waiting to finish. Retry uses the same event and keeps its link.</p>
         <fieldset :disabled="busy||frozen">
           <div class="schedule-heading-fields"><label>Event title<input v-model="draft.title" required maxlength="500"/></label><label>Calendar<select v-model="draft.collectionId" aria-label="Calendar" required><option value="" disabled>Select calendar</option><option v-for="calendar in calendars" :key="calendar.id" :value="calendar.id">{{calendar.title}}</option></select></label></div>
+          <CreationTagsField v-model="draft.tags" :records="records" :collections="collections" :disabled="busy||frozen"/>
           <label>Location<input v-model="draft.location" maxlength="2000"/></label>
+          <EventCalendarOptions v-model:busy="draft.busy" v-model:repeat="draft.repeat" :disable-repeat="attendeePending||draft.attendees.length>0" :all-day="draft.allDay"/>
           <div class="schedule-week-intro"><p>Choose time with your week in view.</p><label class="check-label"><input v-model="draft.allDay" type="checkbox" @change="toggleAllDay"/>All day</label></div>
           <SchedulingWeek :context-key="`${record.id}:${scopeId||'all'}`" :records="records" :collections="collections" :plans="workspace.plans" :calendar-colors="workspace.appearance.calendarColors" :tags-for="record=>recordTags(record,workspace)" :start="draft.start" :end="draft.end" :all-day="draft.allDay" :disabled="busy||frozen" @change="chooseSlot"/>
           <details class="schedule-exact"><summary>Exact dates</summary><div class="form-two"><label>Start<input :key="`${draft.allDay}-start`" v-model="draft.start" :type="draft.allDay?'date':'datetime-local'" required/></label><label>End<input :key="`${draft.allDay}-end`" v-model="draft.end" :type="draft.allDay?'date':'datetime-local'" required/></label></div><p v-if="draft.allDay" class="field-hint">The end is the first day after the event.</p></details>
-          <label class="schedule-description">Description <span class="muted">optional</span><textarea v-model="draft.description" rows="3" maxlength="500000"></textarea></label>
-          <EventReminders v-model="draft.reminders" :disabled="busy||frozen"/><EventAttendees v-model="draft.attendees" @pending="attendeePending=$event" :disabled="busy||frozen||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/>
+          <label class="schedule-description">Description <span class="muted">optional</span><textarea v-model="draft.description" autocapitalize="off" rows="3" maxlength="500000"></textarea></label>
+          <EventReminders v-model="draft.reminders" :disabled="busy||frozen"/><EventAttendees v-model="draft.attendees" @pending="attendeePending=$event" :disabled="busy||frozen||draft.repeat!=='none'||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="draft.repeat!=='none'?'Add attendees to a recurring event in Nextcloud Calendar.':eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/>
         </fieldset>
       </template>
       <template v-else>

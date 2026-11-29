@@ -2,6 +2,16 @@
 
 ## Current authorization — WEB-01 (2026-11-14)
 
+RELEASE-42 authorizes final local 0.6.42 assets and archive after VIEW-20 and SYNC-27 shared presentation checks and source freeze. Preserve online session behavior, app identity and prior archives.
+
+RELEASE-40 authorizes final local 0.6.40 assets and archive after EDIT-26 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives. Keep the archive local.
+
+RELEASE-36 authorizes final local 0.6.36 assets and archive after EDIT-23 and EDIT-24 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives. Keep the archive local.
+
+RELEASE-35 authorizes final local 0.6.35 assets and archive after EDIT-22 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives. Keep the archive local.
+
+RELEASE-34 authorizes final local 0.6.34 assets and archive after PERF-21 and PERF-22 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives. Keep the archive local.
+
 RELEASE-31 authorizes final local 0.6.31 assets and archive after HISTORY-03, VIEW-19 and EDIT-21 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives.
 
 RELEASE-30 authorizes final local 0.6.30 assets and archive after EDIT-20 and PERF-19 verification and source freeze. Preserve the Nextcloud session, app identity and prior archives. Reviewed source may be pushed to the existing repository. Package uploads and server deployment remain outside this release.

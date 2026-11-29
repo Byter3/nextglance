@@ -3,6 +3,7 @@ const path = require('node:path')
 const {createHash, randomUUID} = require('node:crypto')
 const eventDetailsModule = import('@nextspace/core/event-details.mjs')
 const eventSchedulingModule = import('@nextspace/core/event-scheduling.mjs')
+const calDavTagsModule = import('@nextspace/core/caldav-tags.mjs')
 
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i
 const clone = value => structuredClone(value)
@@ -11,10 +12,11 @@ function text(value, label, limit, empty = false) {
   if (typeof value !== 'string' || !empty && !value.trim() || value.length > limit || value.includes('\0')) throw new Error(`${label} is missing or too long.`)
   return value
 }
-function normalize(input, normalizeEventDetails, normalizeEventAttendees) {
+function normalize(input, normalizeEventDetails, normalizeEventAttendees, normalizeCalDavTags) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || typeof input.requestId !== 'string' || !UUID.test(input.requestId)) throw new Error('Choose a valid calendar scheduling request.')
   if (input.allDay !== undefined && typeof input.allDay !== 'boolean') throw new Error('Choose a valid event date mode.')
   const details = normalizeEventDetails(input, {requireTitle: true})
+  const tags = normalizeCalDavTags(input.tags)
   const payload = {
     recordId: text(input.recordId, 'Task or card', 2048), title: details.title,
     collectionId: text(input.collectionId, 'Calendar', 2048), start: text(input.start, 'Event start', 80), end: text(input.end, 'Event end', 80),
@@ -22,6 +24,9 @@ function normalize(input, normalizeEventDetails, normalizeEventAttendees) {
     ...(details.location !== undefined ? {location: details.location} : {}),
     ...(details.reminders !== undefined ? {reminders: details.reminders} : {}),
     ...(input.attendees !== undefined ? {attendees:normalizeEventAttendees(input.attendees)} : {}),
+    ...(details.busy !== undefined ? {busy: details.busy} : {}),
+    ...(details.repeat !== undefined ? {repeat: details.repeat} : {}),
+    ...(tags !== undefined ? {tags} : {}),
   }
   return {requestId: input.requestId.toLowerCase(), payload}
 }
@@ -36,6 +41,7 @@ class CalendarScheduler {
     if (this.accounts.has(store)) return
     const {normalizeEventDetails} = await eventDetailsModule
     const {normalizeEventAttendees} = await eventSchedulingModule
+    const {normalizeCalDavTags} = await calDavTagsModule
     let journal = {schemaVersion: 1, requests: []}
     try {
       const raw = await this.readFile(path.join(store.directory, 'calendar-requests.json'), 'utf8')
@@ -48,7 +54,7 @@ class CalendarScheduler {
         ids.add(entry.requestId)
         if (entry.status === 'linked') { text(entry.recordId, 'Task or card', 2048); text(entry.eventId, 'Event', 2048) }
         else {
-          const normalized = normalize({...entry.payload, requestId: entry.requestId}, normalizeEventDetails, normalizeEventAttendees)
+          const normalized = normalize({...entry.payload, requestId: entry.requestId}, normalizeEventDetails, normalizeEventAttendees, normalizeCalDavTags)
           if (digest(normalized.payload) !== entry.digest) throw new Error('Invalid pending request')
           if (entry.status === 'created') { text(entry.native?.href, 'Event resource', 4096); text(entry.native?.uid, 'Event identity', 2048) }
         }
@@ -70,7 +76,8 @@ class CalendarScheduler {
   async create(input, {store, client, getCollection, validateInterval, state}) {
     const {normalizeEventDetails} = await eventDetailsModule
     const {normalizeEventAttendees} = await eventSchedulingModule
-    const {requestId, payload} = normalize(input, normalizeEventDetails, normalizeEventAttendees)
+    const {normalizeCalDavTags} = await calDavTagsModule
+    const {requestId, payload} = normalize(input, normalizeEventDetails, normalizeEventAttendees, normalizeCalDavTags)
     validateInterval(payload.start, payload.end, payload.allDay)
     await this.load(store)
     const account = this.accounts.get(store)
@@ -106,16 +113,17 @@ class CalendarScheduler {
         await this.persist(store, journal)
       }
       // A known-created event is only read on retries, never recreated after deletion.
-      record ||= await client.readCreatedEvent({...entry.native, requestId}, collection)
-      const sameResource = item => item.source === 'calendar' && (item.remote?.href === record.remote.href || item.collectionId === record.collectionId && item.remote?.uid === record.remote.uid && !item.remote?.recurrenceId)
+      record ||= await client.readCreatedEvent({...entry.native, requestId, repeat: payload.repeat}, collection)
+      const sameOccurrence = item => item.source === 'calendar' && (item.remote?.recurrenceId || '') === (record.remote.recurrenceId || '')
+        && (item.remote?.href === record.remote.href || item.collectionId === record.collectionId && item.remote?.uid === record.remote.uid)
       await store.updateCache(cache => {
         if (cache.statuses.some(status => status.source === 'calendar' && (status.permissionDenied || status.revokedCollectionIds?.includes(record.collectionId)))) return cache
-        const records = [...cache.records.filter(item => !sameResource(item)), record]
+        const records = [...cache.records.filter(item => !sameOccurrence(item)), record]
         const collections=cache.collections.map(item=>verifiedCollection?.id===item.id&&verifiedCollection.source===item.source&&verifiedCollection.remote?.href===item.remote?.href?verifiedCollection:item)
         return {...cache, records, collections, statuses: cache.statuses.map(status => status.source === 'calendar' ? {...status, count: records.filter(item => item.source === 'calendar').length} : status)}
-      })
+      }, {returnSnapshot:false})
       const current = store.snapshot()
-      const event = current.cache.records.find(sameResource)
+      const event = current.cache.records.find(sameOccurrence)
       if (!event) throw new Error('The created event has no durable identity yet.')
       for (let attempt = 0; ; attempt++) {
         const latest = store.snapshot()

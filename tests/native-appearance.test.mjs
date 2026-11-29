@@ -63,23 +63,55 @@ test('Deck rejects ignored colors/labels and read-only or stale writes instead o
   await assert.rejects(client.updateRecordAppearance({tagIds:[]},changed,board),/labels changed/);
 });
 
-test('CalDAV color and tags round trip natively while preserving unrelated properties and escaped category names', async()=>{
+test('CalDAV color and tags use one exact acknowledged write and preserve unrelated properties', async()=>{
   for(const source of ['tasks','calendar']) {
     const kind=source==='tasks'?'VTODO':'VEVENT';
     let native=ics([`BEGIN:${kind}`,'UID:item','SUMMARY:Keep title','DESCRIPTION:Keep text','DTSTART:20261110T090000Z',source==='tasks'?'DUE:20261111T100000Z':'DTEND:20261110T100000Z','COLOR:#223344','CATEGORIES:Old','X-KEEP:preserved',`END:${kind}`]);
     const {client,calls}=fixture((url,options)=>{
       assert.equal(url,`${server}/item.ics`);
-      if(options.method==='PUT'){assert.equal(options.headers['If-Match'],'"v1"');native=options.body;return reply('',{ETag:'"v2"'});}
-      return reply(native,{ETag:'"v2"'});
+      assert.equal(options.method, 'PUT');assert.equal(options.headers['If-Match'],'"v1"');assert.equal(options.headers['Accept-Encoding'],'identity');
+      native=options.body;
+      return new Response(null,{status:204,headers:{ETag:'"v2"'}});
     });
     const collection={id:'list',source,color:'#ff0000'};
     let record=client.calendarRecords(native,`${server}/item.ics`,'"v1"',collection,new Date(0),new Date('2100-01-01'))[0];
     const saved=await client.updateRecordAppearance({color:'#55aa77',tags:['Client, partner','Design; art','Közös']},record,collection);
     record=await client.savedRecord(record,collection,saved);
-    assert.equal(record.color,'#55aa77');assert.deepEqual(record.tags,['Client, partner','Design; art','Közös']);assert.equal(record.body,'Keep text');assert.match(record.remote.raw,/X-KEEP:preserved/);assert.equal(calls.length,2);
+    assert.equal(record.color,'#55aa77');assert.deepEqual(record.tags,['Client, partner','Design; art','Közös']);assert.equal(record.body,'Keep text');assert.match(record.remote.raw,/X-KEEP:preserved/);assert.equal(calls.length,1);
     const component=new ICAL.Component(ICAL.parse(saved.raw)).getFirstSubcomponent(kind.toLowerCase());
     assert.equal(component.getFirstPropertyValue('color'),'#55aa77');
   }
+});
+
+test('CalDAV appearance reads the exact member once when the write validator is unusable', async()=>{
+  const original=ics(['BEGIN:VTODO','UID:item','SUMMARY:Keep','CATEGORIES:Old','END:VTODO']);
+  const href=`${server}/remote.php/dav/calendars/fixture/work/item.ics`, collection={id:'list',source:'tasks'};
+  for(const headers of [{},{ETag:'W/"v2"'},{ETag:'"v1"'},{ETag:'"v2"','Content-Encoding':'gzip'}]) {
+    let native;
+    const {client,calls}=fixture((url,options)=>{
+      assert.equal(url,href);
+      if(options.method==='PUT'){native=options.body;return new Response(null,{status:204,headers});}
+      assert.equal(options.headers['Accept-Encoding'],'identity');
+      assert.equal(options.headers['Cache-Control'],'no-cache');
+      return reply(native,{ETag:'"checked"'});
+    });
+    const record=client.calendarRecords(original,href,'"v1"',collection,new Date(0),new Date('2100-01-01'))[0];
+    const saved=await client.updateRecordAppearance({tags:['Review']},record,collection);
+    assert.equal(saved.etag,'"checked"');
+    assert.deepEqual((await client.savedRecord(record,collection,saved)).tags,['Review']);
+    assert.equal(calls.length,2);
+  }
+});
+
+test('CalDAV tag conflicts never fall through to readback or a second write', async()=>{
+  const {client,calls}=fixture(()=>new Response(null,{status:412}));
+  const href=`${server}/remote.php/dav/calendars/fixture/work/item.ics`, collection={id:'list',source:'tasks'};
+  const raw=ics(['BEGIN:VTODO','UID:item','SUMMARY:Keep','END:VTODO']);
+  const record=client.calendarRecords(raw,href,'"v1"',collection,new Date(0),new Date('2100-01-01'))[0];
+  await assert.rejects(client.updateRecordAppearance({tags:['Review']},record,collection),{code:'CONFLICT'});
+  assert.deepEqual(calls.map(call=>call.method),['PUT']);
+  await assert.rejects(client.updateRecordAppearance({tags:['Review']},{...record,etag:'W/"v1"'},collection),{code:'CONFLICT'});
+  assert.equal(calls.length,1);
 });
 
 test('clearing CalDAV color/tags removes native overrides; unconfirmed server changes fail', async()=>{

@@ -68,6 +68,68 @@ public class NativeDeadlineTest {
         } finally { release.countDown(); lane.shutdownNow(); }
     }
 
+    @Test public void queuedDeckDetachCannotOutliveTheOperationBudget() throws Exception {
+        String card = base + "/index.php/apps/deck/api/v1.1/boards/7/stacks/8/cards/9";
+        String unlink = card + "/attachments/file/10";
+        long now = 1_800_000_000_000L;
+        assertEquals(25_000, NativeRequestPolicy.detachRequestBudget(base, card, "GET", now + 90_000, now));
+        assertEquals(25_000, NativeRequestPolicy.detachRequestBudget(base, card + "/attachments", "GET", now + 25_000, now));
+        assertEquals("TIMEOUT", assertThrows(NativeLoginFlow.Failure.class,
+            () -> NativeRequestPolicy.detachRequestBudget(base, unlink, "DELETE", now, now)).code);
+        assertEquals("VALIDATION", assertThrows(NativeLoginFlow.Failure.class,
+            () -> NativeRequestPolicy.detachRequestBudget(base, unlink, "DELETE", Double.NaN, now)).code);
+        assertEquals("SECURITY", assertThrows(NativeLoginFlow.Failure.class,
+            () -> NativeRequestPolicy.detachRequestBudget(base, unlink + "?type=file", "DELETE", now + 25_000, now)).code);
+
+        long budget = NativeRequestPolicy.detachRequestBudget(base, unlink, "DELETE", now + 25, now);
+        ThreadPoolExecutor lane = NativeDeadline.executor("fixture-queued-detach", 1, 1);
+        CountDownLatch started = new CountDownLatch(1), release = new CountDownLatch(1);
+        AtomicBoolean dispatched = new AtomicBoolean();
+        try {
+            lane.submit(() -> { started.countDown(); uninterruptibly(release); });
+            assertTrue(started.await(1, TimeUnit.SECONDS));
+            assertEquals("TIMEOUT", assertThrows(NativeLoginFlow.Failure.class,
+                () -> NativeDeadline.run(lane, () -> dispatched.getAndSet(true), () -> {}, budget)).code);
+            release.countDown();
+            lane.submit(() -> {}).get(1, TimeUnit.SECONDS);
+            assertFalse(dispatched.get());
+        } finally { release.countDown(); lane.shutdownNow(); }
+    }
+
+    @Test public void directBulkReadsKeepTwoPermitsThroughTimeoutAndReserveAnInteractiveSlot() throws Exception {
+        ThreadPoolExecutor callers = NativeDeadline.executor("fixture-bulk-caller", 2, 4);
+        CountDownLatch bulkStarted = new CountDownLatch(1), secondStarted = new CountDownLatch(1);
+        CountDownLatch releaseBulk = new CountDownLatch(1), bulkReturned = new CountDownLatch(2);
+        CountDownLatch editsStarted = new CountDownLatch(2), releaseEdits = new CountDownLatch(1);
+        AtomicBoolean thirdBulkRan = new AtomicBoolean();
+        try {
+            Future<String> timedOut = callers.submit(() -> assertThrows(NativeLoginFlow.Failure.class,
+                () -> NativeDeadline.runForegroundBulkRead(() -> {
+                    bulkStarted.countDown(); try { uninterruptibly(releaseBulk); return true; } finally { bulkReturned.countDown(); }
+                }, () -> {}, 450)).code);
+            assertTrue(bulkStarted.await(2, TimeUnit.SECONDS));
+            assertEquals("TIMEOUT", timedOut.get(2, TimeUnit.SECONDS));
+            Future<Boolean> second = callers.submit(() -> NativeDeadline.runForegroundBulkRead(() -> {
+                secondStarted.countDown(); try { return releaseBulk.await(4, TimeUnit.SECONDS); } finally { bulkReturned.countDown(); }
+            }, () -> {}, 4000));
+            assertTrue(secondStarted.await(2, TimeUnit.SECONDS));
+            assertEquals("NETWORK", assertThrows(NativeLoginFlow.Failure.class,
+                () -> NativeDeadline.runForegroundBulkRead(() -> { thirdBulkRan.set(true); return true; }, () -> {}, 1000)).code);
+            assertFalse(thirdBulkRan.get());
+            assertEquals("edit", NativeDeadline.run(NativeDeadline.Lane.FOREGROUND, () -> "edit", () -> {}, 1000));
+            releaseBulk.countDown(); assertTrue(bulkReturned.await(2, TimeUnit.SECONDS));
+            assertTrue(second.get(2, TimeUnit.SECONDS));
+
+            List<Future<Boolean>> edits = new ArrayList<>();
+            for (int i = 0; i < 2; i++) edits.add(callers.submit(() -> NativeDeadline.run(NativeDeadline.Lane.FOREGROUND,
+                () -> { editsStarted.countDown(); return releaseEdits.await(3, TimeUnit.SECONDS); }, () -> {}, 4000)));
+            assertTrue(editsStarted.await(2, TimeUnit.SECONDS));
+            releaseEdits.countDown();
+            for (Future<Boolean> edit : edits) assertTrue(edit.get(2, TimeUnit.SECONDS));
+            assertEquals("read", NativeDeadline.runForegroundBulkRead(() -> "read", () -> {}, 1000));
+        } finally { releaseBulk.countDown(); releaseEdits.countDown(); callers.shutdownNow(); }
+    }
+
     @Test public void filesTimeoutPausesRequestsAndKeepsTheSlotUntilTheProviderReturns() throws Exception {
         ThreadPoolExecutor provider = NativeDeadline.executor("fixture-files", 1, 2);
         ThreadPoolExecutor callers = NativeDeadline.executor("fixture-files-caller", 1, 1);

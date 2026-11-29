@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import ICAL from 'ical.js';
 import {nativePermissionResponse} from './native-permission-fixtures.mjs';
 import {NextcloudClient} from '../packages/nextcloud/src/nextcloud.mjs';
-import {checkedDavCheckpoint, davProjectionWindow} from '../packages/nextcloud/src/dav-checkpoint-policy.mjs';
+import {checkedDavCheckpoint, davProjectionWindow, DAV_PROJECTION_VERSION} from '../packages/nextcloud/src/dav-checkpoint-policy.mjs';
 
 const SERVER='https://fixture.invalid/nextcloud', ROOT=SERVER+'/remote.php/dav/calendars/tester/work/', ACCOUNT='fixture-account';
 const escape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
@@ -82,14 +82,14 @@ test('complete same-day warm and restarted readers check discovery but skip inve
 test('legacy projection hints reproject cached raw events into current details without losing records or redownloading',async()=>{
   const world=makeWorld();
   world.resources[1].body=ics('event','VEVENT','LOCATION:Studio\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n');
-  const first=await world.reader().read();assert.equal(first.davCheckpoint.projectionVersion,4);
+  const first=await world.reader().read();assert.equal(first.davCheckpoint.projectionVersion,DAV_PROJECTION_VERSION);
   const legacy={...first,davCheckpoint:{...first.davCheckpoint,projectionVersion:1},records:first.records.map(record=>{const copy={...record};delete copy.location;delete copy.reminders;delete copy.unsupportedReminderCount;return copy})};
   const restarted=world.reader();assert.equal(restarted.prime(legacy),false);
   assert.equal(legacy.records.length,2);
   const fresh=await restarted.read(),event=fresh.records.find(record=>record.source==='calendar');
   assert.equal(event.location,'Studio');assert.deepEqual(event.reminders,[15]);assert.equal(event.unsupportedReminderCount,0);
   assert.equal(restarted.stats.gets.length,0);assert.equal(restarted.stats.inventory,1);assert.ok(restarted.stats.projections.length>0);
-  assert.equal(fresh.davCheckpoint.projectionVersion,4);
+  assert.equal(fresh.davCheckpoint.projectionVersion,DAV_PROJECTION_VERSION);
 });
 
 test('changed token inventories once and only new/changed resources are downloaded and projected',async()=>{
@@ -247,7 +247,7 @@ test('cached collection inventories share the same aggregate resource bound with
   const roots=Array.from({length:5},(_,i)=>ROOT.replace('/work/',`/cached-${i}/`));
   const client=new NextcloudClient({serverUrl:SERVER,username:'tester'},{accountKey:ACCOUNT,authentication:'delegated',davReadMode:'propfind-get',now:()=>now,fetch:async(url,options)=>options.method==='PROPFIND'?response(xml(row(ROOT,'<d:resourcetype><d:collection/></d:resourcetype>')+row(ROOT+'fresh.ics','<d:resourcetype/><d:getetag>&quot;1&quot;</d:getetag>')),207):response(ics('new'),200,{ETag:'"1"'})});
   const collections=roots.map(href=>({id:client.id('tasks',href),source:'tasks',title:'Cached',readonly:false,remote:{href}}));
-  const checkpoint={version:1,projectionVersion:4,accountKey:ACCOUNT,collections:roots.map(href=>({href,token,readonly:false,components:['VTODO'],...window,resources:Array.from({length:10000},(_,i)=>({href:href+i+'.ics',etag:'"1"',taskKeys:[],eventKeys:[]}))}))};
+  const checkpoint={version:1,projectionVersion:DAV_PROJECTION_VERSION,accountKey:ACCOUNT,collections:roots.map(href=>({href,token,readonly:false,components:['VTODO'],...window,resources:Array.from({length:10000},(_,i)=>({href:href+i+'.ics',etag:'"1"',taskKeys:[],eventKeys:[]}))}))};
   assert.equal(client.primeDavState({accountKey:ACCOUNT,records:[],collections,checkpoint}),true);
   client.discovered=true;client.refreshCapabilities=async()=>false;client.discoverCalendars=async()=>[ROOT,...roots].map(href=>({href,title:'Cached',readonly:false,components:['VTODO'],token}));
   const result=await client.readAll({sources:['tasks']});assert.equal(result.statuses[0].state,'error');assert.equal(result.statuses[0].errorCode,'LIMIT');assert.match(result.statuses[0].message,/50,000 resources/);
@@ -256,6 +256,34 @@ test('cached collection inventories share the same aggregate resource bound with
 test('discovery reads supported change tokens through the real PROPFIND property parser',async()=>{
   const calls=[];const client=new NextcloudClient({serverUrl:SERVER,username:'tester'},{authentication:'delegated',fetch:async(url,options)=>{calls.push(options.body);if(calls.length===1)return response(xml(row(SERVER+'/remote.php/dav/','<d:current-user-principal><d:href>/nextcloud/remote.php/dav/principals/users/tester/</d:href></d:current-user-principal>')),207);if(calls.length===2)return response(xml(row(url,'<c:calendar-home-set><d:href>/nextcloud/remote.php/dav/calendars/tester/</d:href></c:calendar-home-set>')),207);return response(xml(row(ROOT,'<d:displayname>Work</d:displayname><d:resourcetype><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set><d:sync-token>https://fixture.invalid/token/1</d:sync-token>')),207)}});
   const calendars=await client.discoverCalendars();assert.deepEqual(calendars[0].token,{kind:'sync-token',value:'https://fixture.invalid/token/1'});assert.match(calls[2],/<d:sync-token\/>/);assert.match(calls[2],/<cs:getctag\/>/);
+});
+
+test('calendar inventory and scheduling privileges resolve independently after principal discovery', async()=>{
+  const principal='/nextcloud/remote.php/dav/principals/users/tester/';
+  const home='/nextcloud/remote.php/dav/calendars/tester/';
+  const outbox=home+'outbox/';
+  let inventoryStarted=false, completeOutbox;
+  const heldOutbox=new Promise(resolve=>{completeOutbox=resolve});
+  const client=new NextcloudClient({serverUrl:SERVER,username:'tester'},{authentication:'delegated',fetch:async url=>{
+    const path=new URL(url).pathname;
+    if(path===principal) return response(xml(row(path,`<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set><c:calendar-user-address-set><d:href>mailto:tester@example.test</d:href></c:calendar-user-address-set><c:schedule-outbox-URL><d:href>${outbox}</d:href></c:schedule-outbox-URL>`)),207);
+    if(path===outbox) {
+      await heldOutbox;
+      return response(xml(row(path,'<d:current-user-privilege-set><d:privilege><c:schedule-send-invite/></d:privilege></d:current-user-privilege-set>')),207);
+    }
+    if(path===home){
+      inventoryStarted=true;
+      return response(xml(row(ROOT,`<d:owner><d:href>${principal}</d:href></d:owner><d:resourcetype><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>`)),207);
+    }
+    return response(xml(row(path,`<d:current-user-principal><d:href>${principal}</d:href></d:current-user-principal>`)),207);
+  }});
+  const discovered=client.discoverCalendars();
+  await new Promise(resolve=>setImmediate(resolve));
+  completeOutbox();
+  assert.ok(inventoryStarted,'calendar inventory can start while the outbox is waiting');
+  const [calendar]=await discovered;
+  assert.equal(calendar.scheduling.canInvite,true);
+  assert.equal(calendar.scheduling.canRespond,false);
 });
 
 

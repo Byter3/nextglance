@@ -1,14 +1,14 @@
 /* Runs before the application module. Appearance only; never authorizes access. */
 (() => {
   try {
-    const text = localStorage.getItem('nextspace-android-launch-appearance-v1')
+    const text = localStorage.getItem('nextspace-android-launch-appearance-v2')
     if (!text || text.length > 8192) return
     const hint = JSON.parse(text)
     if (hint?.version !== 1 || !/^[a-f0-9]{64}$/.test(hint.accountKey)) return
     const theme = hint.theme
     if (!theme || typeof theme !== 'object' || Array.isArray(theme)) return
     const color = value => typeof value === 'string' && /^#[a-f0-9]{6}$/i.test(value) ? value : undefined
-    const dark = theme.mode === 'dark' || theme.mode !== 'light' && (typeof theme.dark === 'boolean' ? theme.dark : matchMedia('(prefers-color-scheme: dark)').matches)
+    const dark = theme.mode === 'dark' || theme.mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches
     const palette = dark ? theme.darkPalette : theme.light
     const root = document.documentElement
     root.dataset.theme = dark ? 'dark' : 'light'

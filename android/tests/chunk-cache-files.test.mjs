@@ -18,6 +18,27 @@ test('private cache codec transfers bounded UTF-8 chunks with exact roundtrip',a
   assert.ok(calls.filter(c=>c.operation==='append').every(c=>Buffer.from(c.chunk,'base64').length<=262144))
   await files.remove(path);assert.equal(await files.read(path),null)
 })
+test('two read slots share a bounded pipeline and decode out-of-order bridge replies',async()=>{
+  const second=`cache/${'a'.repeat(64)}.1.json`,text='a'.repeat(262143)+'😀end'
+  const bytes=Buffer.from(text),pending=[],started=[]
+  const files=createChunkCacheFiles(args=>new Promise(resolve=>{
+    started.push(args)
+    pending.push(()=>resolve({chunk:bytes.subarray(args.offset,args.offset+args.length).toString('base64')}))
+  }))
+  const one=files.read(path,{size:bytes.length,revision:'first'}),two=files.read(second,{size:bytes.length,revision:'second'})
+  const tick=()=>new Promise(resolve=>setImmediate(resolve))
+  assert.equal(started.length,2)
+  pending[1]();await tick()
+  assert.equal(started.length,3)
+  pending[0]();await tick()
+  assert.equal(started.length,4)
+  pending[3]();pending[2]()
+  assert.deepEqual(await Promise.all([one,two]),[text,text])
+  assert.deepEqual(started.map(({path,offset,length,revision})=>[path,offset,length,revision]),[
+    [path,0,262144,'first'],[path,262144,bytes.length-262144,'first'],
+    [second,0,262144,'second'],[second,262144,bytes.length-262144,'second'],
+  ])
+})
 test('cache codec rejects unsafe paths, mismatched chunk lengths and aborts failed stage',async()=>{
   const calls=[],files=createChunkCacheFiles(async args=>{calls.push(args);if(args.operation==='size')return {size:4,revision:'r'};if(args.operation==='read')return {chunk:'YQ=='};if(args.operation==='beginWrite')return {token:'one'};if(args.operation==='append')throw new Error('Storage failed');return {}})
   await assert.rejects(files.read('../profile'),{code:'SECURITY'});await assert.rejects(files.read(path),{code:'CACHE_FORMAT'});await assert.rejects(files.write(path,'data'),/Storage failed/);assert.equal(calls.at(-1).operation,'abort')

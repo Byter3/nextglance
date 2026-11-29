@@ -1,5 +1,6 @@
-import type {EventParticipantInput} from '@nextspace/contracts'
+import type {EventParticipantInput,EventRepeat} from '@nextspace/contracts'
 import type { CreationDateRange } from '@nextspace/core/creation-dates.mjs'
+import type {CreationDependency} from '@nextspace/core/relation-picker.mjs'
 
 export type CreateItemKind = 'task'|'card'|'event'|'note'
 export type CreateItemRange = CreationDateRange
@@ -16,5 +17,9 @@ export interface CreateItemRequest {
   allDay?: boolean
   location?:string
   reminders?:number[]
+  busy?:boolean
+  repeat?:EventRepeat
   attendees?:EventParticipantInput[]
+  dependencies?:CreationDependency[]
+  tags?:string[]
 }

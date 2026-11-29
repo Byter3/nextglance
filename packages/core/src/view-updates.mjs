@@ -5,3 +5,13 @@ import {deviceViewKeys} from './workspace-merge.mjs'
 export function isDeviceViewPatch(patch){
   return Boolean(patch)&&typeof patch==='object'&&!Array.isArray(patch)&&Object.keys(patch).every(key=>deviceViewKeys.includes(key))
 }
+
+export function plannerNavigationAvailable({hasState, modalOpen, loginWaiting}) {
+  return Boolean(hasState && !modalOpen && !loginWaiting)
+}
+
+export function creationRequiresRemote({kind, collectionId, project, widget, needsServer}) {
+  if (needsServer) return true
+  if (kind !== 'task') return Boolean(project || widget)
+  return Boolean(project && !project.collectionIds.includes(collectionId))
+}

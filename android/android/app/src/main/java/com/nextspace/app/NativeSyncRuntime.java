@@ -20,39 +20,53 @@ import java.util.concurrent.ConcurrentHashMap;
 /** Selected-account scheduling and private-cache coordination, independent of Activity lifetime. */
 final class NativeSyncRuntime {
     static final int DAV_JOB = 671201, DECK_JOB = 671202;
+    private static final int BACKGROUND_CONFIGURATION = 2;
     private static final NativeCacheEpoch EPOCH = new NativeCacheEpoch();
+    private static final NativeCacheEpoch AUTHORIZATION = new NativeCacheEpoch();
     private static final Map<Integer, Runnable> RUNNING = new ConcurrentHashMap<>();
     private static final NativePublicationCoordinator PUBLICATION = new NativePublicationCoordinator();
     private static final Gson GSON = new Gson();
-    record Session(Context context, NativeLoginFlow.Account account, String selection, long epoch) {
+    record Session(Context context, NativeLoginFlow.Account account, String selection, long epoch, long authorizationEpoch) {
         void checkEpoch() throws Exception {EPOCH.check(epoch);}
         void check() throws Exception {
             EPOCH.check(epoch);
+            if (!selection.equals(fingerprint(context))) throw NativeSyncPolicy.failure("CANCELLED", "The selected account changed.");
+        }
+        void checkEdit() throws Exception {
+            // Invalidating a cached resource after a successful PUT must not
+            // cancel that edit's verification or acknowledgement.
+            AUTHORIZATION.check(authorizationEpoch);
             if (!selection.equals(fingerprint(context))) throw NativeSyncPolicy.failure("CANCELLED", "The selected account changed.");
         }
         NativeResourceCache cache() throws Exception {
             return cache(() -> {});
         }
         NativeResourceCache cache(NativeResourceCache.Guard operation) throws Exception {
-            check(); operation.check(); return new NativeResourceCache(new File(context.getFilesDir(), "nextspace-source-resources-v1"), account.name() + "\0" + account.serverUrl() + "\0" + account.username(), account.serverUrl(), () -> { check(); operation.check(); });
+            check(); operation.check(); return new NativeResourceCache(new File(context.getFilesDir(), "nextspace-source-resources-v2"), account.name() + "\0" + account.serverUrl() + "\0" + account.username(), account.serverUrl(), () -> { check(); operation.check(); });
         }
         NativeResourceCache cacheBatch(NativeResourceCache.Guard operation) throws Exception {
             // Full selected-account verification brackets the bridge operation. Inner file
             // steps still check the session epoch/deadline without rereading preferences.
             NativeResourceCache.Guard guard = batchGuard(this::check, () -> { EPOCH.check(epoch); operation.check(); });
-            return new NativeResourceCache(new File(context.getFilesDir(), "nextspace-source-resources-v1"), account.name() + "\0" + account.serverUrl() + "\0" + account.username(), account.serverUrl(), guard);
+            return new NativeResourceCache(new File(context.getFilesDir(), "nextspace-source-resources-v2"), account.name() + "\0" + account.serverUrl() + "\0" + account.username(), account.serverUrl(), guard);
         }
     }
     static NativeResourceCache.Guard batchGuard(NativeResourceCache.Guard full, NativeResourceCache.Guard quick) throws Exception {
         full.check(); quick.check(); return quick;
     }
     private static SharedPreferences selection(Context context) { return context.getSharedPreferences("nextspace-account-selection", Context.MODE_PRIVATE); }
-    private static SharedPreferences preferences(Context context) { return context.getSharedPreferences("nextspace-background-sync-v1", Context.MODE_PRIVATE); }
+    private static SharedPreferences preferences(Context context) { return context.getSharedPreferences("nextspace-background-sync-v2", Context.MODE_PRIVATE); }
+    static boolean isDirect(Context context) { return "direct".equals(selection(context).getString("transport","sso")); }
     static NativeLoginFlow.Account savedAccount(Context context) throws Exception { return new NativeCredentialStore(selection(context)).current(); }
     static Session session(Context context, String name) throws Exception {
-        Context app = context.getApplicationContext(); NativeLoginFlow.Account account = savedAccount(app);
+        Context app = context.getApplicationContext();
+        long authorizationEpoch = AUTHORIZATION.capture();
+        NativeLoginFlow.Account account = savedAccount(app);
         if (account == null || name == null || !name.equals(account.name())) throw NativeSyncPolicy.failure("CANCELLED", "The selected Nextcloud account changed.");
-        return new Session(app, account, fingerprint(app), EPOCH.capture());
+        String selection = fingerprint(app);
+        if (!account.equals(savedAccount(app))) throw NativeSyncPolicy.failure("CANCELLED", "The selected Nextcloud account changed.");
+        AUTHORIZATION.check(authorizationEpoch);
+        return new Session(app, account, selection, EPOCH.capture(), authorizationEpoch);
     }
     private static String fingerprint(Context context) throws Exception {
         SharedPreferences prefs = selection(context); NativeLoginFlow.Account account = savedAccount(context);
@@ -61,6 +75,13 @@ final class NativeSyncRuntime {
         return NativeLoginFlow.digest(account.name() + "\0" + account.serverUrl() + "\0" + account.username() + "\0" + prefs.getString("transport", "sso") + "\0" + prefs.getString("providerName", "") + "\0" + prefs.getString("direct:" + NativeLoginFlow.digest(account.name()), ""));
     }
     static void invalidate() { EPOCH.invalidate(); for (Runnable cancel : RUNNING.values()) cancel.run(); }
+    static void authorizationChanged() {
+        EPOCH.invalidate();
+        AUTHORIZATION.invalidate();
+        // Persisted jobs also check their selection fingerprint before reaching the network.
+        // configure() replaces those jobs after the caller receives the committed account.
+        for (Runnable cancel : RUNNING.values()) NativeDeadline.cleanup(cancel);
+    }
     static boolean beforeCacheMaintenance(String operation) {
         boolean invalidated = EPOCH.beforeMaintenance(operation);
         if (invalidated) for (Runnable cancel : RUNNING.values()) cancel.run();
@@ -69,12 +90,15 @@ final class NativeSyncRuntime {
     static boolean isForeground() { return PUBLICATION.isForeground(); }
     static void foreground(boolean value) {
         PUBLICATION.foreground(value);
-        // Keep periodic jobs scheduled for later; only yield the current read-only pass.
+        // Keep periodic jobs scheduled for later; yield active background work.
         if (value) for (Runnable cancel : RUNNING.values()) cancel.run();
     }
     interface Commit {void run() throws Exception;}
     static void commitBackground(Session session, Commit commit) throws Exception {
         PUBLICATION.background(session::check, commit::run);
+    }
+    static <T> T projectBackgroundSources(NativeResourceCache.Guard guard, java.util.concurrent.Callable<T> operation) throws Exception {
+        return PUBLICATION.projectSources(guard, operation);
     }
     static <T> T cacheOperation(java.util.concurrent.Callable<T> operation) throws Exception {
         return PUBLICATION.files(operation);
@@ -100,7 +124,7 @@ final class NativeSyncRuntime {
         var retained=new com.google.gson.JsonArray();for(var value:readDenials(session.context,session.account))if(!sources.contains(value.getAsJsonObject().get("source").getAsString()))retained.add(value);
         if(!preferences(session.context).edit().putString(key(session)+":readDenials",retained.toString()).commit())throw NativeSyncPolicy.failure("CACHE_WRITE","Source access verification could not be saved.");
     }
-    static void cancelAll(Context context) { invalidate(); JobScheduler jobs = context.getSystemService(JobScheduler.class); if (jobs != null) { jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB); } }
+    static void cancelAll(Context context) { AUTHORIZATION.invalidate(); invalidate(); JobScheduler jobs = context.getSystemService(JobScheduler.class); if (jobs != null) { jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB); } NativePlannerUploads.cancel(context); NativeDurableEdits.cancel(context); }
     static String key(Session session) throws Exception { return NativeLoginFlow.digest(session.account.name() + "\0" + session.account.serverUrl() + "\0" + session.account.username()); }
     static JsonObject configure(Context context, String name, JsonObject input) throws Exception {
         return configure(context, name, input, () -> {});
@@ -118,7 +142,7 @@ final class NativeSyncRuntime {
             jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB);
             preferences(context).edit().putString(key + ":schedulerError", "Android could not schedule background checks. Open settings and retry.").commit(); throw failure;
         }
-        operation.check(); session.check(); preferences(context).edit().remove(key + ":schedulerError").commit(); return state(context, name);
+        operation.check(); session.check(); preferences(context).edit().remove(key + ":schedulerError").commit(); NativePlannerUploads.rearm(context,false); return state(context, name);
     }
     private static void schedule(Context context, JobScheduler jobs, Session session, int id, String kind, int minutes, boolean wifiOnly) throws Exception {
         session.check();
@@ -126,6 +150,7 @@ final class NativeSyncRuntime {
         JobInfo current = jobs.getPendingJob(id);
         if (NativeBackgroundStatus.matches(job(context,current),minutes,wifiOnly,session.selection,kind)) return;
         PersistableBundle extras = new PersistableBundle(); extras.putString("accountName", session.account.name()); extras.putString("selection", session.selection); extras.putString("kind", kind); extras.putBoolean("wifiOnly", wifiOnly);
+        extras.putInt("configurationVersion", BACKGROUND_CONFIGURATION);
         JobInfo.Builder builder = new JobInfo.Builder(id, new ComponentName(context, NativeSourceSyncService.class)).setExtras(extras).setPersisted(true)
                 .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPeriodic(minutes * 60_000L).setBackoffCriteria(60_000L, JobInfo.BACKOFF_POLICY_EXPONENTIAL);
         if (wifiOnly && android.os.Build.VERSION.SDK_INT >= 28) builder.setRequiredNetwork(new android.net.NetworkRequest.Builder().addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI).addCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET).build());
@@ -133,13 +158,20 @@ final class NativeSyncRuntime {
         if (jobs.schedule(info) != JobScheduler.RESULT_SUCCESS) throw NativeSyncPolicy.failure("UNAVAILABLE", "Android could not schedule background source checks.");
     }
     private static NativeBackgroundStatus.Job job(Context context,JobInfo value) {
-        if(value==null||!new ComponentName(context,NativeSourceSyncService.class).equals(value.getService()))return null;
+        if(value==null||!new ComponentName(context,NativeSourceSyncService.class).equals(value.getService())||!currentSourceJob(value.getExtras()))return null;
         return new NativeBackgroundStatus.Job(value.getIntervalMillis(),value.getExtras().getBoolean("wifiOnly",false),value.getExtras().getString("selection"),value.getExtras().getString("kind"),value.isPersisted());
+    }
+    static boolean currentSourceJob(PersistableBundle extras) {
+        return extras != null && extras.getInt("configurationVersion", 0) == BACKGROUND_CONFIGURATION;
+    }
+    static NativeSyncPolicy.Settings savedSettings(Session session)throws Exception {
+        String key=key(session);
+        try { return NativeSyncPolicy.settings(JsonParser.parseString(preferences(session.context()).getString(key+":settings","{}")).getAsJsonObject(),false); }
+        catch(Exception invalid) { return NativeSyncPolicy.Settings.defaults(); }
     }
     static JsonObject state(Context context, String name) throws Exception {
         Session session=session(context,name);String key=key(session);SharedPreferences prefs=preferences(context);JobScheduler jobs=context.getSystemService(JobScheduler.class);
-        NativeSyncPolicy.Settings settings;
-        try{settings=NativeSyncPolicy.settings(JsonParser.parseString(prefs.getString(key+":settings","{}")).getAsJsonObject(),false);}catch(Exception invalid){settings=NativeSyncPolicy.Settings.defaults();}
+        NativeSyncPolicy.Settings settings=savedSettings(session);
         JsonObject caldav=family(context,session,prefs,jobs,settings,"dav",DAV_JOB,settings.caldavMinutes());
         JsonObject deck=family(context,session,prefs,jobs,settings,"deck",DECK_JOB,settings.deckMinutes());
         JsonObject state=NativeBackgroundStatus.aggregate(caldav,deck);List<String> errors=new ArrayList<>();

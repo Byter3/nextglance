@@ -57,3 +57,20 @@ test('a new edit supersedes a failed retry draft instead of allowing stale repla
   await edits.enqueue('a',{due:'2026-11-09'},async record=>({...record,due:'2026-11-09'}))
   assert.equal(await edits.retry('a'),false);assert.equal(records.get('a').due,'2026-11-09')
 })
+
+test('targeted retry changes the revision only when the draft fields have not changed',async()=>{
+  const {records,edits}=fixture()
+  const baseline=records.get('a')
+  const sent=[]
+  await edits.enqueue('a',{due:'2026-11-07'},async current=>{
+    sent.push(current.etag)
+    if(current.etag==='v1')throw Error('Conflict')
+    return {...current,due:'2026-11-07',etag:'v3'}
+  })
+  assert.equal(await edits.retry('a',{...baseline,due:'2026-11-09',etag:'v2'}),false)
+  assert.deepEqual(sent,['v1'])
+  assert.equal(await edits.retry('a',{...baseline,body:'New server description',etag:'v2'}),true)
+  assert.deepEqual(sent,['v1','v2'])
+  assert.equal(records.get('a').body,'New server description')
+  assert.equal(records.get('a').due,'2026-11-07')
+})

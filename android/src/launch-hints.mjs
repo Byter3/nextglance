@@ -1,6 +1,6 @@
 import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
 
-const KEY = 'nextspace-android-launch-appearance-v1'
+const KEY = 'nextspace-android-launch-appearance-v2'
 const safeKey = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
 /** Tiny disposable appearance hint. No account descriptor, content or credentials. */
 export function createLaunchHints(storage) {

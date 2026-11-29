@@ -6,6 +6,24 @@ The visible product name is **NextGlance**. Preserve the existing Android applic
 
 ## Scope and current milestone
 
+RELEASE-42 targets Android **0.6.42/versionCode44** for VIEW-20 and SYNC-27. Verify local admission, independent sync families and shared editing before final packaging. Preserve the application ID, signing, current account and database, and prior APKs.
+
+RELEASE-40 targets Android **0.6.40/versionCode42** with EDIT-26 tagged CalDAV creation and SYNC-26 sync and edit latency. Package only after focused checks and source freeze. Preserve existing storage, account, signing and application identities and prior APKs.
+
+RELEASE-39 packages Android **0.6.39/versionCode41** for SYNC-25 and PRESENT-26 after focused checks and source freeze. Preserve the application ID, signing, account and SQLite data, and earlier APKs. Keep the build local and record physical-device appearance and sync checks separately.
+
+RELEASE-38 packages Android **0.6.38/versionCode40** after focused checks, source freeze and orchestrator approval. SYNC-24 starts a fresh SQLite store and source cache with the existing authorized account. It does not import pre-local-first cache records, pending operations or preferences. Keep the account and credential store, native app ID, signing and prior APKs. SQLite stores local slots and durable edits. Nextcloud retains the existing planner JSON folder and native sources. Keep the APK local.
+
+RELEASE-37 packages Android **0.6.37/versionCode39** after focused checks, source freeze and orchestrator approval. Verify SYNC-22 draft-first creation and bounded restore, SYNC-23 background planner metadata sync, DIAG-04 verified diagnostics export and EDIT-25 targeted conflict recovery. Preserve application, account, storage and signing identities and prior APKs. Keep the APK local.
+
+RELEASE-36 packaged Android **0.6.36/versionCode38** with SYNC-21 startup recovery, DIAG-03 troubleshooting, EDIT-23 mobile editing and EDIT-24 creation dependencies and task tag suggestions. Retain this package and its signing identity.
+
+RELEASE-35 packages Android **0.6.35/versionCode37** after focused checks, source freeze and orchestrator approval. Verify SYNC-20 foreground resumption and bounded diagnostics, PERF-23 stage-separated attachment creation, WIDGET-10 chart and scrollable presentations and EDIT-22 native calendar rules. Preserve application, account, storage and signing identities and prior APKs. Keep the APK local.
+
+RELEASE-34 packages Android **0.6.34/versionCode36** after focused checks and source freeze. Verify PERF-21 attachment removal and the direct HTTPS request capacity. Preserve the existing app, account, storage and signing identities and prior APKs. Keep the APK local.
+
+RELEASE-33 packages Android **0.6.33/versionCode35** with SYNC-19 after focused checks and source freeze. Preserve the existing app, account, storage and signing identities and prior APKs. Keep the APK local.
+
 RELEASE-32 packages Android **0.6.32/versionCode34** with SYNC-18 after focused checks and source freeze. Preserve the existing app, account, storage and signing identities and prior APKs. Keep the APK local.
 
 RELEASE-31 packages **0.6.31/versionCode33** after HISTORY-03, VIEW-19 and EDIT-21 verification and source freeze. Preserve existing app, account, storage and signing identities and prior APKs. Keep packages local.

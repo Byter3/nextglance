@@ -13,7 +13,7 @@ fixture.collections.find(item=>item.id==='tasks-work').color='#218c6a'
 Object.assign(fixture.records.find(item=>item.id==='card-mine'),{color:'#7755aa',tagDetails:[board.labels[0]],tags:['Later'],etag:'card-v1'})
 Object.assign(fixture.records.find(item=>item.id==='task-today'),{tags:['Existing native'],etag:'task-v1'})
 fixture.records.push({...fixture.records.find(item=>item.id==='task-today'),id:'appearance-readonly',title:'Read-only appearance',readonly:true})
-fixture.records.push({...fixture.records.find(item=>item.id==='task-today'),id:'tag-library',title:'Tag library item',tags:['Peer label'],completed:true})
+fixture.records.push({...fixture.records.find(item=>item.id==='task-today'),id:'tag-library',collectionId:'tasks-personal',title:'Tag library item',tags:['Peer label'],completed:true})
 await mkdir('artifacts',{recursive:true})
 const browser=await chromium.launch({headless:true,channel:'msedge'})
 const page=await browser.newPage({viewport:{width:1652,height:1100},timezoneId:'Europe/Budapest'})
@@ -62,7 +62,7 @@ const tagsDialog=()=>appearance().getByRole('dialog',{name:'Choose tags',exact:t
 const colorDialog=()=>appearance().getByRole('dialog',{name:'Item color',exact:true})
 const setColor=async(locator,value)=>locator.evaluate((element,color)=>{element.value=color;element.dispatchEvent(new Event('input',{bubbles:true}));element.dispatchEvent(new Event('change',{bubbles:true}))},value)
 async function until(predicate,message){const end=Date.now()+15000;while(Date.now()<end){if(await predicate())return;await new Promise(resolve=>setTimeout(resolve,35))}assert.fail(message)}
-async function item(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByLabel('Search this view',{exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()}
+async function item(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByRole('textbox',{name:'Search this view',exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()}
 async function away(){await inspector().locator('.inspector-kind').click()}
 async function saved(){await appearance().locator('.appearance-popover').waitFor({state:'hidden'});assert.equal(await appearance().getByRole('alert').count(),0)}
 const rgb=(locator,property)=>locator.evaluate((element,key)=>getComputedStyle(element)[key],property)
@@ -145,7 +145,7 @@ try{
   checks.push('Retrying a failed color-and-tags edit carries the current value of both fields even after one field is reverted')
 
   await item('Edit the opening sequence')
-  await page.getByLabel('Search this view',{exact:true}).fill('')
+  await page.getByRole('textbox',{name:'Search this view',exact:true}).fill('')
   await stripe().click();await setColor(colorDialog().getByLabel('Item color',{exact:true}),'#5588aa')
   await page.evaluate(()=>window.__holdAppearance=true)
   await page.locator('.list-table-row').filter({hasText:'Prepare review notes'}).click()
@@ -158,12 +158,14 @@ try{
 
   await tagsButton().click()
   await tagsDialog().getByRole('checkbox',{name:'Peer label',exact:true}).check()
+  await tagsDialog().getByRole('checkbox',{name:'Review',exact:true}).check()
   await tagsDialog().getByLabel('Find or add a tag',{exact:true}).fill('Review, delivery')
   await tagsDialog().getByRole('button',{name:'Create tag “Review, delivery”',exact:true}).click()
   await setColor(tagsDialog().getByLabel('Color for Review, delivery',{exact:true}),'#eeaa33')
   await away();await saved()
   const key=tagColorKey('tasks-work','Review, delivery')
-  assert.deepEqual((await backend()).records.find(item=>item.id==='task-today').tags,['Existing native','Peer label','Review, delivery'])
+  assert.deepEqual((await backend()).records.find(item=>item.id==='task-today').tags,['Existing native','Peer label','Review','Review, delivery'])
+  assert.equal((await writes()).at(-1).tagIds,undefined,'Task categories never send Deck label IDs')
   assert.equal((await backend()).workspace.properties['tag-colors'][key],'#eeaa33')
   await until(()=>page.evaluate(key=>window.__appearanceCloud?.properties['tag-colors']?.[key]==='#eeaa33',key),'Tag colors should auto-sync')
   const beforeQuery=(await writes()).length

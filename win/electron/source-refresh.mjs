@@ -30,7 +30,7 @@ export async function refreshNativeSources({store,client,session,current,selecte
       const statuses=new Map(cache.statuses.map(status=>[status.source,status]))
       for(const status of reconciled.cache.statuses)statuses.set(status.source,warning?{...status,message:`${status.message||''} ${warning}`.trim()}:status)
       return {...cache,...reconciled.cache,statuses:sources.map(source=>statuses.get(source)).filter(Boolean),...(incoming.davCheckpoint?{davCheckpoint:incoming.davCheckpoint}:{})}
-    },{purgeBackup:incoming.statuses.some(status=>status.permissionDenied===true||status.revokedCollectionIds?.length)})
+    },{purgeBackup:incoming.statuses.some(status=>status.permissionDenied===true||status.revokedCollectionIds?.length),returnSnapshot:false})
     onVerified(successful,selected)
     return true
   })

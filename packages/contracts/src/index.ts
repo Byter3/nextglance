@@ -18,6 +18,7 @@ export interface RelatedResource { providerId: string; itemId: string; title: st
 export interface StatusMappingColumn { id: string; title: string; color: string }
 export interface StatusMapping { columns: StatusMappingColumn[]; assignments: Record<string,string> }
 export interface EventParticipantInput { email: string; name?: string }
+export type EventRepeat = 'none'|'daily'|'weekly'|'monthly'|'yearly'
 export interface EventScheduling {
   role: 'none'|'organizer'|'attendee'|'unknown'
   organizer?: {uri: string; name?: string}
@@ -38,9 +39,11 @@ export interface WorkspaceRecord {
   fileId?: string; attachmentFileIds?: string[]; fileTags?: FileTag[]
   location?: string; reminders?: number[]; unsupportedReminderCount?: number
   eventScheduling?: EventScheduling; eventAccess?: EventAccess
+  eventSeries?: {repeat:Exclude<EventRepeat,'none'>;start:string;end:string;allDay:boolean}
+  localEdit?: boolean
   identity?: NativeIdentity; remote?: Record<string, unknown>
 }
-export interface Collection { id: string; source: Source; title: string; readonly?: boolean; color?: string; labels?: RecordTag[]; stacks?: {id: string; title: string}[]; calendarScheduling?: CalendarScheduling }
+export interface Collection { id: string; source: Source; title: string; readonly?: boolean; localEdit?: boolean; color?: string; labels?: RecordTag[]; stacks?: {id: string; title: string}[]; calendarScheduling?: CalendarScheduling }
 export interface Space { id: string; name: string; color: string; collectionIds: string[]; defaultCalendarId?: string; defaultTaskListId?: string; defaultBoardId?: string; statusMapping?: StatusMapping }
 export interface Category { id: string; spaceId: string; name: string; color: string; collectionIds: string[]; tagNames?: string[] }
 export interface Project { id: string; spaceId: string; categoryId?: string; name: string; color?: string; collectionIds: string[]; recordIds: string[]; archived?: boolean; tagNames?: string[] }
@@ -73,7 +76,7 @@ export interface NextcloudTheme {
 }
 export interface ScheduleRequest {
   requestId: string; recordId: string; title: string; collectionId: string; start: string; end: string
-  allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]
+  allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; repeat?: EventRepeat; tags?: string[]
 }
 export interface DeviceSyncSettings {caldavMinutes:0|15|30|60|240;deckMinutes:0|15|30|60|240;wifiOnly:boolean}
 export interface BackgroundSourceSync {
@@ -86,6 +89,7 @@ export interface DeviceSync {
   foregroundError?:string
   plannerSyncing?:boolean
   plannerVerifiedAt?:string
+  continuingSources?:Source[]
   activity?:{sources:Source[];stage:'authorization'|'discovery'|'source-read'|'local-cache';startedAt:string;lastProgressAt:string;completed:number;total?:number;message:string}
   background?:{supported:boolean;scheduled:boolean;lastAttemptAt?:string;lastSuccessAt?:string;error?:string;projection?:'pending'|'ready'|'unavailable'|'incomplete';readGenerationAt?:string;message?:string;sources?:{caldav:BackgroundSourceSync;deck:BackgroundSourceSync}}
 }
@@ -96,11 +100,15 @@ export interface PlannerConflict {
   dependencyChoice?: boolean
 }
 export type PlannerConflictChoice = 'local'|'remote'
+export interface PendingNativeEdit {id:string; recordId?:string; operation:string; status:'pending'|'sending'|'waiting'|'review'; message?:string; title?:string; conflicts?:{field:string;local:string;remote:string}[]}
 export interface State {
   calendarHistoryDays?: number | null
   plannerConflict?: PlannerConflict
   deviceSync?:DeviceSync
   nativeOperations?: string[]
+  queuedNativeOperations?: string[]
+  pendingNativeEdits?: PendingNativeEdit[]
+  queuedNativeEditId?: string
   /** Ephemeral verified source prerequisites; independent of bulk data freshness. Never restored as authority. */
   nativeWriteSources?: Source[]
   recordIdAliases?:Record<string,string>
@@ -126,7 +134,7 @@ export interface DiagnosticSummary {recording:boolean;elapsedMs:number;eventCoun
 export interface DiagnosticInput {
   kind:'authorization'|'source'|'request'|'cache'|'projection'|'planner'|'restore'|'ui'
   source?:'tasks'|'calendar'|'deck'|'notes'|'collectives'|'caldav'|'planner'
-  stage?:'start'|'finish'|'error'|'discovery'|'cache-read'|'cache-write'|'download'|'projection'|'local-cache'|'authorization'|'planner-read'|'planner-write'|'page'|'panel'|'frame'|'scroll'|'worker-ready'|'first-checkpoint'|'full-restore'|'publication'
+  stage?:'start'|'finish'|'error'|'discovery'|'cache-read'|'cache-write'|'download'|'projection'|'local-cache'|'authorization'|'planner-read'|'planner-write'|'page'|'panel'|'frame'|'scroll'|'worker-ready'|'first-checkpoint'|'full-restore'|'publication'|'lifecycle-resume'|'lifecycle-background'|'mutation-queue'|'native-write'|'confirmation'|'local-adopt'|'attachment-picker'|'attachment-share'|'attachment-upload'|'attachment-verify'|'attachment-adopt'|'process-restart'|'activity-start'|'bridge-ready'|'worker-crash'|'request-queue'|'recording-checkpoint'|'planner-restore'|'source-restore'|'resume-decision'|'job-start'|'job-finish'
   page?:'overview'|'calendar'|'timeline'|'board'|'list'|'settings'
   method?:'GET'|'HEAD'|'PROPFIND'|'REPORT'|'PUT'|'POST'|'DELETE'|'MKCOL'
   code?:string;durationMs?:number;count?:number;bytes?:number;completed?:number;total?:number;cacheHits?:number;cacheMisses?:number;downloads?:number;frames?:number;maxDelayMs?:number;status?:number;success?:boolean
@@ -137,8 +145,12 @@ export interface WorkspaceApi {
   getViewPreferences?():Promise<ViewPreferencesState>
   saveViewPreferences?(input:ViewPreferencesInput):Promise<ViewPreferencesState>
   startDiagnostics?():DiagnosticSummary;stopDiagnostics?():DiagnosticSummary;getDiagnostics?():DiagnosticSummary;clearDiagnostics?():DiagnosticSummary
+  getDiagnosticHistory?():Array<DiagnosticInput&{atMs:number}>
   readDiagnostics?():string;recordDiagnostic?(event:DiagnosticInput):void;saveDiagnostics?():Promise<{saved:boolean;cancelled?:boolean;name?:string}>;copyDiagnostics?():Promise<{copied:boolean}>
   getState(): Promise<State>; refresh(): Promise<State>; retryConnection?(): Promise<State>
+  refreshRecordForEdit?(input:{id:string}):Promise<State>
+  retryNativeEdit?(input:{id:string}):Promise<State>
+  discardNativeEdit?(input:{id:string}):Promise<State>
   resolveWorkspaceConflict?(choice: PlannerConflictChoice, expectedRevision: number, expectedAccount: {serverUrl: string; username: string}): Promise<State>
   setSyncSettings?(settings:DeviceSyncSettings):Promise<State>
   resumeSync?(reason:'open'|'resume'|'timer'|'online'):Promise<State>
@@ -150,7 +162,7 @@ export interface WorkspaceApi {
   cancelLogin(flowId: string): Promise<State>
   connect(input: {serverUrl: string; username: string; appPassword: string}): Promise<State>
   disconnect(): Promise<State>
-  createNote(input: {title: string; content: string; collectionId?: string; category?: string}): Promise<State>
+  createNote(input: {title: string; content: string; collectionId?: string; category?: string; requireRemote?: boolean}): Promise<State>
   updateNote(input: {id: string; title: string; content: string; category?: string; etag?: string; base?: {title: string; content: string; category?: string}}): Promise<State>
   readNote?(input: {id: string}): Promise<{id: string; title: string; content: string; category: string; etag: string; readonly: boolean}>
   readNoteTags?(input: {id: string}): Promise<{tags: FileTag[]; availableTags: FileTag[]}>
@@ -163,17 +175,17 @@ export interface WorkspaceApi {
   uploadDeckAttachment?(input: {id: string}): Promise<{attachments: DeckAttachment[]; cancelled?: boolean}>
   readRelatedResources?(input: {id: string}): Promise<{available: boolean; resources: RelatedResource[]}>
   migrateDeckNoteLinks?(input?: {limit?: number}): Promise<{state: State; converted: number; remaining: number; errors: {relationId: string; message: string}[]}>
-  updateDescription?(input: {id: string; description: string; etag?: string}): Promise<State>
+  updateDescription?(input: {id: string; description: string; etag?: string; baseDescription?: string; requireRemote?: boolean}): Promise<State>
   updateRecordDates?(input: {id: string; start?: string; due?: string; end?: string; allDay?: boolean; etag?: string}): Promise<State>
   updateRecordAppearance?(input: {id: string; color?: string; tags?: string[]; tagIds?: string[]; etag?: string}): Promise<State>
   updateTaskStatus?(input: {id: string; status: string; etag?: string}): Promise<State>
-  createTask(input: {title: string; collectionId: string; start?: string; due?: string; description?: string; requestId?: string; completed?: boolean; expectedAccount?: {serverUrl: string; username: string}}): Promise<State>
-  createCard?(input: {title: string; collectionId: string; stackId: string; start?: string; due?: string; description?: string; assignToMe?: boolean}): Promise<State>
+  createTask(input: {title: string; collectionId: string; start?: string; due?: string; description?: string; requestId?: string; completed?: boolean; tags?: string[]; expectedAccount?: {serverUrl: string; username: string}; requireRemote?: boolean}): Promise<State>
+  createCard?(input: {title: string; collectionId: string; stackId: string; start?: string; due?: string; description?: string; assignToMe?: boolean; requireRemote?: boolean}): Promise<State>
   setTaskCompleted(input: {id: string; completed: boolean}): Promise<State>
   setTaskDue?(input: {id: string; due?: string}): Promise<State>
-  createEvent?(input: {title: string; collectionId: string; start: string; end: string; allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]}): Promise<State>
+  createEvent?(input: {title: string; collectionId: string; start: string; end: string; allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; repeat?: EventRepeat; tags?: string[]; requireRemote?: boolean}): Promise<State>
   createLinkedEvent?(input: ScheduleRequest & {expectedRevision: number}): Promise<State>
-  updateEvent?(input: {id: string; start?: string; end?: string; allDay?: boolean; title?: string; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; etag?: string}): Promise<State>
+  updateEvent?(input: {id: string; start?: string; end?: string; allDay?: boolean; title?: string; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; etag?: string}): Promise<State>
   respondToEvent?(input: {id: string; etag: string; participation: 'ACCEPTED'|'TENTATIVE'|'DECLINED'}): Promise<State>
   deleteEvent?(input: {id: string}): Promise<State>
   deleteTask?(input: {id: string; etag: string; expectedAccount: {serverUrl: string; username: string}}): Promise<State>

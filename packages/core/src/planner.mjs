@@ -394,14 +394,18 @@ export function selectPlanner(state, overrides = {}) {
       {id: selectedCategory.id, name: selectedCategory.name, color: selectedCategory.color, kind: 'category'} : selectedProject ?
       {id: selectedProject.id, name: selectedProject.name, color: selectedProject.color || workspace.spaces.find(item => item.id === selectedProject.spaceId)?.color, kind: 'project'} :
       {id: settings.scopeId, name: 'Unavailable space', kind: 'space', unavailable: true}
+  const openRecords = records.filter(record => action(record) && !isClosed(record))
   const countScope = id => {
     // Navigation badges describe each destination, not the active view's
     // temporary hidden-source/unassigned filters.
     // Context adds resources, not actions. Do not reassemble every relation
     // merely to count each navigation destination's open work.
-    const ids = baseScopeRecordIds(workspace, records, id,membership)
+    const ids = membership.scopes.get(id)
+    if (!ids?.size) return 0
     const destinationSettings = {...settings, assignment: settings.scopeAssignments[id] || 'all', includeUnassigned:false,unassignedBoardIds:[]}
-    return records.filter(record => ids.has(record.id) && action(record) && !isClosed(record) && assignmentMatches(record, destinationSettings, state.connection?.username)).length
+    let count = 0
+    for (const record of openRecords) if (ids.has(record.id) && assignmentMatches(record, destinationSettings, state.connection?.username)) count++
+    return count
   }
   return {
     records: selected, contextRecordIds, actions, events, resources, overdue, today: dueToday, upcoming, undated,

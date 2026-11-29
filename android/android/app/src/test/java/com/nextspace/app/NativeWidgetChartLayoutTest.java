@@ -12,6 +12,29 @@ public class NativeWidgetChartLayoutTest {
     @Test public void variantsUseAtMostFourDistinctValidLauncherSizes(){var sizes=NativeWidgetChartLayout.sizes(List.of(new NativeWidgetChartLayout.Size(280,300),new NativeWidgetChartLayout.Size(280,300),new NativeWidgetChartLayout.Size(140,180),new NativeWidgetChartLayout.Size(700,400),new NativeWidgetChartLayout.Size(600,600),new NativeWidgetChartLayout.Size(900,700),new NativeWidgetChartLayout.Size(-1,20)),new NativeWidgetChartLayout.Size(180,210));assertEquals(4,sizes.size());assertEquals(new NativeWidgetChartLayout.Size(140,180),sizes.get(0));}
     @Test public void legacyUsesPortraitAndLandscapeBoundsCorrectly(){assertEquals(new NativeWidgetChartLayout.Size(280,600),NativeWidgetChartLayout.legacySize(false,280,180,700,600));assertEquals(new NativeWidgetChartLayout.Size(700,180),NativeWidgetChartLayout.legacySize(true,280,180,700,600));}
     @Test public void narrowGridHeaderRetainsThreeFullSizedControls(){assertEquals(132,NativeWidgetChartLayout.contentWidth(140));assertTrue(NativeWidgetChartLayout.contentWidth(140)>=3*44);assertEquals(260,NativeWidgetChartLayout.contentWidth(280));}
+    @Test public void phoneWeekShowsScrollableRowsWithAChartOptionWhenTheAxisFits(){
+        var phone=NativeWidgetChartLayout.grid(week(),339,300,false);
+        var automatic=NativeWidgetChartLayout.gridPresentation(phone,1,true,false,NativeWidgetChartLayout.GridChoice.AUTOMATIC);
+        assertTrue(automatic.switchable());
+        assertFalse(automatic.chart());
+        assertTrue(NativeWidgetChartLayout.gridPresentation(phone,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).chart());
+    }
+    @Test public void wideOverviewDefaultsToChartButKeepsItsScrollableAlternate(){
+        var tablet=NativeWidgetChartLayout.grid(week(),519,255,true);
+        var automatic=NativeWidgetChartLayout.gridPresentation(tablet,1,true,true,NativeWidgetChartLayout.GridChoice.AUTOMATIC);
+        assertTrue(automatic.switchable());
+        assertTrue(automatic.chart());
+        assertFalse(NativeWidgetChartLayout.gridPresentation(tablet,1,true,true,NativeWidgetChartLayout.GridChoice.ROWS).chart());
+        assertFalse(NativeWidgetChartLayout.gridPresentation(tablet,1,false,true,NativeWidgetChartLayout.GridChoice.AUTOMATIC).chart());
+    }
+    @Test public void chartChoiceFallsBackToRowsAfterResizeOrIncreasedTextScale(){
+        var narrow=NativeWidgetChartLayout.grid(week(),175,115,false);
+        assertFalse(NativeWidgetChartLayout.gridPresentation(narrow,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).chart());
+        var shortGrid=NativeWidgetChartLayout.grid(week(),550,75,false);
+        assertFalse(NativeWidgetChartLayout.gridPresentation(shortGrid,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).switchable());
+        var largeText=NativeWidgetChartLayout.grid(week(),339,300,false,1.6f);
+        assertFalse(NativeWidgetChartLayout.gridPresentation(largeText,1.6f,true,false,NativeWidgetChartLayout.GridChoice.CHART).switchable());
+    }
     @Test public void chartUsesAllContentAtEverySupportedSizeAndKeepsBothOverviewPanes(){
         for(int height:List.of(180,219,220,239,240,299,300,399,400,700)){
             var overview=NativeWidgetChartLayout.chrome("overview",height);

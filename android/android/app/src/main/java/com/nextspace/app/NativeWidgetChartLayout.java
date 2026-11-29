@@ -24,6 +24,8 @@ final class NativeWidgetChartLayout {
     }
     record Grid(int width, int height, double gutter, double header, double timedTop, List<Day> days,
                 List<Rule> hours, List<Mark> marks, int hiddenAllDay, String label) {}
+    enum GridChoice { AUTOMATIC, CHART, ROWS }
+    record GridPresentation(boolean switchable, boolean chart) {}
     record Raster(int width, int height) { long bytes() { return (long) width * height * 4; } }
     record Fit(double scale, double x, double y) {
         Rect map(Rect value) { return new Rect(x + value.x * scale, y + value.y * scale, value.width * scale, value.height * scale); }
@@ -92,6 +94,16 @@ final class NativeWidgetChartLayout {
     static boolean gridPage(String page, JsonObject config, JsonObject snapshot) {
         String mode = NativeWidgetPolicy.text(config, "calendarLayout", "week");
         return !NativeWidgetPolicy.object(snapshot, "calendarGrid").isEmpty() && ("overview".equals(page) || "calendar".equals(page) && Set.of("day", "week").contains(mode));
+    }
+    static GridPresentation gridPresentation(Grid grid, float fontScale, boolean positioned, boolean overview, GridChoice choice) {
+        double dayWidth = grid.days().get(0).rect().width(), timeHeight = grid.height() - grid.timedTop();
+        // Keep room for the title and three 44dp actions. Smaller time grids keep their usable rows.
+        boolean switchable = grid.width() >= 180 && dayWidth >= 36 * fontScale && timeHeight >= 80 * fontScale;
+        boolean widePeriod = grid.days().size() == 1 || grid.width() >= 440 * fontScale;
+        double comfortableDayWidth = (overview ? 40 : 50) * fontScale;
+        boolean chart = switchable && (choice == GridChoice.CHART || choice == GridChoice.AUTOMATIC && positioned
+            && widePeriod && dayWidth >= comfortableDayWidth && timeHeight >= 175 * fontScale);
+        return new GridPresentation(switchable, chart);
     }
     static List<JsonObject> overviewRows(JsonObject snapshot) {
         Set<String> ids = new HashSet<>();

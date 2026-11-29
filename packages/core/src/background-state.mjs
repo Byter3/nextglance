@@ -13,16 +13,17 @@ const account=state=>JSON.stringify([state.connection.serverUrl,state.connection
 function share(previous,next){
   if(previous===next)return previous
   if(!previous||!next||typeof previous!=='object'||typeof next!=='object'||Array.isArray(previous)!==Array.isArray(next))return next
+  if(equal(previous,next))return previous
   const keys=Object.keys(next),result=Array.isArray(next)?[]:{}
-  let unchanged=keys.length===Object.keys(previous).length
-  for(const key of keys){result[key]=share(previous[key],next[key]);if(!Object.hasOwn(previous,key)||result[key]!==previous[key])unchanged=false}
-  return unchanged?previous:result
+  for(const key of keys)result[key]=share(previous[key],next[key])
+  return result
 }
 /** Keep unchanged UI objects stable so a sync timestamp does not repaint every view.
  * The returned tree shares unchanged branches; callers must treat snapshots as readonly. */
 export function reuseUnchangedState(previous,next){
   const result={...next}
   for(const field of ['records','collections']){
+    if(previous[field]===next[field])continue
     const byId=new Map(previous[field].map(item=>[item.id,item]))
     const items=next[field].map(item=>share(byId.get(item.id),item))
     result[field]=items.length===previous[field].length&&items.every((item,index)=>item===previous[field][index])?previous[field]:items
@@ -39,13 +40,18 @@ function canonicalRecordIds(before,current,incoming) {
   // The registry also covers older bridge replies without an explicit alias map.
   for(const state of [before,current])for(const identity of state.workspace.identities){const target=canonical.get(key(identity));if(target&&target!==identity.id)aliases.set(identity.id,target)}
   const resolve=id=>{
+    if(!aliases.has(id)||canonicalIds.has(id))return id
     let target=id;const seen=new Set()
     while(aliases.has(target)&&!canonicalIds.has(target)){if(seen.has(target))return id;seen.add(target);target=aliases.get(target)}
     return target
   }
   const record=value=>{
-    const result={...value,id:resolve(value.id)}
-    for(const field of ['nativeDependencies','nativeDependents','nativeRelatedIds'])if(Array.isArray(value[field]))result[field]=[...new Set(value[field].map(resolve))]
+    const id=resolve(value.id)
+    let result=id===value.id?value:{...value,id}
+    for(const field of ['nativeDependencies','nativeDependents','nativeRelatedIds'])if(Array.isArray(value[field])){
+      const normalized=[...new Set(value[field].map(resolve))]
+      if(!equal(value[field],normalized))result={...result,[field]:normalized}
+    }
     return result
   }
   return {resolve,record,aliases:Object.fromEntries([...aliases.keys()].map(id=>[id,resolve(id)]).filter(([id,target])=>id!==target))}
@@ -65,10 +71,11 @@ export function mergeBackgroundState(before,current,incoming,protectedIds=[],{re
   if(account(current)!==account(before)||account(incoming)!==account(before))return {state:reuseUnchanged?current:copy(current),conflicts:[]}
   if(incoming.revision<current.revision)return {state:reuseUnchanged?current:copy(current),conflicts:[]}
   const ids=canonicalRecordIds(before,current,incoming)
+  const stableIds=Object.keys(ids.aliases).length===0
   const originalProtected=new Set(protectedIds),protectedSet=new Set(protectedIds.map(ids.resolve))
   const prior=recordMap(before.records,ids.record)
-  const local=recordMap(current.records,ids.record,(original,record)=>(originalProtected.has(original.id)?8:0)+(!equal(record,prior.get(record.id))?4:0)+(original.id===record.id?1:0))
-  const remote=recordMap(incoming.records,ids.record)
+  const local=stableIds&&before.records===current.records?prior:recordMap(current.records,ids.record,(original,record)=>(originalProtected.has(original.id)?8:0)+(!equal(record,prior.get(record.id))?4:0)+(original.id===record.id?1:0))
+  const remote=stableIds&&incoming.records===current.records?local:incoming.records===before.records?prior:recordMap(incoming.records,ids.record)
   const deniedSources=new Set(incoming.statuses.filter(status=>status.permissionDenied).map(status=>status.source)),deniedCollections=new Set(incoming.statuses.flatMap(status=>status.revokedCollectionIds||[]))
   const denied=record=>deniedSources.has(record.source)||deniedCollections.has(record.collectionId)
   const records=[...remote.values()].map(record=>{

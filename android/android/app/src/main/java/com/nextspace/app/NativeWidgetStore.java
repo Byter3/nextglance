@@ -15,8 +15,8 @@ final class NativeWidgetStore {
     NativeWidgetStore(Context context){this.context=context.getApplicationContext();}
     static String accountKey(Context context){try{var a=NativeSyncRuntime.savedAccount(context);return a==null?"":NativeLoginFlow.digest(a.serverUrl()+"\0"+a.username()+"\0"+a.name());}catch(Exception ignored){return "";}}
     private AtomicFile file(String name){return new AtomicFile(new File(context.getFilesDir(),name));}
-    private String snapshotName(int id){if(id<=0)throw new IllegalArgumentException("Invalid widget ID.");return "nextspace-widget-"+id+".json";}
-    private String catalogName(String account){if(!account.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Invalid widget account.");return "nextspace-widget-catalog-"+account+".json";}
+    private String snapshotName(int id){if(id<=0)throw new IllegalArgumentException("Invalid widget ID.");return "nextspace-widget-v2-"+id+".json";}
+    private String catalogName(String account){if(!account.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Invalid widget account.");return "nextspace-widget-catalog-v2-"+account+".json";}
     private JsonObject readFile(String name,int limit)throws Exception{
         AtomicFile file=file(name);File base=file.getBaseFile(),backup=new File(base.getPath()+".bak");if(!base.exists()&&!backup.exists())return new JsonObject();
         try(InputStream in=file.openRead()){ByteArrayOutputStream bytes=new ByteArrayOutputStream();byte[] chunk=new byte[8192];int n;while((n=in.read(chunk))!=-1){if(bytes.size()+n>limit)throw new IOException("Widget data exceeds its storage limit.");bytes.write(chunk,0,n);}return JsonParser.parseString(bytes.toString(StandardCharsets.UTF_8)).getAsJsonObject();}

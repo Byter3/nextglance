@@ -17,7 +17,7 @@ const xml=rows=>new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:pa
 const json=(body,status=200,headers={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json',...headers}})
 const ocs=data=>json({ocs:{meta:{status:'ok',statuscode:100},data}})
 
-function httpFixture({withDeck=false}={}){
+function httpFixture({withDeck=false,withAttachment=false}={}){
   const requests=[],unexpected=[],files=new Map();let version=1
   const workspace=createPlannerWorkspace();workspace.name='Example planning'
   const documents=splitWorkspace(workspace)
@@ -27,6 +27,7 @@ function httpFixture({withDeck=false}={}){
   for(const [name,document] of documents)put(`${folder}${generation}/${name}`,document)
   let note={id:12,title:'Project brief',content:'Initial notes',category:'Projects',etag:'note-1',modified:1794640800,favorite:false,readonly:false}
   let card={id:7,stackId:3,title:'Review proposal',description:'Initial brief',type:'plain',owner:user,order:2,done:null,startdate:null,duedate:null,color:null,lastModified:10,labels:[],assignedUsers:[],dependentCards:[],permissions:{PERMISSION_EDIT:true}}
+  let attachments=withAttachment?[{id:6,type:'file',cardId:7,data:'Fictional brief',extendedData:{fileid:40}}]:[]
   const board={id:2,title:'Projects',color:'0082c9',permissions:{PERMISSION_EDIT:true},archived:false,deletedAt:0}
   let token='request-token-1'
   const fetch=async(url,options={})=>{
@@ -37,7 +38,7 @@ function httpFixture({withDeck=false}={}){
     assert.equal(headers.has('Authorization'),false);assert.equal(headers.get('requesttoken'),token)
     if(url===sessionUrl)return json({appId:'nextglance',appVersion:'0.6.12',userId:user,displayName:'Example',serverUrl,basePath:base,sessionUrl,loginUrl:`${serverUrl}/login`,enabledApps:['tasks','calendar','deck','notes','collectives']})
     if(path===`${base}/ocs/v2.php/cloud/user`)return ocs({id:user})
-    if(path===`${base}/ocs/v2.php/cloud/capabilities`)return ocs({capabilities:{notes:{api_version:['1.2']}}})
+    if(path===`${base}/ocs/v2.php/cloud/capabilities`)return ocs({capabilities:{notes:{api_version:['1.2']},theming:{name:'Fictional Nextcloud',color:'#335577',background:`${base}/index.php/apps/theming/background`}}})
     if(path===`${base}/remote.php/dav/`&&method==='PROPFIND')return xml(row(path,`<d:current-user-principal><d:href>${base}/remote.php/dav/principals/users/${user}/</d:href></d:current-user-principal>`))
     if(path===`${base}/remote.php/dav/principals/users/${user}/`&&method==='PROPFIND')return xml(row(path,`<c:calendar-home-set><d:href>${base}/remote.php/dav/calendars/${user}/</d:href></c:calendar-home-set>`))
     if(path===`${base}/remote.php/dav/calendars/${user}/`&&method==='PROPFIND')return xml(row(path,'<d:resourcetype><d:collection/></d:resourcetype>'))
@@ -45,6 +46,11 @@ function httpFixture({withDeck=false}={}){
     if(path===deckBase)return json(withDeck?[board]:[])
     if(withDeck&&path===`${deckBase}/2`)return json(board)
     if(withDeck&&path===`${deckBase}/2/stacks`)return json([{id:3,title:'Ready'},{id:4,title:'Doing'}].map(stack=>({...stack,cards:stack.id===card.stackId?[card]:[]})))
+    const combinedCard=`${base}/index.php/apps/deck/api/v1.1/boards/2/stacks/3/cards/7`
+    if(withAttachment&&path===combinedCard&&method==='GET')return json({...card,attachmentCount:attachments.length,attachments},200,{ETag:`"card-${card.lastModified}"`})
+    if(withAttachment&&path===`${combinedCard}/attachments/file/6`&&method==='DELETE'){
+      attachments=[];card={...card,lastModified:card.lastModified+1};return new Response(null,{status:204})
+    }
     const stackMatch=path.match(/\/deck\/api\/v1\.0\/boards\/2\/stacks\/([34])$/)
     if(withDeck&&stackMatch)return json({id:Number(stackMatch[1]),boardId:2})
     const cardMatch=path.match(/\/deck\/api\/v1\.0\/boards\/2\/stacks\/([34])\/cards\/7(\/reorder)?$/)
@@ -171,6 +177,25 @@ test('real Web session move adopts destination and native revision before the ne
   assert.deepEqual(fixture.unexpected,[])
 })
 
+test('real Web detach reuses the verified card revision without leaking native data or rereading the card',async t=>{
+  const fixture=httpFixture({withDeck:true,withAttachment:true}),api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState();const loaded=await api.refresh(),card=loaded.records.find(item=>item.source==='deck')
+  const started=fixture.requests.length
+  assert.deepEqual(await api.removeDeckAttachment({id:card.id,attachmentId:'6'}),{attachments:[]})
+  const writesAndReads=fixture.requests.slice(started).filter(request=>request.path.includes('/apps/deck/')).map(({method,path})=>[method,path.split('/api/')[1]])
+  assert.deepEqual(writesAndReads,[
+    ['GET','v1.1/boards/2/stacks/3/cards/7'],
+    ['DELETE','v1.1/boards/2/stacks/3/cards/7/attachments/file/6'],
+    ['GET','v1.1/boards/2/stacks/3/cards/7'],
+  ])
+  const updated=(await api.getState()).records.find(item=>item.id===card.id)
+  assert.deepEqual(updated.attachmentFileIds,[]);assert.equal(updated.etag,'"card-11"')
+  const edited=await api.updateDescription({id:card.id,description:'Changed after detach',etag:updated.etag})
+  assert.equal(edited.records.find(item=>item.id===card.id).body,'Changed after detach')
+  assert.deepEqual(fixture.unexpected,[])
+})
+
 test('real session clients read folder/native data, save a conditional note and persist custom metadata',async t=>{
   const fixture=httpFixture(),api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
   t.after(()=>api.dispose())
@@ -205,5 +230,7 @@ test('real session clients read folder/native data, save a conditional note and 
   const identities=fixture.files.get(`${folder}${generation}/identities.json`).document.value.identities
   assert.deepEqual(identities, [], 'Reading and editing a native note and renaming the workspace require no planner identity registration')
   assert.equal((await api.syncWorkspace()).workspace.name,'Renamed planning')
+  await api.refresh()
+  assert.ok(!fixture.requests.some(request=>request.path.includes('/apps/theming/')||request.path.endsWith('/settings/user/theming')))
   assert.deepEqual(fixture.unexpected,[])
 })

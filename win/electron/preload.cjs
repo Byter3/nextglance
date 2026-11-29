@@ -7,5 +7,11 @@ methods.push('deleteEvent', 'deleteTask')
 methods.push('respondToEvent')
 methods.push('getViewPreferences', 'saveViewPreferences')
 methods.push('setCalendarHistoryDays')
+methods.push('retryNativeEdit', 'discardNativeEdit')
 const api = Object.fromEntries(methods.map(method => [method, (...args) => ipcRenderer.invoke(`nextspace:${method}`, ...args)]))
+api.subscribe = listener => {
+  const receive = (_event, state) => listener(state)
+  ipcRenderer.on('nextspace:stateChanged', receive)
+  return () => ipcRenderer.removeListener('nextspace:stateChanged', receive)
+}
 contextBridge.exposeInMainWorld('workspaceApi', Object.freeze(api))

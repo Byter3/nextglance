@@ -73,6 +73,20 @@ test('late warm confirmation cannot overwrite the proof from a newer local save'
   assert.deepEqual(await f.restart().load(A),{title:'New local generation'})
 })
 
+test('a foreground planner write must adopt a newer background generation before saving',async()=>{
+  const f=hintedFixture()
+  f.values.set(path(A,0),envelope(1,{title:'Local edit'}))
+  await f.cache.load(A)
+  f.values.set(path(A,1),envelope(2,{title:'Acknowledged background edit'}))
+  await assert.rejects(f.cache.save(A,{title:'Stale envelope'},{requireAdopted:true}),{code:'CANCELLED'})
+  assert.equal(f.calls.write.length,0)
+  const offer=await f.cache.loadChanged(A)
+  assert.deepEqual(offer.value,{title:'Acknowledged background edit'})
+  assert.equal(offer.confirm(),true)
+  await f.cache.save(A,{title:'New edit'},{requireAdopted:true})
+  assert.deepEqual(await f.restart().load(A),{title:'New edit'})
+})
+
 test('late confirmation from a first warm read cannot revive a removed cache proof',async()=>{
   const f=hintedFixture()
   f.values.set(path(A,0),envelope(1,{title:'Saved generation'}))

@@ -41,6 +41,11 @@ final class NativeHeadlessProjector implements AutoCloseable {
     }
     boolean project(String kind) throws Exception {
         if(!supported()){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
+        // Download jobs can overlap. The projection must read the previous
+        // source family's committed archive before replacing the shared cache.
+        return NativeSyncRuntime.projectBackgroundSources(guard, () -> projectSources(kind));
+    }
+    private boolean projectSources(String kind) throws Exception {
         remaining();
         NativeJavascriptRuntime active;
         try{active=new NativeJavascriptRuntime(session.context(),this::remaining,MAX_INPUT);}catch(NativeLoginFlow.Failure unavailable){if("UNAVAILABLE".equals(unavailable.code)){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}throw unavailable;}
@@ -48,7 +53,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
         try {
                 String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
                 List<String> keys=cacheKeys(key);
-                NativeCacheFile cache=new NativeCacheFile(session.context().getFilesDir());
+                NativeCacheFile cache=new NativeCacheFile(session.context());
                 Map<String,String> revisions=new LinkedHashMap<>();JsonObject files=new JsonObject();long loaded=0;
                 for(String slotKey:keys)for(int slot=0;slot<2;slot++){
                     remaining();String path="cache/"+slotKey+"."+slot+".json";Long size=cache.size(path);String revision=cache.revision(path);revisions.put(path,revision);
@@ -78,22 +83,28 @@ final class NativeHeadlessProjector implements AutoCloseable {
                     }
                     // Recheck EVERY input, including settings and acknowledged-edit slots, at publication.
                     NativeSyncRuntime.commitBackground(session,()->{
-                        remaining();NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
+                        remaining();
+                        if (!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))
+                            throw NativeSyncPolicy.failure("CANCELLED","Source access changed during background projection.");
+                        NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
                             for(String[] stage:stages)cache.commit(stage[0],stage[1],epoch,owner,guard::check);
                             if(result.has("widgetCatalog"))try{new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(result,"configRevision",-1),NativeWidgetPolicy.object(result,"widgetCatalog"),NativeWidgetPolicy.array(result,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
                         });
+                        if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of("deck"));
                     });
-                    if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of("deck"));
                     NativeSyncRuntime.projection(session,kind,denial==null?"ready":"incomplete",denial==null?System.currentTimeMillis():null);NativeWidgetProvider.refreshAll(session.context());if(!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))NativeWidgetProjector.schedule(session.context());return true;
                 }finally{cache.clearStages();}
         } finally {close();}
     }
     void deny(String kind,String code,String collection)throws Exception{
-        NativeSyncRuntime.denyRead(session,kind,code,collection);
+        NativeSyncRuntime.cacheOperation(()->{
+            NativeSyncRuntime.denyRead(session,kind,code,collection);
+            return null;
+        });
         session.cacheBatch(guard).invalidateInventories("AUTH".equals(code)?"dav":kind,"AUTH".equals(code)?null:collection);
         // Always invalidate the disposable launch view first, including old providers and interrupted projection.
         String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());String launch=NativeLoginFlow.digest("launch\0"+key);
-        NativeCacheFile cache=new NativeCacheFile(session.context().getFilesDir());
+        NativeCacheFile cache=new NativeCacheFile(session.context());
         NativeSyncRuntime.commitBackground(session,()->{for(int slot=0;slot<2;slot++)cache.remove("cache/"+launch+"."+slot+".json",guard::check);});
         denial=new JsonObject();denial.addProperty("code",code);if(collection==null)denial.add("collection",JsonNull.INSTANCE);else denial.addProperty("collection",collection);
         replies.clear();NativeSyncRuntime.projection(session,kind,"incomplete",null);project(kind);

@@ -1,3 +1,32 @@
+/** A Deck description draft owns only its original Markdown field. */
+export function deckDescriptionMatches(baseDescription, currentDescription) {
+  return typeof baseDescription === 'string' && baseDescription === (currentDescription ?? '')
+}
+
+/** Check the field on the card and account that supplied the editor draft. */
+export function matchesDeckDescriptionDraft(baseline, current, {account, draftId, currentId}) {
+  return Boolean(baseline && current?.kind === 'card' && current.source === 'deck' &&
+    draftId === currentId && baseline.account === account &&
+    current.collectionId === baseline.collectionId && current.identity?.key === baseline.nativeKey &&
+    deckDescriptionMatches(baseline.description, current.body))
+}
+
+/** Compare only fields in a normalized edit after an exact authorized read. */
+export function recoverLocalEdit({base, desired, current}) {
+  if (!current) return {decision:'review', fields:[]}
+  const matches = (left, right, field) => JSON.stringify(left[field]) === JSON.stringify(right[field])
+  const remaining = Object.keys(desired).filter(field => !matches(current, desired, field))
+  if (!remaining.length) return {decision:'confirmed', fields:[]}
+  const overlaps = remaining.filter(field => !matches(current, base, field))
+  return overlaps.length ? {decision:'review', fields:overlaps} : {decision:'retry', fields:remaining}
+}
+
+export function canRetryRecordEdit(baseline, fresh, patches) {
+  if (!fresh || fresh.readonly || fresh.id !== baseline.id || fresh.source !== baseline.source || fresh.collectionId !== baseline.collectionId) return false
+  const fields = new Set(patches.flatMap(Object.keys))
+  return [...fields].every(field => JSON.stringify(fresh[field]) === JSON.stringify(baseline[field]))
+}
+
 /** Optimistic edits are serialized per item, while unrelated items stay usable.
  * Only an acknowledged item is reconciled; a stale whole-state response must
  * never erase another pending edit or freshly changed planner metadata. */
@@ -23,7 +52,7 @@ export function createRecordEdits({read, write, changed = () => {}, failed = () 
         operation.resolve(true)
       } catch (error) {
         const operations = queue.operations.splice(0)
-        failures.set(id, operations.map(({patch, save}) => ({patch, save})))
+        failures.set(id, {baseline:clone(queue.acknowledged), operations:operations.map(({patch, save}) => ({patch, save}))})
         write(id, clone(queue.acknowledged))
         operations.forEach(operation => operation.resolve(false))
         failed(id, error, operations.map(operation => clone(operation.patch)))
@@ -47,11 +76,20 @@ export function createRecordEdits({read, write, changed = () => {}, failed = () 
   return {
     enqueue,
     protectedIds() { return [...new Set([...queues.keys(),...failures.keys()])] },
-    retry(id) {
-      const operations = failures.get(id)
+    retry(id, fresh) {
+      const failure = failures.get(id)
+      const operations = failure?.operations
       if (!operations?.length) return Promise.resolve(false)
+      if (fresh) {
+        if (!canRetryRecordEdit(failure.baseline, fresh, operations.map(operation => operation.patch))) return Promise.resolve(false)
+        write(id, clone(fresh))
+      }
       failures.delete(id)
       return Promise.all(operations.map(operation => enqueue(id, operation.patch, operation.save))).then(results => results.every(Boolean))
+    },
+    canRetry(id, fresh) {
+      const failure = failures.get(id)
+      return Boolean(failure && canRetryRecordEdit(failure.baseline, fresh, failure.operations.map(operation => operation.patch)))
     },
     discard(id) { failures.delete(id) },
     idle() { return queues.size ? new Promise(resolve => waiters.push(resolve)) : Promise.resolve() },

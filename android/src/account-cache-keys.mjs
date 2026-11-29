@@ -4,5 +4,6 @@ export const cacheKey = account => sha256(`${account.serverUrl}\0${account.usern
 export const metadataKey = account => sha256(`metadata\0${cacheKey(account)}`)
 export const schedulingKey = account => sha256(`scheduling\0${cacheKey(account)}`)
 export const launchKey = account => sha256(`launch\0${cacheKey(account)}`)
+export const appearanceKey = account => sha256(`appearance\0${cacheKey(account)}`)
 export const syncSettingsKey = account => sha256(`sync-settings\0${cacheKey(account)}`)
 export const sourceEditsKey = account => sha256(`source-edits\0${cacheKey(account)}`)

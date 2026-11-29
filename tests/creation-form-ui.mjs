@@ -32,6 +32,7 @@ await page.addInitScript(initial=>{
     return clone(state)
   }
   window.workspaceApi={getState:read,refresh:read,saveWorkspace:async(workspace,revision)=>{
+    if(window.__failPlannerWrite){window.__failPlannerWrite=false;throw Error('Fixture planner write failed')}
     if(revision!==state.revision)throw Error('Stale creation fixture')
     state.workspace=clone(workspace);state.revision++
     return {workspace:clone(workspace),revision:state.revision,storage:clone(state.storage)}
@@ -47,9 +48,53 @@ async function fillTitle(title){await form().getByLabel('Title',{exact:true}).fi
 async function create(type){await form().getByRole('button',{name:`Create ${type}`,exact:true}).click();await dialog().waitFor({state:'hidden'})}
 async function anchor(){await page.getByLabel('Choose calendar date',{exact:true}).fill('2026-11-02');await page.getByLabel('Choose calendar date',{exact:true}).dispatchEvent('change')}
 
+async function stagedDependencyCases(){
+  await open('task');await fillTitle('Task with staged dependencies')
+  const staged=form().getByRole('region',{name:'Dependencies'})
+  await staged.getByRole('button',{name:'Add',exact:true}).click()
+  const picker=form().locator('.relation-picker')
+  await picker.getByLabel('Find related work').fill('Book annual service')
+  await picker.getByText('No matches',{exact:true}).waitFor()
+  await picker.getByLabel('Find related work').fill('Prepare review notes')
+  await picker.getByRole('radio',{name:'Prepare review notes',exact:true}).check()
+  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await staged.getByRole('button',{name:'Remove dependency on Prepare review notes',exact:true}).waitFor()
+  await staged.getByRole('button',{name:'Add',exact:true}).click()
+  await picker.getByRole('radio',{name:/Needed by/}).check()
+  await picker.getByLabel('Find related work').fill('Edit the opening sequence')
+  await picker.getByRole('radio',{name:'Edit the opening sequence',exact:true}).check()
+  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  const beforeLinks=(await calls()).length
+  await create('task')
+  const after=(await read()),newTask=after.records.find(item=>item.title==='Task with staged dependencies')
+  assert.equal((await calls()).length,beforeLinks+1)
+  assert.ok(after.workspace.relations.some(edge=>edge.type==='depends_on'&&edge.fromId===newTask.id&&edge.toId==='task-today'))
+  assert.ok(after.workspace.relations.some(edge=>edge.type==='depends_on'&&edge.fromId==='card-mine'&&edge.toId===newTask.id))
+  checks.push('Staged incoming and outgoing links use the current Space and the one acknowledged native item')
+
+  await open('task');await fillTitle('Task with a planner save failure')
+  await staged.getByRole('button',{name:'Add',exact:true}).click()
+  await picker.getByLabel('Find related work').fill('Prepare review notes')
+  await picker.getByRole('radio',{name:'Prepare review notes',exact:true}).check()
+  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await page.evaluate(()=>{window.__failPlannerWrite=true})
+  const beforeFailure=(await calls()).length
+  await create('task')
+  await page.getByText(/The item was created in Nextcloud. Use Retry save/).first().waitFor()
+  assert.equal((await calls()).length,beforeFailure+1)
+  assert.equal((await read()).records.filter(item=>item.title==='Task with a planner save failure').length,1)
+  await page.getByRole('button',{name:'Retry save',exact:true}).click()
+  await page.waitForFunction(async()=>{const state=await window.workspaceApi.getState();const task=state.records.find(record=>record.title==='Task with a planner save failure');return Boolean(state.workspace.relations.find(edge=>edge.fromId===task?.id&&edge.toId==='task-today'))})
+  assert.equal((await calls()).length,beforeFailure+1,'Retrying links must not call native create again')
+  checks.push('A planner save failure keeps the created task and Retry save only persists its dependency')
+}
+
 try{
   await page.goto('http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
   await selectScope(page,'Freelance',{kind:'space'})
+  await stagedDependencyCases()
+  if(!process.argv.includes('--dependencies')){
+  let sent
   await open('event')
   assert.deepEqual(await form().getByLabel('Item type',{exact:true}).locator('option').evaluateAll(items=>items.map(x=>x.value)),['task','card','event','note'])
   assert.equal(await form().getByLabel('Calendar',{exact:true}).inputValue(),'calendar-work')
@@ -71,11 +116,11 @@ try{
   assert.equal(await form().getByLabel('Calendar',{exact:true}).inputValue(),'calendar-work')
   await page.evaluate(()=>window.__releaseCreation())
   await dialog().waitFor({state:'hidden'})
-  let sent=(await calls()).at(-1)
+  sent=(await calls()).at(-1)
   assert.equal(sent.input.start,'2026-11-03');assert.equal(sent.input.end,'2026-11-06');assert.equal(sent.input.allDay,true)
   checks.push('All-day conversion preserves a multi-day interval and exact times on a round trip; source and type remain stable while creating')
 
-  await open('task');assert.equal(await form().getByLabel('Task list',{exact:true}).inputValue(),'tasks-work')
+  await open('task');assert.equal(await form().getByRole('combobox',{name:'Task list',exact:true}).inputValue(),'tasks-work')
   await fillTitle('Task with validated dates')
   await form().getByLabel('Start',{exact:true}).fill('2026-11-03');await form().getByLabel('Deadline',{exact:true}).fill('2026-11-03')
   const before=(await calls()).length
@@ -92,7 +137,8 @@ try{
   await form().getByLabel('Deck stack',{exact:true}).selectOption('stack-progress')
   await fillTitle('Created Deck checklist')
   await form().getByLabel('Start',{exact:true}).fill('2026-11-04');await form().getByLabel('Deadline',{exact:true}).fill('2026-11-04')
-  await form().getByLabel(/^Description/).fill('- [ ] First step\n- [ ] Second step')
+  await form().getByRole('tab',{name:'Markdown',exact:true}).click()
+  await form().getByRole('textbox',{name:'Description',exact:true}).fill('- [ ] First step\n- [ ] Second step')
   await page.screenshot({path:'artifacts/creation-card-form.png'})
   await create('card')
   sent=(await calls()).at(-1);assert.equal(sent.type,'card');assert.equal(sent.input.stackId,'stack-progress');assert.equal(sent.input.assignToMe,true);assert.equal(sent.input.start,'2026-11-04');assert.equal(sent.input.due,'2026-11-04');assert.match(sent.input.description,/First step/)
@@ -105,13 +151,13 @@ try{
   const personalLabel=page.locator('.timeline-row-label[data-record-id="task-personal"]');await personalLabel.scrollIntoViewIfNeeded()
   const personalRow=page.locator('.timeline-chart-row[data-record-id="task-personal"]'),personalBox=await personalRow.boundingBox()
   await page.mouse.click(personalBox.x+12,personalBox.y+personalBox.height/2)
-  await dialog().waitFor();assert.equal(await form().getByLabel('Task list',{exact:true}).inputValue(),'tasks-personal');assert.equal(await form().locator('.creation-context').count(),0,'An Overview row provides its native destination without inheriting a matching Space')
+  await dialog().waitFor();assert.equal(await form().getByRole('combobox',{name:'Task list',exact:true}).inputValue(),'tasks-personal');assert.equal(await form().locator('.creation-context').count(),0,'An Overview row provides its native destination without inheriting a matching Space')
   await dialog().getByRole('button',{name:'Cancel',exact:true}).click();await selectScope(page,'Freelance',{kind:'space'})
   checks.push('Explicit Spaces never suggest unrelated boards, and Overview rows prefill native destinations without inheriting a Space or project')
 
   await closeDetails();await page.getByRole('tab',{name:'Overview',exact:true}).click();await anchor()
-  const header=page.locator('.overview-split .timeline-days > div').first(),box=await header.boundingBox()
-  await page.mouse.click(box.x+box.width/2,box.y+18)
+  const header=page.locator('.overview-split .timeline-days > div[data-date="2026-11-02"]')
+  await header.getByRole('button',{name:/^New item on /}).click()
   await dialog().waitFor()
   assert.equal(await form().getByLabel('Item type',{exact:true}).inputValue(),'task')
   assert.equal(await form().getByLabel('Start',{exact:true}).inputValue(),'')
@@ -125,7 +171,7 @@ try{
   assert.equal(await form().getByLabel('Start',{exact:true}).count(),0)
   await form().getByText('Notes have no scheduled dates. The selected range will not be saved.',{exact:true}).waitFor()
   await form().getByLabel('Folder',{exact:true}).selectOption('notes-real-uncategorized')
-  await fillTitle('A note from the timeline');await form().getByLabel('Note',{exact:true}).fill('Reference material')
+  await fillTitle('A note from the timeline');await form().getByRole('tab',{name:'Markdown',exact:true}).click();await form().getByRole('textbox',{name:'Note',exact:true}).fill('Reference material')
   await create('note')
   sent=(await calls()).at(-1);assert.equal(sent.input.collectionId,'notes-real-uncategorized');assert.equal(sent.input.content,'Reference material');assert.equal('start' in sent.input,false)
   checks.push('Timeline selection pre-fills each item type correctly, makes one-day tasks deadline-only, and keeps Note category identity without inventing dates')
@@ -153,6 +199,8 @@ try{
   await create('task')
   assert.equal((await read()).records.filter(r=>r.title==='Keep this failed draft').length,1)
   checks.push('A failed creation keeps the complete form draft for correction and retry')
+
+  }
 
   assert.deepEqual(errors,[])
   await writeFile('artifacts/creation-form-ui-report.json',JSON.stringify({checks,errors},null,2))

@@ -80,6 +80,50 @@ test('invalid task creation ranges fail before any native request',async()=>{
   assert.equal(calls.length,0)
 })
 
+test('new tasks and events save escaped native categories in the original conditional create',async()=>{
+  for(const [source,operation,kind] of [['tasks','createTask','vtodo'],['calendar','createEvent','vevent']]){
+    const {client,calls}=clientFixture((url,options)=>{
+      assert.equal(options.method,'PUT')
+      assert.equal(options.headers['If-None-Match'],'*')
+      return reply('',201,{ETag:'"created"'})
+    })
+    const collection={id:source,source,remote:{href:`${server}/remote.php/dav/calendars/alex/${source}/`}}
+    const date=source==='calendar'?{start:'2026-11-02',end:'2026-11-03',allDay:true}:{}
+    const tags=[' Client, partner ','Review; delivered','Client, partner','Art']
+    const expected=['Client, partner','Review; delivered','Art']
+    const saved=await client[operation]({title:'Review',tags,...date},collection)
+    const component=new ICAL.Component(ICAL.parse(saved.raw)).getFirstSubcomponent(kind)
+    assert.deepEqual(component.getFirstProperty('categories').getValues(),expected)
+    assert.deepEqual((await client.createdRecord(source,saved,collection)).tags,expected)
+    assert.equal(calls.length,2)
+    for(const absent of [{}, {tags:[]}]){
+      const untagged=await client[operation]({title:'Untitled',...absent,...date},collection)
+      assert.doesNotMatch(untagged.raw,/CATEGORIES:/)
+    }
+    const count=calls.length
+    await assert.rejects(client[operation]({title:'Review',tags:['Invalid\nname'],...date},collection),{code:'VALIDATION'})
+    assert.equal(calls.length,count)
+  }
+})
+
+test('a weak create acknowledgement reads only the newly created resource',async()=>{
+  let native
+  const {client,calls}=clientFixture((url,options)=>{
+    if(options.method==='PUT'){
+      native=options.body
+      return reply('',201,{ETag:'W/"encoded"'})
+    }
+    assert.equal(url,calls.find(call=>call.method==='PUT').url)
+    return reply(native,200,{ETag:'"confirmed"'})
+  })
+  const collection={id:'cal',source:'calendar',remote:{href:`${server}/remote.php/dav/calendars/alex/calendar/`}}
+  const saved=await client.createEvent({title:'Focus',start:'2026-11-02',end:'2026-11-03',allDay:true,tags:['Review']},collection)
+  const record=await client.createdRecord('calendar',saved,collection)
+  assert.equal(record.etag,'"confirmed"')
+  assert.deepEqual(record.tags,['Review'])
+  assert.equal(calls.length,3)
+})
+
 test('a created DAV item keeps its identity if only the follow-up read fails',async()=>{
   const {client,calls}=clientFixture((url,options)=>options.method==='PUT'?reply('',201):reply('',503))
   const collection={id:'cal',source:'calendar',title:'Personal',remote:{href:`${server}/remote.php/dav/calendars/alex/calendar/`}}

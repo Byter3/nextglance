@@ -25,7 +25,7 @@ function cachePort() {
 }
 function fixture(resources, cache = cachePort(), options = {}) {
   const calls = [];
-  const client = new NextcloudClient({serverUrl: SERVER, username: 'tester'}, {authentication: 'delegated', davReadMode: options.mode || 'propfind-get', resourceCache: cache, now: () => options.now || new Date('2026-11-12T12:00:00Z'), fetch: async (url, input) => {
+  const client = new NextcloudClient({serverUrl: SERVER, username: 'tester'}, {authentication: 'delegated', davReadMode: options.mode || 'propfind-get', davConcurrentReads:options.davConcurrentReads, resourceCache: cache, now: () => options.now || new Date('2026-11-12T12:00:00Z'), fetch: async (url, input) => {
     calls.push({url, ...input});
     const custom = await options.handle?.(url, input);
     if (custom) return custom;
@@ -94,6 +94,95 @@ test('fresh reader restarts reuse durable DAV bodies for either transport, inclu
     assert.equal((await second.client.readDav('calendar', [calendar])).records[0].title, 'future');
     assert.deepEqual(second.calls.map(call => call.method), ['PROPFIND']);
   }
+});
+
+test('two direct batches can read concurrently without increasing the four-member REPORT limit', async () => {
+  const resources = Array.from({length:8}, (_, i) => ({name:`${i}.ics`,body:ics(String(i))}));
+  const batches = [];
+  let release;
+  const wait = new Promise(resolve => {release = resolve;});
+  const f = fixture(resources, undefined, {mode:'report',davConcurrentReads:2,handle:async (url,input) => {
+    if (input.method !== 'REPORT') return;
+    batches.push(resources.filter(resource => input.body.includes(new URL(ROOT+resource.name).pathname)).map(resource=>resource.name));
+    await wait;
+  }});
+  const reading = f.read();
+  try {
+    for (let attempt=0; attempt<20 && batches.length<2; attempt++) await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual(batches,[['0.ics','1.ics','2.ics','3.ics'],['4.ics','5.ics','6.ics','7.ics']]);
+  } finally { release(); }
+  assert.equal((await reading).records.length,8);
+});
+
+test('a completed collection keeps its validated checkpoint when a later collection is interrupted', async () => {
+  const roots = [ROOT,new URL('../larger/', ROOT).href];
+  const calendars = roots.map((href,index) => ({...calendar,href,token:{kind:'sync-token',value:`${SERVER}/fixture-token/${index}`}}));
+  const memberNames = ['0.ics','1.ics','2.ics','3.ics'];
+  let interrupted = false, shouldInterrupt = true;
+  const f = fixture([], undefined, {mode:'report',handle:async (url,input) => {
+    const listing = memberNames.map(name=>row(`${url}${name}`,'<d:getetag>&quot;v1&quot;</d:getetag>')).join('');
+    if (input.method==='PROPFIND') return reply(wrap(row(url,'<d:resourcetype><d:collection/></d:resourcetype>')+listing),207);
+    assert.equal(input.method,'REPORT');
+    if (url===roots[1] && shouldInterrupt) interrupted = true;
+    const rows = memberNames.map(name=>row(`${url}${name}`,`<d:getetag>&quot;v1&quot;</d:getetag><calendar-data xmlns="urn:ietf:params:xml:ns:caldav">${xml(ics(`${roots.indexOf(url)}-${name}`))}</calendar-data>`)).join('');
+    return reply(wrap(rows),207);
+  }});
+  const context = {selected:['tasks'],isActive:()=>!interrupted,checkActive:()=>{if(interrupted)throw Object.assign(new Error('Interrupted fixture'),{code:'TIMEOUT'});}};
+  await assert.rejects(f.client.readDav('tasks',calendars,context), {code:'TIMEOUT'});
+  assert.deepEqual(f.client.davCheckpoint().collections.map(collection=>collection.href), [roots[0]]);
+  shouldInterrupt=false;interrupted=false;f.calls.length=0;
+  const complete = await f.client.readDav('tasks',calendars,{selected:['tasks'],isActive:()=>true,checkActive:()=>{}});
+  assert.equal(complete.records.length,8);
+  assert.ok(!f.calls.some(call=>call.url===roots[0]),'continuation reuses the validated complete collection');
+});
+
+test('cold direct reads batch across bridge delays and publish confirmed rows before the full archive finishes', async () => {
+  const calendars = Array.from({length: 14}, (_, index) => ({...calendar, href: `${ROOT}../source-${index}/`}));
+  for (const collection of calendars) collection.href = new URL(collection.href).href;
+  const files = new Map(calendars.map((collection, index) => [collection.href,
+    Array.from({length: 4}, (_, member) => ({href: `${collection.href}${member}.ics`, body: ics(`${index}-${member}`)})),
+  ]));
+  const cache = cachePort(), reports = [], publications = [], completed = [];
+  cache.get = async () => { await new Promise(resolve => setImmediate(resolve)); return null; };
+  let unpause;
+  const pause = new Promise(resolve => {unpause = resolve;});
+  const {client} = fixture([], cache, {mode:'report', handle: async (url, input) => {
+    const members = files.get(url);
+    assert.ok(members);
+    const properties = file => row(file.href, '<d:getetag>&quot;v1&quot;</d:getetag>');
+    if (input.method === 'PROPFIND') return reply(wrap(row(url, '<d:resourcetype><d:collection/></d:resourcetype>') + members.map(properties).join('')), 207);
+    assert.equal(input.method, 'REPORT');
+    const requested = members.filter(file => input.body.includes(new URL(file.href).pathname));
+    assert.equal(requested.length, 4);
+    reports.push(requested.length);
+    if (reports.length === 2) await pause;
+    return reply(wrap(requested.map(file => row(file.href, `<d:getetag>&quot;v1&quot;</d:getetag><calendar-data xmlns="urn:ietf:params:xml:ns:caldav">${xml(file.body)}</calendar-data>`)).join('')), 207);
+  }});
+  client.discovered = true;
+  client.refreshCapabilities = async () => false;
+  client.discoverCalendars = async () => calendars;
+  let firstPublication;
+  const visible = new Promise(resolve => {firstPublication = resolve;});
+  const reading = client.readAll({sources: ['tasks'], onSource: value => completed.push(value), onDavProgress: value => {
+    publications.push(value);
+    firstPublication(value);
+  }});
+  const first = await Promise.race([visible, reading.then(() => assert.fail('The full scan settled before its first publication'))]);
+  try {
+    assert.equal(first.records.length, 4);
+    assert.deepEqual(first.statuses.map(({source, state, lastSyncedAt}) => [source,state,lastSyncedAt]), [['tasks','unavailable',undefined]]);
+    assert.equal(first.downloaded, 4);
+    assert.equal(completed.length, 0);
+    assert.equal(cache.entries.size, 4);
+  } finally {unpause();}
+  const result = await reading;
+  assert.equal(reports.length, 14, '56 resources need just 14 multigets');
+  assert.equal(result.records.length, 56);
+  const publishedIds = publications.flatMap(value => value.records.map(record => record.id));
+  assert.equal(new Set(publishedIds).size, 56, 'Publications contain every confirmed row exactly once');
+  assert.equal(publishedIds.length, 56);
+  assert.equal(result.statuses[0].state, 'connected');
+  assert.ok(result.statuses[0].lastSyncedAt);
 });
 
 test('fresh inventory downloads only changed/new documents and removes deleted ones', async () => {

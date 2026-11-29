@@ -74,6 +74,23 @@ try{
   assert.equal(await active(pageName[0].toUpperCase()+pageName.slice(1)),'true');await noPseudoSpace()
  }
  assert.equal(await search.inputValue(),'ordinary saved query')
+ const itemRoutes=[
+  {page:'calendar',kind:'event',source:'calendar-work',id:'event-other',title:'Another client meeting',target:'.calendar-event'},
+  {page:'overview',kind:'event',source:'calendar-work',id:'event-review',title:'Client review',target:'.calendar-event'},
+  {page:'timeline',kind:'task',source:'tasks-work',id:'task-today',title:'Prepare review notes',target:'.timeline-row-label'},
+  {page:'board',kind:'card',source:'deck-work',id:'card-mine',title:'Edit the opening sequence',target:'.board-card'},
+ ]
+ const routeWrites=await preferenceCount()
+ for(const route of itemRoutes){
+  await launch({action:'item',recordId:route.id},{page:route.page,scopeId:'space-work',kinds:[route.kind],collectionIds:[route.source],query:''})
+  assert.equal(await active(route.page[0].toUpperCase()+route.page.slice(1)),'true')
+  assert.equal(await page.locator('.topbar-scope').textContent(),'Freelance')
+  await page.locator('.inspector').getByRole('heading',{name:route.title,exact:true,level:2}).waitFor()
+  await page.locator(`${route.target}[data-record-id="${route.id}"].selected`).waitFor()
+  if(route.page==='calendar')assert.equal(await page.getByLabel('Choose calendar date',{exact:true}).inputValue(),new Date(initial.records.find(record=>record.id===route.id).start).toLocaleDateString('sv-SE'))
+  await noPseudoSpace()
+ }
+ assert.equal(await preferenceCount(),routeWrites)
  await launch({action:'create',kind:'task'},{query:'',creationDefaults:{task:{collectionId:'tasks-work'}}})
  await page.locator('.create-item-form').waitFor()
  assert.equal(await page.getByLabel('Item type',{exact:true}).inputValue(),'task')
@@ -139,7 +156,7 @@ try{
  const saved=await page.evaluate(key=>JSON.parse(localStorage.getItem(key)),key)
  assert.equal(saved.scopes.all.pages.list.query,'ordinary saved query');assert.equal(saved.scopes['space-work'].pages.list.query,'space-specific query')
  assert.deepEqual(errors,[])
- console.log(JSON.stringify({result:'PASS',checks:['normal routes for all five pages','independent real Space/page filters','no pseudo-Space','hidden exact item and persistent selection','source-scoped creation','dirty launch deferral','interrupted asynchronous claim preserves draft','composer cleanup on cancel/success','readonly creation waits for access','normal date navigation','denial adoption','no semantic filter or organization imports']}))
+ console.log(JSON.stringify({result:'PASS',checks:['normal routes for all five pages','independent real Space/page filters','no pseudo-Space','exact item selection in real Space on every page','hidden exact item and persistent selection','source-scoped creation','dirty launch deferral','interrupted asynchronous claim preserves draft','composer cleanup on cancel/success','readonly creation waits for access','normal date navigation','denial adoption','no semantic filter or organization imports']}))
 }catch(reason){
  const page=browser?.contexts()[0]?.pages()[0]
  if(page)console.error(JSON.stringify({fixtureFailure:await page.locator('body').innerText().then(text=>text.slice(-1800)),state:await page.evaluate(()=>{const s=window.__widgetVm?.$?.setupState;return s?{blocked:s.widgetNavigationBlocked,claims:window.__widgetClaims,modal:s.modal,scope:s.settings?.scopeId,view:s.settings?.view,readonly:s.state?.collections?.filter(row=>row.source==='tasks').map(row=>row.readonly)}:null}),errors}))

@@ -27,6 +27,27 @@ export function relationPickerEligibility(record, target, mode, direction, relat
   return createRelationPickerIndex(records,relations).eligibility(record,target,mode,direction)
 }
 
+/** Validate staged links against the latest scope and graph using the acknowledged item. */
+export function planCreationDependencies({record,records,candidateIds,links,relations,deckAvailable}) {
+  const candidates=new Set(candidateIds), all=records.some(item=>item.id===record.id)?records:[record,...records];
+  const accepted=[], rejected=[], edges=[...relations];
+  let index=createRelationPickerIndex(all,edges);
+  for (const {targetId,direction} of links) {
+    const check=candidates.has(targetId) && ['incoming','outgoing'].includes(direction)
+      ? index.eligibility(record,index.byId.get(targetId),'dependency',direction,{deckAvailable})
+      : {ok:false,message:'Choose work from this Space’s sources.'};
+    if (!check.ok) {
+      rejected.push({targetId,direction,message:check.message});
+      continue;
+    }
+    const intent=relationPickerIntent(record.id,targetId,'dependency',direction);
+    accepted.push(intent);
+    edges.push(intent);
+    index=createRelationPickerIndex(all,edges);
+  }
+  return {accepted,rejected};
+}
+
 export function createRelationPickerIndex(records,relations){
   const index=createRelationIndex(relations,records)
   return {byId:index.byId,eligibility(record,target,mode,direction,options){

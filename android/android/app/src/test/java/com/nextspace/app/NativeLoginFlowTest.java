@@ -87,7 +87,10 @@ public class NativeLoginFlowTest {
     }
     @Test public void unavailableVaultFailsBeforeCreatingRemoteFlow() {
         Storage store = new Storage(); store.available = false; Network network = new Network(); NativeLoginFlow flow = flow(network, store, new AtomicLong());
-        assertThrows(Exception.class, () -> flow.begin(SERVER)); assertEquals(0, network.requests);
+        NativeLoginFlow.Failure failure = assertThrows(NativeLoginFlow.Failure.class, () -> flow.begin(SERVER));
+        assertEquals("STORAGE", failure.code);
+        assertTrue(failure.getMessage().contains("previous connection is preserved"));
+        assertEquals(0, network.requests);
     }
     @Test public void unsafeReturnedEndpointsAndDifferentInstallationAreRejected() throws Exception {
         Storage store = new Storage(); Network network = new Network(); network.begin = BEGIN.replace(SERVER + "/poll", "https://evil.example/poll");
@@ -96,18 +99,66 @@ public class NativeLoginFlowTest {
         assertEquals("SECURITY", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code); assertNull(store.credential);
     }
     @Test public void failedIdentityOrStoragePreservesPriorSelection() throws Exception {
-        Storage store = new Storage(); store.account = new NativeLoginFlow.Account("old", SERVER, "old"); Network network = new Network(); network.user = "{}";
-        NativeLoginFlow flow = flow(network, store, new AtomicLong()); flow.begin(SERVER); assertThrows(Exception.class, () -> flow.poll("flow-1"));
+        Storage store = new Storage(); store.account = new NativeLoginFlow.Account("old", SERVER, "old"); Network network = new Network();
+        network.user = USER.replace("200", "{}");
+        NativeLoginFlow flow = flow(network, store, new AtomicLong()); flow.begin(SERVER);
+        assertEquals("FORMAT", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code);
+        assertEquals("CANCELLED", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code);
         assertEquals("old", store.account.name()); network.user = USER; store.failCommit = true;
-        assertThrows(Exception.class, () -> flow.poll("flow-1")); assertEquals("old", store.account.name());
+        flow.begin(SERVER);
+        assertEquals("STORAGE", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code);
+        assertEquals("old", store.account.name());
+        assertNull(store.credential);
     }
     @Test public void retriesCanonicalLookupWithoutConsumingSingleUsePollAgain() throws Exception {
-        Storage store = new Storage(); Network network = new Network(); network.user = "{}";
+        Storage store = new Storage(); Network network = new Network() {
+            @Override public NativeLoginFlow.Reply request(String base, String target, String method, String body, NativeLoginFlow.Credential credential) throws Exception {
+                NativeLoginFlow.Reply reply = super.request(base, target, method, body, credential);
+                if (target.contains("/cloud/user") && requests == 3) throw new java.io.IOException("fixture network exception detail");
+                return reply;
+            }
+        };
         NativeLoginFlow flow = flow(network, store, new AtomicLong()); flow.begin(SERVER);
-        assertThrows(Exception.class, () -> flow.poll("flow-1")); assertEquals(3, network.requests);
-        network.user = USER; network.pollStatus = 404;
+        NativeLoginFlow.Failure failure = assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1"));
+        assertEquals("NETWORK", failure.code);
+        assertTrue(failure.getMessage().contains("direct connection"));
+        assertFalse(failure.getMessage().contains("fixture network exception detail"));
+        assertEquals(3, network.requests);
+        assertNull(store.credential);
+        network.pollStatus = 404;
         assertFalse(flow.poll("flow-1").pending()); assertEquals(4, network.requests);
         assertEquals("canonical", store.account.username());
+    }
+    @Test public void transientPollTimeoutCanCheckTheSameAttemptAndThenCommit() throws Exception {
+        Storage store = new Storage(); Network network = new Network() {
+            @Override public NativeLoginFlow.Reply request(String base, String target, String method, String body, NativeLoginFlow.Credential credential) throws Exception {
+                NativeLoginFlow.Reply reply = super.request(base, target, method, body, credential);
+                if (target.endsWith("/poll") && requests == 2) throw new java.net.SocketTimeoutException("fixture timeout");
+                return reply;
+            }
+        };
+        NativeLoginFlow flow = flow(network, store, new AtomicLong()); flow.begin(SERVER);
+        assertEquals("TIMEOUT", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code);
+        assertNull(store.credential);
+        assertFalse(flow.poll("flow-1").pending());
+        assertEquals(4, network.requests);
+    }
+    @Test public void interruptionAfterSuccessfulPollRetainsCredentialForNextCheck() throws Exception {
+        Storage store = new Storage(); Network network = new Network() {
+            @Override public NativeLoginFlow.Reply request(String base, String target, String method, String body, NativeLoginFlow.Credential credential) throws Exception {
+                NativeLoginFlow.Reply reply = super.request(base, target, method, body, credential);
+                if (target.endsWith("/poll")) Thread.currentThread().interrupt();
+                return reply;
+            }
+        };
+        NativeLoginFlow flow = flow(network, store, new AtomicLong()); flow.begin(SERVER);
+        try { assertEquals("CANCELLED", assertThrows(NativeLoginFlow.Failure.class, () -> flow.poll("flow-1")).code); }
+        finally { Thread.interrupted(); }
+        assertNull(store.credential);
+        assertEquals(2, network.requests);
+        network.pollStatus = 404;
+        assertFalse(flow.poll("flow-1").pending());
+        assertEquals(3, network.requests);
     }
     @Test public void malformedSuccessfulPollTerminatesRatherThanPollingConsumedToken() throws Exception {
         Storage store = new Storage(); Network network = new Network(); network.complete = "{}";

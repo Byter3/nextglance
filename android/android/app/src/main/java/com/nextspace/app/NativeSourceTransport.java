@@ -14,7 +14,9 @@ import com.nextcloud.android.sso.exceptions.NextcloudApiNotRespondingException;
 import com.nextcloud.android.sso.exceptions.NextcloudHttpRequestFailedException;
 import com.nextcloud.android.sso.model.SingleSignOnAccount;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
 import java.net.URI;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -52,11 +54,14 @@ final class NativeSourceTransport implements AutoCloseable {
         preferences = this.context.getSharedPreferences("nextspace-account-selection", Context.MODE_PRIVATE);
     }
     Reply request(String target, String method, Map<String, List<String>> headers, String body, int max, long deadline) throws Exception {
+        return request(target, method, headers, body, max, deadline, false);
+    }
+    Reply request(String target, String method, Map<String, List<String>> headers, String body, int max, long deadline, boolean bulkRead) throws Exception {
         if (max < 1 || max > NativeSyncPolicy.RESPONSE_BYTES) throw NativeSyncPolicy.failure("VALIDATION", "Invalid response size limit.");
         check();
         String transport = selectedTransport();
         NativeRequestCancellation cancellation = new NativeRequestCancellation(); requests.add(cancellation);
-        try { return run(transport, () -> perform(transport, target, method, headers, body, null, max, cancellation), cancellation, deadline); }
+        try { return run(transport, () -> perform(transport, target, method, headers, body, null, max, cancellation), cancellation, deadline, bulkRead); }
         catch (NativeLoginFlow.Failure known) { throw known; }
         catch (Exception error) {
             String name = error.getClass().getSimpleName();
@@ -66,23 +71,30 @@ final class NativeSourceTransport implements AutoCloseable {
             throw error;
         } finally { requests.remove(cancellation); }
     }
-    Reply upload(String board,String stack,String card,String name,InputStream file,long size,long deadline)throws Exception{
+    String upload(String board,String stack,String card,String name,InputStream file,long size,long deadline)throws Exception{
         for(String id:List.of(board,stack,card))if(!id.matches("[1-9]\\d{0,15}")||Double.parseDouble(id)>9007199254740991d)throw NativeSyncPolicy.failure("VALIDATION","Choose a valid Deck card.");
         String target=account.serverUrl()+"/index.php/apps/deck/api/v1.1/boards/"+board+"/stacks/"+stack+"/cards/"+card+"/attachments",boundary="NextGlance-"+java.util.UUID.randomUUID();
         String transport = selectedTransport();
         NativeRequestCancellation cancellation=new NativeRequestCancellation();requests.add(cancellation);
-        try(InputStream input=NativeMultipart.stream(name,file,size,boundary)){
-            Reply result=run(transport,()->perform(transport,target,"POST",Map.of("Content-Type",List.of("multipart/form-data; boundary="+boundary)),null,input,1024*1024,cancellation),cancellation,deadline);
-            if(result.status()<200||result.status()>=300)throw NativeSyncPolicy.failure(result.status()==401?"AUTH":result.status()==403?"PERMISSION":"NEXTCLOUD","Nextcloud did not accept the attachment.");return result;
+        try(NativeMultipart.Payload upload=NativeMultipart.encode(name,file,size,boundary)){
+            Reply result=run(transport,()->perform(transport,target,"POST",Map.of("Content-Type",List.of("multipart/form-data; boundary="+boundary)),null,upload,1024*1024,cancellation),cancellation,deadline,false);
+            if(result.status()<200||result.status()>=300)throw NativeSyncPolicy.failure(result.status()==401?"AUTH":result.status()==403?"PERMISSION":"NEXTCLOUD","Nextcloud did not accept the attachment.");
+            try {
+                var attachment = new org.json.JSONObject(new String(result.body(), StandardCharsets.UTF_8));
+                String id = attachment.optString("id");
+                if (id.matches("[1-9]\\d{0,15}") && Long.parseLong(id) <= 9007199254740991L && card.equals(attachment.optString("cardId")) && "file".equals(attachment.optString("type")) && attachment.optLong("deletedAt", 0) == 0) return id;
+            } catch (org.json.JSONException ignored) { /* An accepted POST can have an unrecognized response. */ }
+            throw NativeSyncPolicy.failure("UNAVAILABLE", "Deck did not confirm the uploaded file. Refresh attachments before choosing the file again.");
         }finally{requests.remove(cancellation);}
     }
     private String selectedTransport() { return preferences.getString("transport", "sso"); }
-    private <T> T run(String transport, Callable<T> work, NativeRequestCancellation cancellation, long deadline) throws Exception {
-        return "direct".equals(transport) ? NativeDeadline.run(lane, work, cancellation::cancel, deadline)
-                : NativeDeadline.runFiles(work, cancellation::cancel, deadline);
+    private <T> T run(String transport, Callable<T> work, NativeRequestCancellation cancellation, long deadline, boolean bulkRead) throws Exception {
+        if (!"direct".equals(transport)) return NativeDeadline.runFiles(work, cancellation::cancel, deadline);
+        if (bulkRead && lane == NativeDeadline.Lane.FOREGROUND) return NativeDeadline.runForegroundBulkRead(work, cancellation::cancel, deadline);
+        return NativeDeadline.run(lane, work, cancellation::cancel, deadline);
     }
     private void check() throws Exception { guard.check(); if (closed.get() || Thread.currentThread().isInterrupted()) throw NativeSyncPolicy.failure("CANCELLED", "The source request was cancelled."); }
-    private Reply perform(String transport, String target, String method, Map<String, List<String>> headers, String body, InputStream upload, int max, NativeRequestCancellation cancellation) throws Exception {
+    private Reply perform(String transport, String target, String method, Map<String, List<String>> headers, String body, NativeMultipart.Payload upload, int max, NativeRequestCancellation cancellation) throws Exception {
         check(); cancellation.check();
         if (!transport.equals(selectedTransport())) throw NativeSyncPolicy.failure("CANCELLED", "The selected connection method changed.");
         if(upload==null)NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), target, method, headers, body);
@@ -90,12 +102,22 @@ final class NativeSourceTransport implements AutoCloseable {
         if ("direct".equals(transport)) {
             NativeLoginFlow.Credential credential = new NativeCredentialStore(preferences).read(); check();
             if (!credential.account().equals(account)) throw NativeSyncPolicy.failure("CANCELLED", "The selected account changed.");
-            NativeHttp.Response response = upload==null?http.request(account.serverUrl(), target, method, headers, body, credential, max, cancellation):http.upload(account.serverUrl(),target,headers,upload,credential,max,cancellation); check(); cancellation.check();
+            NativeHttp.Response response;
+            try {
+                response = upload == null
+                        ? http.request(account.serverUrl(), target, method, headers, body, credential, max, cancellation)
+                        : http.upload(account.serverUrl(), target, headers, upload, credential, max, cancellation);
+            } catch (IOException failure) {
+                check(); cancellation.check();
+                if (failure instanceof InterruptedIOException) throw NativeSyncPolicy.failure("TIMEOUT", "The direct Nextcloud request timed out.");
+                throw NativeSyncPolicy.failure("NETWORK", "The direct connection could not reach Nextcloud. Check connectivity and retry.");
+            }
+            check(); cancellation.check();
             return new Reply(response.status(), "native-http", response.headers(), response.body());
         }
         filesRequestRunning.set(true);
         try {
-            return performFiles(target, method, headers, body, upload, max, cancellation);
+            return performFiles(target, method, headers, body, upload == null ? null : upload.stream(), max, cancellation);
         } catch (RemoteException | NextcloudApiNotRespondingException unavailable) {
             check(); cancellation.check();
             closeFilesConnection();

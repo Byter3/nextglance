@@ -21,7 +21,7 @@ pnpm --filter @nextspace/nextcloud build
 pnpm --filter @nextspace/nextcloud package
 ```
 
-Output: `web/release/NextGlance-0.6.31-Nextcloud.tar.gz` and its `.sha256` file. The archive contains a single `nextglance/` directory, compiled assets, PHP files, license and matching source archive. The package command consumes existing assets; it does not compile them. Use the version printed by the command if it changes.
+The package produces `web/release/NextGlance-0.6.42-Nextcloud.tar.gz` and its `.sha256` file. The archive contains a single `nextglance/` directory, compiled assets, PHP files, license and matching source archive. The package command uses the compiled assets. Use the version printed by the command if it changes.
 
 ## 2. Install on the server
 
@@ -31,11 +31,11 @@ Copy the archive and checksum to the server, for example with SCP, SFTP or your 
 
 ```bash
 cd /tmp
-sha256sum -c NextGlance-0.6.31-Nextcloud.tar.gz.sha256
-tar -tzf NextGlance-0.6.31-Nextcloud.tar.gz
+sha256sum -c NextGlance-0.6.42-Nextcloud.tar.gz.sha256
+tar -tzf NextGlance-0.6.42-Nextcloud.tar.gz
 # Check that every entry is under nextglance/ before extracting.
 sudo mkdir -p /var/www/nextcloud/custom_apps
-sudo tar -xzf NextGlance-0.6.31-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo tar -xzf NextGlance-0.6.42-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
 sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
 ```
@@ -49,6 +49,8 @@ Sign in normally, refresh Nextcloud and choose **NextGlance** in its app navigat
 - Native header/theme stay intact; Overview, Calendar, Timeline, Board and List open.
 - Expected sources and Spaces load. Planner metadata remains in `/Workspace/Nextspace/`; no account data is copied from another client.
 - On disposable test items, try a supported edit and verify it in the native Nextcloud app. Then verify a Space/group change in another current NextGlance client.
+- Create a test task with a dependency from the current Space. Check the link in the new task’s inspector and try assigning a tag name already loaded from another task list.
+- Create a weekly Free event in a test calendar. Open a later occurrence, edit the series and check the updated occurrences in Nextcloud Calendar.
 - Loss of connection disables writes and shows a warning. Logout/session expiry hides private content and requires Nextcloud sign-in again.
 - **Source code** in settings downloads the matching source archive. If the server blocks `.tar.gz` static downloads, allow that specific app source path through its normal static-file configuration.
 

@@ -66,3 +66,7 @@ export function deckAttachmentOperation(record,collections=[],operation='attachD
   const collection=collections.find(item=>item.id===record.collectionId&&item.source==='deck')
   return collection&&!collection.readonly?operation:null
 }
+
+export function attachmentRemovalPending(pending, account, cardId) {
+  return pending.some(removal => removal.account === account && removal.cardId === cardId)
+}

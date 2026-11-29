@@ -1,9 +1,21 @@
 import ICAL from 'ical.js';
 import {eventMailbox, eventSchedulingAccess, validateEventInvitees} from '@nextspace/core/event-scheduling.mjs';
+import {EVENT_REPEATS} from '@nextspace/core/event-details.mjs';
 
 export function eventStructureReason(calendar, event, occurrenceId) {
-  if (occurrenceId || ['rrule','rdate','exdate','recurrence-id'].some(key=>event?.hasProperty(key))) return 'recurring';
+  if (occurrenceId || ['rrule','rdate','exdate','exrule','recurrence-id'].some(key=>event?.hasProperty(key))) return 'recurring';
   if (calendar.name !== 'vcalendar' || calendar.hasProperty('method') || calendar.getAllSubcomponents('vevent').length !== 1 || calendar.getAllSubcomponents().some(item=>!['vevent','vtimezone'].includes(item.name)) || event?.getAllProperties('uid').length !== 1) return 'mixed-resource';
+}
+
+export function simpleEventRepeat(calendar, event) {
+  if (!event || calendar.name !== 'vcalendar' || calendar.hasProperty('method') ||
+      calendar.getAllSubcomponents('vevent').length !== 1 ||
+      calendar.getAllSubcomponents().some(item => !['vevent','vtimezone'].includes(item.name)) ||
+      event.getAllProperties('uid').length !== 1 || event.getAllProperties('rrule').length !== 1 ||
+      ['rdate','exdate','exrule','recurrence-id','organizer','attendee'].some(name => event.hasProperty(name))) return;
+  const rule=event.getFirstPropertyValue('rrule')?.toJSON();
+  const repeat=rule?.freq?.toLowerCase();
+  if (rule && Object.keys(rule).length === 1 && repeat !== 'none' && EVENT_REPEATS.includes(repeat)) return repeat;
 }
 function participant(property) {
   const uri=String(property.getFirstValue() || ''), name=property.getParameter('cn');
@@ -29,7 +41,9 @@ export function applyEventAuthority(record,collection) {
   const role=!previous.organizer&&!previous.attendees.length?'none':previous.organizer&&identities.has(eventMailbox(previous.organizer.uri))?'organizer':own.length===1?'attendee':'unknown';
   const {ownAttendeeUri:_old,...rest}=previous;
   const scheduling={...rest,role,...(own.length===1?{ownAttendeeUri:own[0].uri}:{})};
-  const eventAccess=eventSchedulingAccess({scheduling, structuralReason:record.remote?.eventStructure,invalid:record.remote?.invalidScheduling,readonly:collection.readonly,etag:record.etag,authority});
+  const series=record.eventSeries && record.remote?.eventStructure==='recurring' && role==='none';
+  const access=eventSchedulingAccess({scheduling, structuralReason:series?undefined:record.remote?.eventStructure,invalid:record.remote?.invalidScheduling,readonly:collection.readonly,etag:record.etag,authority});
+  const eventAccess=series?{...access,editAttendees:false,respond:false,delete:false}:access;
   return {...record,eventScheduling:scheduling,eventAccess};
 }
 export function replaceEventAttendees(event,input,authority) {

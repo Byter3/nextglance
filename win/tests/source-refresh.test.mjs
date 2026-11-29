@@ -13,12 +13,13 @@ function fixture(){
   return {options,verified,cache:()=>cache}
 }
 test('history refresh changes only Calendar and persists private checkpoint without resetting unrelated successes',async()=>{
-  const {options,verified,cache}=fixture();let input,flush=0
+  const {options,verified,cache}=fixture();let input,flush=0,commitOptions
   const read=options.client.readAll;options.client.readAll=async value=>{input=value;return read()};options.resourceCache={flush:async()=>{flush++}}
+  const update=options.store.updateCache;options.store.updateCache=(work,settings)=>{commitOptions=settings;return update(work)}
   assert.equal(await refreshNativeSources(options),true)
   assert.equal(input.calendarHistoryDays,null);assert.deepEqual(input.sources,['calendar']);assert.equal(input.isActive(),true)
   assert.equal(cache().records.some(item=>item.id==='task'),true);assert.equal(cache().statuses.length,5);assert.equal(cache().statuses[0].lastSyncedAt,'2026-11-23T08:00:00Z');assert.deepEqual(cache().davCheckpoint,{current:true})
-  assert.deepEqual(verified,[{successful:['calendar'],selected:['calendar']}]);assert.equal(flush,1)
+  assert.deepEqual(verified,[{successful:['calendar'],selected:['calendar']}]);assert.equal(flush,1);assert.equal(commitOptions.returnSnapshot,false)
 })
 test('obsolete slow history result cannot publish after a newer persisted choice',async()=>{
   const {options,cache,verified}=fixture(),started=deferred(),release=deferred();let input
@@ -35,6 +36,14 @@ test('acknowledged edits and deletions during slow reproject win over its older 
   await options.store.updateCache(value=>({...value,records:[record('created'),record('task','tasks','Edited task')]}))
   release.resolve({records:[record('event'),record('stale-task','tasks')],collections:[],statuses:[{source:'calendar',state:'connected'}]})
   await reading;assert.deepEqual(cache().records.map(item=>item.id).sort(),['created','task']);assert.equal(cache().records.find(item=>item.id==='task').title,'Edited task')
+})
+test('refresh does not mistake reordered JSON properties for a concurrent local edit',async()=>{
+  const {options,cache}=fixture(),started=deferred(),release=deferred()
+  options.client.readAll=async()=>{started.resolve();return release.promise}
+  const reading=refreshNativeSources(options);await started.promise
+  await options.store.updateCache(value=>({...value,records:value.records.map(item=>Object.fromEntries(Object.entries(item).reverse()))}))
+  release.resolve({records:[record('event','calendar','Source updated')],collections:[{id:'calendar',source:'calendar'}],statuses:[{source:'calendar',state:'connected'}]})
+  await reading;assert.equal(cache().records.find(item=>item.id==='event').title,'Source updated')
 })
 test('failed projections retain saved data and prior success time while removing write verification',async()=>{
   const {options,cache,verified}=fixture();options.client.readAll=async()=>{throw Object.assign(Error('network'),{code:'NETWORK'})}

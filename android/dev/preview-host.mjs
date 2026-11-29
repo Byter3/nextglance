@@ -191,7 +191,15 @@ export function createPreviewHost({fetch: fetcher = globalThis.fetch, now = Date
       if(!file||typeof file.arrayBuffer!=='function'||file.size>20*1024*1024||!file.name||file.name.length>255||/[\\/\u0000-\u001f\u007f]/.test(file.name))throw failure('LIMIT','Choose a file up to 20 MiB with a valid name.')
       for(const key of ['boardId','stackId','cardId'])if(!/^[1-9]\d*$/.test(input[key])||!Number.isSafeInteger(Number(input[key])))throw failure('VALIDATION','Choose a valid Deck card.')
       const form=new FormData();form.append('type','file');form.append('data',file.name);form.append('file',file,file.name)
-      const pending=(async()=>{const response=await read(`${selected.account.serverUrl}/index.php/apps/deck/api/v1.1/boards/${input.boardId}/stacks/${input.stackId}/cards/${input.cardId}/attachments`,{method:'POST',headers:{Authorization:selected.authorization,'OCS-APIRequest':'true'},body:form},1024*1024);if(response.status<200||response.status>=300)throw failure(response.status===401?'AUTH':response.status===403?'PERMISSION':'NEXTCLOUD','Nextcloud did not accept the attachment.');return {uploaded:true}})()
+      const pending=(async()=>{
+        const response=await read(`${selected.account.serverUrl}/index.php/apps/deck/api/v1.1/boards/${input.boardId}/stacks/${input.stackId}/cards/${input.cardId}/attachments`,{method:'POST',headers:{Authorization:selected.authorization,'OCS-APIRequest':'true'},body:form},1024*1024)
+        if(response.status<200||response.status>=300)throw failure(response.status===401?'AUTH':response.status===403?'PERMISSION':'NEXTCLOUD','Nextcloud did not accept the attachment.')
+        let attachment
+        try{attachment=JSON.parse(response.bytes.toString('utf8'))}catch{}
+        if(attachment?.type!=='file'||String(attachment.cardId)!==String(input.cardId)||!Number.isSafeInteger(Number(attachment.id))||Number(attachment.id)<1||attachment.deletedAt)
+          throw failure('UNAVAILABLE','Deck did not confirm the uploaded file. Refresh attachments before choosing the file again.')
+        return {uploaded:true,attachmentId:String(attachment.id)}
+      })()
       requests.add(pending);try{return await pending}finally{requests.delete(pending)}
     },
     async command(method, args = {}) {

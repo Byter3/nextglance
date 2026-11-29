@@ -239,7 +239,7 @@ export class WorkspaceStore {
       return { workspace: clone(next.workspace), revision: next.revision, storage: this.storage() }
     })
   }
-  updateCache(cache, { purgeBackup = false } = {}) {
+  updateCache(cache, { purgeBackup = false, returnSnapshot = true } = {}) {
     return this.exclusive(async () => {
       const next = this.snapshot()
       // next is already detached from the committed envelope. Do not copy all
@@ -269,17 +269,17 @@ export class WorkspaceStore {
       // A normal backup retains the former cache. After confirmed permission
       // revocation, replace that backup too so recovery cannot expose old content.
       if (purgeBackup) await atomicWriteJson(`${this.path}.bak`, next, { backup: false })
-      return this.snapshot()
+      return returnSnapshot ? this.snapshot() : undefined
     })
   }
-  syncWith(client) {
+  syncWith(client, { returnSnapshot = true } = {}) {
     // Network work must not hold the local persistence lock. Only snapshot and
     // final reconciliation run on that lock; cloud cycles still serialize.
-    const operation = this.syncQueue.then(() => this.syncSnapshotWith(client))
+    const operation = this.syncQueue.then(() => this.syncSnapshotWith(client, {returnSnapshot}))
     this.syncQueue = operation.catch(() => {})
     return operation
   }
-  async syncSnapshotWith(client) {
+  async syncSnapshotWith(client, { returnSnapshot = true } = {}) {
       if (['local', 'demo'].includes(this.scope)) throw new Error('Connect Nextcloud to sync this planner.')
       const next = await this.exclusive(() => this.snapshot())
       const startedWorkspace = clone(next.workspace)
@@ -295,7 +295,7 @@ export class WorkspaceStore {
           latest.sync.status = status; latest.sync.message = message
           if (remote) latest.sync.conflictWorkspace = clone(remote)
           if (paths) latest.sync.conflictPaths = paths
-          return this.commit(latest)
+          return this.commit(latest, {returnSnapshot})
         })
       }
       try {
@@ -361,7 +361,7 @@ export class WorkspaceStore {
               latest.sync.message = 'Planner changes made during sync overlap with incoming changes. Both copies are preserved; review them before retrying.'
               latest.sync.conflictWorkspace = clone(published)
               latest.sync.conflictPaths = merged.conflicts.length ? merged.conflicts : ['combined-settings']
-              return this.commit(latest)
+              return this.commit(latest, {returnSnapshot})
             }
             const final = projectNativeIdentities(workspace, latest.cache.records)
             latest.workspace = validateWorkspace(final.workspace); latest.cache.records = final.records
@@ -370,7 +370,7 @@ export class WorkspaceStore {
             latest.sync = { ...latest.sync, baseHash: workspaceHash(published), baseWorkspace: clone(published), etag: etag || null, status: pending ? 'pending' : 'synced', message: pending ? 'Newer local changes are saved. Waiting for the next background sync.' : 'Planner customizations synced to Nextcloud Files. Native items stay in their source apps.', lastSyncedAt: new Date().toISOString() }
             if(folderCapable){latest.sync.folder=transport.checkpointValue();if(!pending)latest.sync.message='Planner files synced to Workspace/Nextspace in Nextcloud Files. Only changed links and settings are uploaded.'}
             delete latest.sync.conflictWorkspace; delete latest.sync.conflictPaths
-            return this.commit(latest)
+            return this.commit(latest, {returnSnapshot})
           })
         }
       } catch (error) {

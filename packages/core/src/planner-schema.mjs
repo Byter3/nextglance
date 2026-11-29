@@ -2,7 +2,7 @@ import { createPlannerWorkspace, plannerSettings, localDay } from './planner.mjs
 import { parseStatusSourceKey } from './status-mapping.mjs'
 import {safeArrangementId,validBoardOrderKey} from './planning-order.mjs'
 import {organizationTagKey} from './organization-tags.mjs'
-import {validateCardTaskReceipts} from './card-tasks.mjs'
+import {validateCardTaskCategories,validateCardTaskReceipts} from './card-tasks.mjs'
 
 const MAX_WORKSPACE_BYTES = 8 * 1024 * 1024
 const sources = new Set(['tasks', 'calendar', 'deck', 'notes', 'collectives'])
@@ -186,7 +186,10 @@ export function validateWorkspace(workspace) {
     if (identity.aliases !== undefined) stringList(identity.aliases, 'identity aliases', 32)
   }
   object(workspace.properties, 'properties')
-  for(const properties of Object.values(workspace.properties))if(properties?.cardTasks!==undefined)validateCardTaskReceipts(properties.cardTasks)
+  for(const properties of Object.values(workspace.properties)){
+    if(properties?.cardTasks!==undefined)validateCardTaskReceipts(properties.cardTasks)
+    if(properties?.cardTaskCategories!==undefined)validateCardTaskCategories(properties.cardTaskCategories,properties.cardTasks)
+  }
   if (Object.keys(workspace.properties).length > 20000) invalid('too many custom property records')
   keys(workspace.appearance, ['mode', 'calendarColors'], 'appearance')
   if (!['system', 'light', 'dark'].includes(workspace.appearance.mode)) invalid('appearance mode')

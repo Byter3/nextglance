@@ -13,6 +13,8 @@ const tag = ({id,title,assignable=true,color}) => resource(`/remote.php/dav/syst
 const card = {id:'card',source:'deck',remote:{nativeId:7,boardId:2,stackId:3,lastModified:1,snapshot:{attachmentCount:1}}};
 const note = {id:'note',source:'notes',remote:{nativeId:137,category:'Old category'},etag:'old'};
 const attachment = {id:20,type:'file',data:'Renamed note.md',cardId:7,extendedData:{fileid:137,path:'/Notes/New/Renamed note.md',filesize:20,mimetype:'text/markdown'}};
+const cardPath = '/index.php/apps/deck/api/v1.1/boards/2/stacks/3/cards/7';
+const cardData = (attachments, lastModified = 2) => ({id:7,stackId:3,title:'Draft',description:'',type:'plain',order:0,done:null,lastModified,attachmentCount:attachments.length,attachments});
 function fixture(handler,options={}) {
   const calls=[];
   const client=new NextcloudClient({serverUrl:server,username:'alex',appPassword:'test-secret'},{...options,fetch:async(url,options)=>{calls.push({url,...options});return handler(new URL(url),options);}});
@@ -89,6 +91,21 @@ test('Attaching a renamed note resolves its stable file id and creates only a na
   assert.ok(calls.filter(call=>call.url.endsWith('/attachments')).every(call=>call.url.includes('/api/v1.1/')));
 });
 
+test('a Files share uses exact card and attachment reads without a separate card refresh', async()=>{
+  let attached=false;
+  const {client,calls}=fixture((url,options)=>{
+    if(options.method==='PROPFIND')return reply(wrap(file('/Notes/Brief.md',137)),207);
+    if(url.pathname===cardPath)return reply(cardData(attached?[attachment]:[],attached?3:2));
+    if(url.pathname.endsWith('/shares')){attached=true;return reply(ocs({id:20}),201)}
+    throw Error('Unexpected request');
+  });
+  const result=await client.attachDeckFile({path:'/Notes/Brief.md'},card,{includeCard:true});
+  assert.equal(result.attachments[0].fileId,'137');
+  assert.equal(result.card.lastModified,3);
+  assert.deepEqual(calls.map(call=>call.method??'GET'),['PROPFIND','GET','POST','GET']);
+  assert.equal(calls.filter(call=>new URL(call.url).pathname===cardPath).length,2);
+});
+
 test('Attachment removal detaches the native file share, never the file or a legacy upload', async()=>{
   let attached=true;
   const attachmentList='/index.php/apps/deck/api/v1.1/boards/2/stacks/3/cards/7/attachments';
@@ -112,6 +129,118 @@ test('Attachment removal detaches the native file share, never the file or a leg
   assert.ok(!calls.some(call=>call.method==='DELETE'&&call.url.includes('/dav/files/')));
   await assert.rejects(client.removeDeckAttachment({attachmentId:'9'},card),/legacy attachment/);
   assert.equal(calls.filter(call=>call.method==='DELETE').length,1);
+});
+
+test('Complete v1.1 card responses combine attachment proof and the updated card revision in three requests', async()=>{
+  let attached=true;
+  const {client,calls}=fixture((url,options)=>{
+    assert.equal(options.priority,'high');
+    assert.equal(url.search,'');
+    if(url.pathname===cardPath) {
+      assert.equal(options.headers['Cache-Control'],'no-cache');
+      return reply(cardData(attached?[attachment]:[],attached?1:2),200,{ETag:attached?'"before"':'"after"'});
+    }
+    assert.equal(url.pathname,`${cardPath}/attachments/file/20`);
+    assert.equal(options.method,'DELETE');
+    attached=false;
+    return reply('',204);
+  });
+  const result=await client.removeDeckAttachment({attachmentId:'20'},card,{includeCard:true});
+  assert.deepEqual(result.attachments,[]);
+  assert.equal(result.card.lastModified,2);
+  assert.equal(result.card.ETag,'"after"');
+  const updated=await client.savedRecord(card,{id:'board',source:'deck',stacks:[{id:'3',title:'To do'}]},result.card);
+  assert.equal(updated.etag,'"after"');
+  assert.deepEqual(calls.map(call=>call.method||'GET'),['GET','DELETE','GET']);
+  assert.ok(Number.isSafeInteger(calls[0].deadlineAt));
+  assert.ok(calls.every(call=>call.deadlineAt===calls[0].deadlineAt),'native transport sees one fixed dispatch deadline');
+});
+
+test('A combined card with incomplete attachment evidence falls back to the fresh list', async()=>{
+  let attached=true;
+  const {client,calls}=fixture((url,options)=>{
+    if (url.pathname===cardPath) return reply({...cardData([]),attachmentCount:1});
+    if (url.pathname===`${cardPath}/attachments`) return reply(attached?[attachment]:[]);
+    assert.equal(url.pathname,`${cardPath}/attachments/file/20`);
+    assert.equal(options.method,'DELETE');
+    attached=false;
+    return reply('',204);
+  });
+  const result=await client.removeDeckAttachment({attachmentId:'20'},card);
+  assert.deepEqual(result,{attachments:[]});
+  assert.deepEqual(calls.map(call=>new URL(call.url).pathname),[cardPath,`${cardPath}/attachments`,`${cardPath}/attachments/file/20`,`${cardPath}/attachments`]);
+});
+
+test('Separate fallback reads support an older card endpoint during preflight and verification', async()=>{
+  const gates=Array.from({length:2},()=>Promise.withResolvers());
+  let attached=true;
+  const v10=cardPath.replace('/api/v1.1/','/api/v1.0/');
+  const {client,calls}=fixture(async (url,options)=>{
+    if(url.pathname===cardPath)return reply('',404);
+    if(url.pathname===v10){const before=attached;await gates[before?0:1].promise;return reply(cardData(before?[attachment]:[],before?1:2));}
+    if(url.pathname===`${cardPath}/attachments`)return reply(attached?[attachment]:[]);
+    assert.equal(url.pathname,`${cardPath}/attachments/file/20`);
+    assert.equal(options.method,'DELETE');
+    attached=false;
+    return reply('',204);
+  });
+  const removal=client.removeDeckAttachment({attachmentId:'20'},card,{includeCard:true});
+  try {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(calls.some(call=>call.url.endsWith('/attachments')),'preflight list can finish while card permission is pending');
+    assert.ok(!calls.some(call=>call.method==='DELETE'));
+    gates[0].resolve();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(calls.filter(call=>call.url.endsWith('/attachments')).length,2,'verification list can finish while the new card revision is pending');
+    assert.equal(calls.filter(call=>call.method==='DELETE').length,1);
+  } finally {for(const gate of gates)gate.resolve();}
+  const removed=await removal;
+  assert.deepEqual(removed.attachments,[]);
+  assert.equal(removed.card.lastModified,2);
+});
+
+test('Deck detach has one elapsed deadline, with no DELETE after slow preflight and no automatic replay', async()=>{
+  for(const stage of ['preflight','delete','confirmation']) {
+    let elapsed=0,deleted=false;
+    const {client,calls}=fixture((url,options)=>{
+      if(options.method==='DELETE') {
+        assert.equal(url.pathname,`${cardPath}/attachments/file/20`);
+        deleted=true;
+        elapsed+=stage==='delete'?10_000:5_000;
+        return reply('',204);
+      }
+      assert.equal(url.pathname,cardPath);
+      elapsed+=deleted?10_000:stage==='preflight'?26_000:17_000;
+      return reply(cardData(deleted?[]:[attachment]));
+    },{elapsedNow:()=>elapsed});
+    await assert.rejects(client.removeDeckAttachment({attachmentId:'20'},card),error=>{
+      assert.equal(error.code,'TIMEOUT');
+      assert.match(error.message,stage==='preflight'?/Checking the Deck attachment timed out/:/did not confirm the attachment removal/);
+      return true;
+    });
+    if(stage!=='preflight')assert.equal((await client.readDeckAttachments(card,{cached:true})).attachments[0].id,'20');
+    assert.equal(calls.filter(call=>call.method==='DELETE').length,stage==='preflight'?0:1);
+    assert.equal(calls.length,{preflight:1,delete:2,confirmation:3}[stage]);
+  }
+});
+
+test('Malformed fallback readback cannot turn a foreign attachment into confirmed absence', async()=>{
+  let deleted=false;
+  const {client,calls}=fixture((url,options)=>{
+    if(url.pathname===cardPath)return reply({id:7,stackId:3});
+    if(options.method==='DELETE'){deleted=true;return reply('',204);}
+    return reply(deleted?[{...attachment,cardId:8}]:[attachment]);
+  });
+  await assert.rejects(client.removeDeckAttachment({attachmentId:'20'},card),{code:'FORMAT'});
+  assert.equal((await client.readDeckAttachments(card,{cached:true})).attachments[0].id,'20');
+  assert.equal(calls.filter(call=>call.method==='DELETE').length,1);
+});
+
+test('An ambiguous DELETE response keeps the last confirmed attachment and asks for refresh', async()=>{
+  const {client,calls}=fixture((url,options)=>options.method==='DELETE'?reply('',502):reply(cardData([attachment])));
+  await assert.rejects(client.removeDeckAttachment({attachmentId:'20'},card),{code:'NEXTCLOUD',status:502,message:/Refresh attachments before trying again/});
+  assert.equal((await client.readDeckAttachments(card,{cached:true})).attachments[0].id,'20');
+  assert.deepEqual(calls.map(call=>call.method||'GET'),['GET','DELETE']);
 });
 
 test('Deck attachment removal preserves the link when the typed API refuses or cannot confirm it',async()=>{
@@ -156,8 +285,8 @@ test('Detach requires its own fresh readback even when another read updates the 
 });
 
 test('Permission denial, missing file identity and folders cannot produce a Deck share', async()=>{
-  const readonly=fixture(()=>reply({id:7,stackId:3,permissions:{PERMISSION_EDIT:false}}));
-  await assert.rejects(readonly.client.attachDeckFile({note},card),{code:'PERMISSION'});assert.equal(readonly.calls.length,1);
+  const readonly=fixture((url,options)=>options.method==='SEARCH'?reply(wrap(file('/Notes/Brief.md',137)),207):reply({id:7,stackId:3,permissions:{PERMISSION_EDIT:false}}));
+  await assert.rejects(readonly.client.attachDeckFile({note},card),{code:'PERMISSION'});assert.ok(!readonly.calls.some(call=>call.method==='POST'));
   const folder=fixture(url=>url.pathname.endsWith('/cards/7')?reply({id:7,stackId:3}):reply(wrap(file('/Notes',2,true)),207));
   await assert.rejects(folder.client.attachDeckFile({path:'/Notes'},card),/Choose a file/);assert.ok(!folder.calls.some(call=>call.method==='POST'));
   const absent=fixture(url=>url.pathname.endsWith('/cards/7')?reply({id:7,stackId:3}):reply(wrap(''),207));

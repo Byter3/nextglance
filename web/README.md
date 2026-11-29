@@ -15,6 +15,10 @@ NextGlance is an app in Nextcloud's own navigation, using the account already si
 
 Browser memory can speed repeated reads while the page is open. Losing connection disables writes; session expiry hides private state. Reloading requires the server. Cookies belong to the existing Nextcloud session, not an offline database.
 
+You can add incoming and outgoing dependencies when creating a Task or Deck card. Choose candidates from the current Space. The new item opens in its inspector. In 0.6.40 the Task and Calendar creation forms accept tags and suggest names already loaded from your sources. Tasks created from a Deck card start with the card's tag names, and you can edit the selection before saving.
+
+Calendar supports Busy and Free availability and daily, weekly, monthly and yearly repeat presets. An editable series opens with its original start and end dates, even when you select a later occurrence.
+
 Calendar starts with the recent period. Navigating to older or later dates loads that period on demand, including the edges of a month grid. These requests read Calendar only; they do not reload Tasks or Deck or download the intervening years. The page retains its recent data and one additional date range in memory. A failed or incomplete read remains retryable. Refresh and session expiry invalidate that extra coverage.
 
 Board and Timeline filters can hide completed Tasks and Deck cards after a chosen number of days. Both default to 14 days and remember their settings independently in the browser. Choose All to retain completed work or 0 to hide it.
@@ -25,7 +29,7 @@ Filters are shared by account, Space and page, including My overview. They use t
 
 ## Current boundaries
 
-The adapter covers native source reads, planner organization, task/card/note edits and ordinary event creation/editing/deletion through the shared protocol. Actual enabled operations depend on source permissions and the host capability list. Unsupported recurrence/alarm and concurrency cases retain the shared validation rules.
+The adapter covers native source reads, planner organization, task/card/note edits and native event creation, editing and deletion. Actual enabled operations depend on source permissions and the host capability list. Use Nextcloud Calendar to edit individual occurrences, recurring invitations, or series with exceptions or unsupported patterns, and to delete recurring series.
 
 Deck cards offer task linking, task creation and checklist conversion. Shared creation receipts are confirmed in the planner folder before the native task is created; a retry reuses its native request identity and repairs a failed link. These receipts are stored on the server, not in an offline browser queue.
 

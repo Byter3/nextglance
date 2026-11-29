@@ -1,78 +1,198 @@
 package com.nextspace.app;
 
+import android.content.Context;
 import java.io.File;
+import java.io.IOException;
 import java.io.RandomAccessFile;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Objects;
 import java.util.UUID;
 
-/** App-private two-slot bytes only. Envelope interpretation remains in the worker. */
+/** Streams bounded staging parts into app-private SQLite slots. The worker validates envelopes. */
 final class NativeCacheFile {
-    static final int CHUNK=256*1024, MAX=50*1024*1024;
-    interface Guard {void check() throws Exception;}
-    private record Stage(String path,File file,long size,long epoch,String owner,long created){}
-    interface AtomicReplace {void move(File from,File to)throws Exception;}
-    private final File root;private final AtomicReplace atomic;
-    private final Map<String,Stage> stages=new HashMap<>();
-    private volatile String owner;private volatile long ownerEpoch=-1;private final Object ownerLock=new Object();
-    void owner(String value,long epoch)throws Exception{synchronized(ownerLock){if(value==null||!value.matches("[a-f0-9-]{16,80}")||epoch<0||epoch<ownerEpoch||epoch==ownerEpoch&&!value.equals(owner))throw error("CANCELLED","The cache worker changed.");if(epoch>ownerEpoch){owner=value;ownerEpoch=epoch;}}}
-    void checkOwner(String value,long epoch)throws Exception{if(epoch!=ownerEpoch||!java.util.Objects.equals(owner,value))throw error("CANCELLED","The cache worker changed.");}
-    private static final Map<String,Map<String,Long>> PROCESS_REVISIONS=new java.util.concurrent.ConcurrentHashMap<>();
-    private final Map<String,Long> revisions;
-    synchronized String revision(String path)throws Exception{File f=target(path);return f.lastModified()+":"+f.length()+":"+revisions.getOrDefault(path,0L);}
-    private long cleanedAt;
-    NativeCacheFile(File dataRoot){this(dataRoot,(from,to)->android.system.Os.rename(from.getAbsolutePath(),to.getAbsolutePath()));}
-    NativeCacheFile(File dataRoot,AtomicReplace atomic){root=new File(dataRoot,"cache");this.atomic=atomic;revisions=PROCESS_REVISIONS.computeIfAbsent(root.getAbsolutePath(),ignored->new java.util.concurrent.ConcurrentHashMap<>());}
-    private static void removeFile(File file)throws java.io.IOException{if(file.exists()&&!file.delete())throw new java.io.IOException("Private cache file could not be removed.");}
-    private void orphans(){long now=System.currentTimeMillis();if(now-cleanedAt<120000)return;cleanedAt=now;File[] files=root.listFiles(file->file.isFile()&&file.getName().matches("stage-[a-f0-9-]{36}")&&System.currentTimeMillis()-file.lastModified()>120000&&!stages.values().stream().anyMatch(stage->stage.file.equals(file)));if(files!=null)for(File file:files)file.delete();}
+    static final int CHUNK = 256 * 1024, MAX = 50 * 1024 * 1024;
+    private static final long STAGE_TTL_MS = 120_000;
 
-    private File target(String path)throws Exception{
-        if(path==null||!path.matches("cache/[a-f0-9]{64}\\.[01]\\.json"))throw error("SECURITY","Invalid private cache path.");
-        File file=new File(root,path.substring(6));
-        if(!file.getCanonicalFile().getParentFile().equals(root.getCanonicalFile()))throw error("SECURITY","Invalid private cache path.");
-        return file;
+    interface Guard { void check() throws Exception; }
+    interface SlotStore {
+        Header header(String path) throws Exception;
+        byte[] read(String path, long offset, int length, long size, String revision) throws Exception;
+        void write(String path, File stage, long length, Guard guard) throws Exception;
+        void remove(String path) throws Exception;
     }
-    synchronized Long size(String path)throws Exception{orphans();File file=target(path);if(!file.exists())return null;long size=file.length();if(size>MAX)throw error("CACHE_TOO_LARGE","Saved cache exceeds its limit.");return size;}
-    record Stat(Long size,String revision,String prefix){}
-    /** The worker may use these bounded bytes to order slots, never to validate their content. */
-    synchronized Stat stat(String path,Guard guard)throws Exception{
-        guard.check();Long length=size(path);String revision=revision(path);
-        if(length==null)return new Stat(null,revision,"");
-        byte[] bytes=read(path,0,(int)Math.min(256,length),length,revision,guard);
-        // Only the ASCII header is useful. Avoid splitting a UTF-8 code point in the value.
-        int count=0;while(count<bytes.length&&bytes[count]>=0)count++;
-        guard.check();if(!revision.equals(revision(path)))throw error("CACHE_FORMAT","Saved cache changed while being inspected.");
-        return new Stat(length,revision,new String(bytes,0,count,java.nio.charset.StandardCharsets.US_ASCII));
+    record Header(Long size, String revision) {}
+    record Stat(Long size, String revision, String prefix) {}
+    private record Stage(String path, File file, long size, long epoch, String owner, long created) {}
+
+    private final File stagingDirectory;
+    private final SlotStore store;
+    private final Map<String, Stage> stages = new HashMap<>();
+    private final Object ownerLock = new Object();
+    private volatile String owner;
+    private volatile long ownerEpoch = -1;
+    private long cleanedAt;
+
+    NativeCacheFile(Context context) {
+        this(context.getNoBackupFilesDir(), NativeSyncDatabase.forContext(context));
     }
-    synchronized byte[] read(String path,long offset,int length,long expected,String revision,Guard guard)throws Exception{
-        guard.check();Long size=size(path);if(size==null||size!=expected||!revision(path).equals(revision)||offset<0||length<0||length>CHUNK||offset+length>size)throw error("CACHE_FORMAT","Saved cache changed while being read.");
-        byte[] bytes=new byte[length];try(RandomAccessFile input=new RandomAccessFile(target(path),"r")){input.seek(offset);input.readFully(bytes);}guard.check();return bytes;
+
+    NativeCacheFile(File dataRoot, SlotStore store) {
+        stagingDirectory = new File(dataRoot, "nextglance-slot-staging");
+        this.store = store;
     }
-    synchronized String begin(String path,long size,long epoch,String owner,Guard guard)throws Exception{
-        target(path);if(owner==null||!owner.matches("[a-f0-9-]{16,80}"))throw error("SECURITY","Invalid cache owner.");guard.check();if(size<0||size>MAX)throw error("CACHE_TOO_LARGE","Saved cache exceeds its limit.");
-        orphans();cleanup();stages.entrySet().removeIf(entry->{Stage stage=entry.getValue();if(!stage.owner.equals(owner)||stage.epoch!=epoch){stage.file.delete();return true;}return false;});if(stages.size()>=8)throw error("LIMIT","Too many private cache writes.");
-        stages.entrySet().removeIf(entry->{Stage stage=entry.getValue();if(stage.path.equals(path)&&(!stage.owner.equals(owner)||stage.epoch!=epoch)){stage.file.delete();return true;}return false;});
-        for(Stage stage:stages.values())if(stage.path.equals(path))throw error("CACHE_WRITE","A cache write is already pending.");
-        if(!root.isDirectory()&&!root.mkdirs())throw error("CACHE_WRITE","Private cache directory is unavailable.");
-        String token=UUID.randomUUID().toString();File file=new File(root,"stage-"+token);if(!file.createNewFile())throw error("CACHE_WRITE","Private cache stage is unavailable.");
-        stages.put(token,new Stage(path,file,size,epoch,owner,System.currentTimeMillis()));return token;
+
+    void owner(String value, long epoch) throws Exception {
+        synchronized (ownerLock) {
+            if (!validOwner(value) || epoch < 0 || epoch < ownerEpoch || epoch == ownerEpoch && !value.equals(owner))
+                throw error("CANCELLED", "The cache worker changed.");
+            if (epoch > ownerEpoch) {
+                owner = value;
+                ownerEpoch = epoch;
+            }
+        }
     }
-    private Stage stage(String path,String token,long epoch,String owner)throws Exception{
-        target(path);Stage stage=stages.get(token);
-        if(stage==null||!stage.path.equals(path)||stage.epoch!=epoch||!stage.owner.equals(owner)||System.currentTimeMillis()-stage.created>120000)throw error("CANCELLED","Private cache write expired or changed account.");return stage;
+
+    void checkOwner(String value, long epoch) throws Exception {
+        if (epoch != ownerEpoch || !Objects.equals(owner, value)) throw error("CANCELLED", "The cache worker changed.");
     }
-    synchronized void append(String path,String token,long epoch,String owner,long offset,byte[] bytes,Guard guard)throws Exception{
-        guard.check();Stage stage=stage(path,token,epoch,owner);if(bytes.length>CHUNK||offset!=stage.file.length()||offset+bytes.length>stage.size)throw error("CACHE_FORMAT","Invalid sequential cache chunk.");
-        try(RandomAccessFile output=new RandomAccessFile(stage.file,"rw")){output.seek(offset);output.write(bytes);}guard.check();
+
+    synchronized String revision(String path) throws Exception { return header(path).revision(); }
+    synchronized Long size(String path) throws Exception { return header(path).size(); }
+
+    private Header header(String path) throws Exception {
+        checkPath(path);
+        cleanOrphans();
+        Header header = store.header(path);
+        if (header.size() != null && (header.size() > MAX || header.size() < 0))
+            throw error("CACHE_TOO_LARGE", "Saved cache exceeds its limit.");
+        return header;
     }
-    synchronized void commit(String path,String token,long epoch,String owner,Guard guard)throws Exception{
-        guard.check();Stage stage=stage(path,token,epoch,owner);if(stage.file.length()!=stage.size)throw error("CACHE_FORMAT","Private cache write is incomplete.");
-        try(RandomAccessFile output=new RandomAccessFile(stage.file,"rw")){output.getFD().sync();}guard.check();
-        atomic.move(stage.file,target(path));stages.remove(token);revisions.merge(path,1L,Long::sum);
+
+    /** The worker may use these bounded bytes to order slots. It validates full slot content independently. */
+    synchronized Stat stat(String path, Guard guard) throws Exception {
+        guard.check();
+        Header header = header(path);
+        Long length = header.size();
+        String revision = header.revision();
+        if (length == null) return new Stat(null, revision, "");
+        byte[] bytes = read(path, 0, (int) Math.min(256, length), length, revision, guard);
+        int count = 0;
+        while (count < bytes.length && bytes[count] >= 0) count++;
+        guard.check();
+        if (!revision.equals(revision(path))) throw error("CACHE_FORMAT", "Saved cache changed while being inspected.");
+        return new Stat(length, revision, new String(bytes, 0, count, StandardCharsets.US_ASCII));
     }
-    synchronized void abort(String path,String token,long epoch,String owner)throws Exception{Stage stage=stage(path,token,epoch,owner);removeFile(stage.file);stages.remove(token);}
-    synchronized void remove(String path,Guard guard)throws Exception{guard.check();stages.entrySet().removeIf(entry->{if(entry.getValue().path.equals(path)){entry.getValue().file.delete();return true;}return false;});removeFile(target(path));revisions.merge(path,1L,Long::sum);}
-    synchronized void clearStages(){for(Stage stage:stages.values())stage.file.delete();stages.clear();}
-    private void cleanup(){long now=System.currentTimeMillis();stages.entrySet().removeIf(entry->{if(now-entry.getValue().created>120000){entry.getValue().file.delete();return true;}return false;});}
-    private static NativeLoginFlow.Failure error(String code,String message){return new NativeLoginFlow.Failure(code,message);}
+
+    synchronized byte[] read(String path, long offset, int length, long expected, String revision, Guard guard) throws Exception {
+        guard.check();
+        checkPath(path);
+        if (expected < 0 || expected > MAX || offset < 0 || offset > expected || length < 0 || length > CHUNK || length > expected - offset || revision == null)
+            throw error("CACHE_FORMAT", "Saved cache changed while being read.");
+        byte[] bytes = store.read(path, offset, length, expected, revision);
+        guard.check();
+        if (bytes.length != length) throw error("CACHE_FORMAT", "Saved cache changed while being read.");
+        return bytes;
+    }
+
+    synchronized String begin(String path, long size, long epoch, String owner, Guard guard) throws Exception {
+        checkPath(path);
+        if (!validOwner(owner)) throw error("SECURITY", "Invalid cache owner.");
+        guard.check();
+        if (size < 0 || size > MAX) throw error("CACHE_TOO_LARGE", "Saved cache exceeds its limit.");
+        cleanOrphans();
+        long now = System.currentTimeMillis();
+        stages.entrySet().removeIf(entry -> {
+            Stage stage = entry.getValue();
+            if (now - stage.created > STAGE_TTL_MS || stage.epoch != epoch || !stage.owner.equals(owner)) {
+                stage.file.delete();
+                return true;
+            }
+            return false;
+        });
+        if (stages.size() >= 8) throw error("LIMIT", "Too many private cache writes.");
+        if (stages.values().stream().anyMatch(stage -> stage.path.equals(path))) throw error("CACHE_WRITE", "A cache write is already pending.");
+        if (!stagingDirectory.isDirectory() && !stagingDirectory.mkdirs() && !stagingDirectory.isDirectory())
+            throw error("CACHE_WRITE", "Private cache staging is unavailable.");
+        String token = UUID.randomUUID().toString();
+        File file = new File(stagingDirectory, "stage-" + token);
+        if (!file.createNewFile()) throw error("CACHE_WRITE", "Private cache stage is unavailable.");
+        stages.put(token, new Stage(path, file, size, epoch, owner, now));
+        return token;
+    }
+
+    synchronized void append(String path, String token, long epoch, String owner, long offset, byte[] bytes, Guard guard) throws Exception {
+        guard.check();
+        Stage stage = stage(path, token, epoch, owner);
+        if (bytes.length > CHUNK || offset != stage.file.length() || offset + bytes.length > stage.size)
+            throw error("CACHE_FORMAT", "Invalid sequential cache chunk.");
+        try (RandomAccessFile output = new RandomAccessFile(stage.file, "rw")) {
+            output.seek(offset);
+            output.write(bytes);
+        }
+        guard.check();
+    }
+
+    synchronized void commit(String path, String token, long epoch, String owner, Guard guard) throws Exception {
+        guard.check();
+        Stage stage = stage(path, token, epoch, owner);
+        if (stage.file.length() != stage.size) throw error("CACHE_FORMAT", "Private cache write is incomplete.");
+        store.write(path, stage.file, stage.size, guard);
+        stages.remove(token);
+        // Staging cleanup cannot undo a committed transaction.
+        stage.file.delete();
+    }
+
+    synchronized void abort(String path, String token, long epoch, String owner) throws Exception {
+        Stage stage = stage(path, token, epoch, owner);
+        if (stage.file.exists() && !stage.file.delete()) throw new IOException("Private cache stage could not be removed.");
+        stages.remove(token);
+    }
+
+    synchronized void remove(String path, Guard guard) throws Exception {
+        checkPath(path);
+        guard.check();
+        stages.entrySet().removeIf(entry -> {
+            Stage stage = entry.getValue();
+            if (!stage.path.equals(path)) return false;
+            stage.file.delete();
+            return true;
+        });
+        store.remove(path);
+    }
+
+    synchronized void clearStages() {
+        for (Stage stage : stages.values()) stage.file.delete();
+        stages.clear();
+    }
+
+    private Stage stage(String path, String token, long epoch, String owner) throws Exception {
+        checkPath(path);
+        Stage stage = stages.get(token);
+        if (stage == null || !stage.path.equals(path) || stage.epoch != epoch || !stage.owner.equals(owner) || System.currentTimeMillis() - stage.created > STAGE_TTL_MS)
+            throw error("CANCELLED", "Private cache write expired or changed account.");
+        return stage;
+    }
+
+    private void cleanOrphans() {
+        long now = System.currentTimeMillis();
+        if (now - cleanedAt < STAGE_TTL_MS) return;
+        cleanedAt = now;
+        File[] files = stagingDirectory.listFiles(file -> file.isFile() && file.getName().matches("stage-[a-f0-9-]{36}") &&
+                now - file.lastModified() > STAGE_TTL_MS && stages.values().stream().noneMatch(stage -> stage.file.equals(file)));
+        if (files != null) for (File file : files) file.delete();
+    }
+
+    private static boolean validOwner(String value) {
+        return value != null && value.matches("[a-f0-9-]{16,80}");
+    }
+
+    private static void checkPath(String path) throws Exception {
+        if (path == null || !path.matches("cache/[a-f0-9]{64}\\.[01]\\.json")) throw error("SECURITY", "Invalid private cache path.");
+    }
+
+    private static NativeLoginFlow.Failure error(String code, String message) {
+        return new NativeLoginFlow.Failure(code, message);
+    }
 }

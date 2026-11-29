@@ -22,3 +22,4 @@ export function taskDeleteFingerprint(record?:import('@nextspace/contracts').Wor
 export function eventEditOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[]):'updateEvent'|null
 export function eventRespondOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[]):'respondToEvent'|null
 export function deckAttachmentOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[],operation?:'attachDeckFile'|'removeDeckAttachment'|'uploadDeckAttachment'):'attachDeckFile'|'removeDeckAttachment'|'uploadDeckAttachment'|null
+export function attachmentRemovalPending(pending:readonly {account:string;cardId:string}[], account:string, cardId:string):boolean

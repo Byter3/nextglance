@@ -5,8 +5,20 @@ const identity=state=>JSON.stringify([state.connection?.serverUrl||'',state.conn
 const isState=value=>Boolean(value&&Array.isArray(value.records)&&Array.isArray(value.collections)&&value.workspace&&value.connection)
 export {isState}
 function difference(previous,next){
-  const old=new Map(previous.map(item=>[item.id,item])),current=new Set(next.map(item=>item.id))
-  return {upserts:next.filter(item=>!jsonEqual(old.get(item.id),item)),removed:previous.filter(item=>!current.has(item.id)).map(item=>item.id),...(jsonEqual(previous.map(item=>item.id),next.map(item=>item.id))?{}:{order:next.map(item=>item.id)})}
+  if(previous===next)return {upserts:[],removed:[]}
+  if(previous.length===next.length){
+    const upserts=[]
+    let index=0
+    for(;index<next.length;index++){
+      const item=next[index],before=previous[index]
+      if(before.id!==item.id)break
+      if(!jsonEqual(before,item))upserts.push(item)
+    }
+    if(index===next.length)return {upserts,removed:[]}
+  }
+  const old=new Map(),order=next.map(item=>item.id),current=new Set(order),removed=[]
+  for(const item of previous){old.set(item.id,item);if(!current.has(item.id))removed.push(item.id)}
+  return {upserts:next.filter(item=>!jsonEqual(old.get(item.id),item)),removed,order}
 }
 export function createPublisher(){
   let previous,epoch=0,seq=0
@@ -25,9 +37,29 @@ export function createPublisher(){
 }
 export function createPublicState(){
   let state,epoch=0,seq=0
+  const positions=new WeakMap()
+  function positionsFor(rows){
+    let index=positions.get(rows)
+    if(!index){index=new Map();for(let position=0;position<rows.length;position++)index.set(rows[position].id,position);positions.set(rows,index)}
+    return index
+  }
   function arrayPatch(previous,patch){
     if(!patch||!Array.isArray(patch.upserts)||!Array.isArray(patch.removed))throw fail('Invalid background state patch.','FORMAT')
-    const values=new Map(previous.map(item=>[item.id,item]));for(const id of patch.removed)values.delete(id);for(const item of patch.upserts)values.set(item.id,item)
+    if(!patch.order&&!patch.removed.length){
+      const index=positionsFor(previous)
+      if(index.size===previous.length){
+        if(!patch.upserts.length)return previous
+        const rows=previous.slice()
+        for(const item of patch.upserts){
+          const position=index.get(item.id)
+          if(position===undefined)throw fail('Incomplete background record order.','FORMAT')
+          rows[position]=item
+        }
+        positions.set(rows,index)
+        return rows
+      }
+    }
+    const values=new Map();for(const item of previous)values.set(item.id,item);for(const id of patch.removed)values.delete(id);for(const item of patch.upserts)values.set(item.id,item)
     const order=patch.order||previous.map(item=>item.id).filter(id=>values.has(id))
     if(new Set(order).size!==order.length||order.length!==values.size||order.some(id=>!values.has(id)))throw fail('Incomplete background record order.','FORMAT')
     return order.map(id=>values.get(id))

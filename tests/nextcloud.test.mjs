@@ -409,6 +409,24 @@ function themedClient(theming, handler = () => reply('', 404)) {
   return { client, calls };
 }
 
+test('account appearance is available before a pending source finishes', async () => {
+  const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]);
+  const {client} = themedClient({color:'#123456', enabledThemes:['dark'], background:'/index.php/apps/theming/background'}, url => {
+    if (url.includes('/theming/background')) return new Response(png, {headers:{'Content-Type':'image/png'}});
+    return reply('',404);
+  });
+  let finishSource, receiveTheme, finished = false;
+  const appearance = new Promise(resolve => { receiveTheme = resolve; });
+  client.readNotes = () => new Promise(resolve => { finishSource = () => resolve({records:[],collections:[]}); });
+  const refresh = client.readAll({sources:['notes'], onTheme:receiveTheme}).then(result => { finished = true; return result; });
+  const published = await appearance;
+  assert.equal(finished,false);
+  assert.equal(published.theme.backgroundDataUrl,`data:image/png;base64,${png.toString('base64')}`);
+  published.theme.color = '#ffffff';
+  finishSource();
+  assert.equal((await refresh).theme.color, '#123456', 'the observer cannot change the finalized theme');
+});
+
 test('personal Nextcloud theme uses authenticated colors, both palettes, mode and a safe wallpaper', async () => {
   const png = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0]);
   const { client, calls } = themedClient({ color: '#123456', enabledThemes: ['dark'], background: '/index.php/apps/theming/background', cacheBuster: 'abc123' }, url => {
@@ -800,7 +818,7 @@ test('event retry verifies its deterministic resource and preserves later native
   const requestId = '8fdd90b9-6485-4912-b275-bd805cab1388';
   const uid = `nextspace-${requestId}`;
   const collection = {id: 'calendar', title: 'Work', source: 'calendar', remote: {href: `${SERVER}/remote.php/dav/calendars/alex/calendar/`}};
-  const raw = ics(['BEGIN:VEVENT', `UID:${uid}`, `X-NEXTSPACE-REQUEST:${requestId}`, 'SUMMARY:Edited in Nextcloud', 'DTSTART:20261024T120000Z', 'DTEND:20261024T130000Z', 'END:VEVENT']);
+  const raw = ics(['BEGIN:VEVENT', `UID:${uid}`, `X-NEXTSPACE-REQUEST:${requestId}`, 'SUMMARY:Edited in Nextcloud', 'CATEGORIES:Review', 'DTSTART:20261024T120000Z', 'DTEND:20261024T130000Z', 'END:VEVENT']);
   const {client, calls} = fixture((url, options) => {
     assert.equal(url, `${SERVER}/remote.php/dav/calendars/alex/calendar/${uid}.ics`);
     if (options.method === 'PUT') {
@@ -808,13 +826,15 @@ test('event retry verifies its deterministic resource and preserves later native
       const sent = new ICAL.Component(ICAL.parse(options.body)).getFirstSubcomponent('vevent');
       assert.equal(sent.getFirstPropertyValue('uid'), uid);
       assert.equal(sent.getFirstPropertyValue('x-nextspace-request'), requestId);
+      assert.deepEqual(sent.getFirstProperty('categories').getValues(), ['Draft']);
       return reply('', 412);
     }
     return reply(raw, 200, {ETag: '"later-version"'});
   });
-  const result = await client.createEvent({title: 'Original title', start: '2026-10-24T09:00:00Z', end: '2026-10-24T10:00:00Z', requestId}, collection);
+  const result = await client.createEvent({title: 'Original title', start: '2026-10-24T09:00:00Z', end: '2026-10-24T10:00:00Z', tags: ['Draft'], requestId}, collection);
   assert.equal(result.reused, true);
   assert.equal(result.record.title, 'Edited in Nextcloud');
+  assert.deepEqual(result.record.tags, ['Review']);
   assert.equal(result.record.start, '2026-10-24T12:00:00.000Z');
   assert.equal(result.etag, '"later-version"');
   assert.equal(calls.filter(call => call.method === 'PUT').length, 1);
@@ -1040,6 +1060,84 @@ test('Deck description rejects changed snapshots or renderer versions without is
   await assert.rejects(client.updateDescription({description: 'Local draft'}, deckRecord()), {code: 'CONFLICT'});
   assert.equal(calls.length, 1);
   assert.ok(calls.every(call => !call.method));
+});
+
+test('Deck description rebases only the opened Markdown and preserves the fresh card fields', async () => {
+  const record = deckRecord();
+  const fresh = {
+    ...deckSnapshot, title: 'Revised native title', owner: 'different-owner', order: 12,
+    done: '2026-10-23T10:00:00Z', duedate: null, startdate: '2026-10-23T08:00:00Z',
+    color: '#112233', lastModified: 456, ETag: 'fresh-json', permissions: {PERMISSION_EDIT: true},
+    relatedBoard: {id: 2}, labels: [{id: 5}], assignedUsers: [{participant: {uid: 'different-owner'}}], dependentCards: [9],
+  };
+  const description = '# Revised\n\n- [x] Done';
+  const {client, calls} = fixture((url, options) => {
+    assert.ok(url.endsWith('/boards/2/stacks/3/cards/7'));
+    if (!options.method) return reply(fresh, 200, {ETag: '"fresh-http"'});
+    assert.equal(options.method, 'PUT');
+    assert.equal(options.headers['If-Match'], '"fresh-http"');
+    assert.deepEqual(JSON.parse(options.body), {
+      title: fresh.title, type: fresh.type, owner: fresh.owner, description, order: fresh.order,
+      duedate: fresh.duedate, startdate: fresh.startdate, archived: false, done: fresh.done, color: fresh.color,
+    });
+    return reply({...fresh, description});
+  });
+  const result = await client.updateDescription({description, etag: '"opened-list-version"', baseDescription: deckSnapshot.description}, record);
+  assert.deepEqual(result, {...fresh, description});
+  assert.equal(record.remote.snapshot.description, deckSnapshot.description);
+  assert.deepEqual(calls.map(call => call.method), [undefined, 'PUT']);
+});
+
+test('Deck description accepts an empty baseline and only sends an available fresh validator', async () => {
+  for (const {nativeFields, validator} of [
+    {nativeFields: {description: null, ETag: 'native-revision'}, validator: '"native-revision"'},
+    {nativeFields: {description: undefined}, validator: undefined},
+  ]) {
+    const current = {...deckSnapshot, ...nativeFields, permissions: {PERMISSION_EDIT: true}};
+    const {client, calls} = fixture((_url, options) => {
+      if (!options.method) return reply(current, 200, {ETag: 'W/"proxy-version"'});
+      assert.equal(options.method, 'PUT');
+      assert.equal(options.headers['If-Match'], validator);
+      return reply({...current, description: 'New Markdown'});
+    });
+    await client.updateDescription({description: 'New Markdown', baseDescription: ''}, deckRecord());
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('Deck description baseline does not bypass known overlap, target or permission conflicts', async () => {
+  const original = {description: 'Local draft', baseDescription: deckSnapshot.description};
+  const current = {...deckSnapshot, permissions: {PERMISSION_EDIT: true}, relatedBoard: {id: 2}};
+  for (const [changed, status, code] of [
+    [{description: 'Edited elsewhere'}, 200, 'CONFLICT'],
+    [{id: 8}, 200, 'CONFLICT'],
+    [{stackId: 4}, 200, 'CONFLICT'],
+    [{relatedBoard: {id: 4}}, 200, 'CONFLICT'],
+    [{archived: true}, 200, 'CONFLICT'],
+    [{}, 404, 'UNAVAILABLE'],
+    [{permissions: {PERMISSION_EDIT: false}}, 200, 'PERMISSION'],
+    [{relatedBoard: {id: 2, archived: true}}, 200, 'PERMISSION'],
+  ]) {
+    const {client, calls} = fixture((_url, options) => {
+      assert.equal(options.method, undefined);
+      return reply({...current, ...changed}, status);
+    });
+    await assert.rejects(client.updateDescription(original, deckRecord()), {code});
+    assert.equal(calls.length, 1);
+  }
+  const {client, calls} = fixture(() => assert.fail('Invalid baseline must fail before native reads'));
+  await assert.rejects(client.updateDescription({...original, baseDescription: null}, deckRecord()), {code: 'VALIDATION'});
+  await assert.rejects(client.updateDescription({...original, baseDescription: '\0'}, deckRecord()), {code: 'VALIDATION'});
+  await assert.rejects(client.updateDescription(original, {source: 'tasks'}), {code: 'VALIDATION'});
+  assert.equal(calls.length, 0);
+});
+
+test('Deck description rebase leaves a rejected conditional PUT as a conflict', async () => {
+  const {client, calls} = fixture((_url, options) => options.method === 'PUT'
+    ? reply('', 412) : reply({...deckSnapshot, permissions: {PERMISSION_EDIT: true}}, 200, {ETag: '"fresh"'}));
+  await assert.rejects(client.updateDescription({description: 'Local draft', baseDescription: deckSnapshot.description}, deckRecord()), {code: 'CONFLICT', status: 412});
+  assert.deepEqual(calls.map(call => call.method), [undefined, 'PUT']);
+  assert.equal(calls[1].headers['If-Match'], '"fresh"');
 });
 
 test('native date drags preserve task/event content, status, alarms, custom parameters and named zones across DST', async () => {

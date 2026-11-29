@@ -37,7 +37,7 @@ export function sourceRefreshFeedback({statuses=[], records=[]}={}) {
 
 // Shared source-result validation and merge semantics; extracted unchanged from
 // the Android host so session hosts cannot diverge on partial/denied reads.
-import {normalizeEventReminders} from "./event-details.mjs"
+import {EVENT_REPEATS,normalizeEventReminders} from "./event-details.mjs"
 const SOURCES = Object.freeze(["tasks", "calendar", "deck", "notes", "collectives"])
 const problem = (message, code) => Object.assign(new Error(message), {code})
 const clone = value => structuredClone(value)
@@ -59,6 +59,12 @@ export function validCalendarScheduling(collection) {
 export function validEventDetails(record) {
   if(record.source!=='calendar')return true
   if(record.location!==undefined&&typeof record.location!=='string')return false
+  const series=record.eventSeries
+  if(series!==undefined){
+    if(!shape(series,['repeat','start','end','allDay']) || !EVENT_REPEATS.includes(series.repeat) || series.repeat==='none' || typeof series.allDay!=='boolean')return false
+    const dateShape=series.allDay?/^\d{4}-\d{2}-\d{2}$/:/^\d{4}-\d{2}-\d{2}T/
+    if(![series.start,series.end].every(value=>typeof value==='string' && value.length<=32 && dateShape.test(value) && Number.isFinite(Date.parse(value))) || Date.parse(series.end)<Date.parse(series.start))return false
+  }
   if(record.unsupportedReminderCount!==undefined&&(!Number.isSafeInteger(record.unsupportedReminderCount)||record.unsupportedReminderCount<0))return false
   try { if(record.reminders!==undefined)normalizeEventReminders(record.reminders) }
   catch { return false }

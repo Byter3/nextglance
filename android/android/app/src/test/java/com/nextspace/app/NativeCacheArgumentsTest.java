@@ -41,7 +41,7 @@ public class NativeCacheArgumentsTest {
 
     @Test public void parsedPluginArgumentsRoundtripExistingPrivateFilesWithoutReset() throws Exception {
         var root = Files.createTempDirectory("cache-number-fixture").toFile();
-        var cache = new NativeCacheFile(root, (from, to) -> Files.move(from.toPath(), to.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE, java.nio.file.StandardCopyOption.REPLACE_EXISTING));
+        var cache = new NativeCacheFile(root, new NativeCacheFileTest.MemorySlots());
         String path = "cache/" + "a".repeat(64) + ".0.json", owner = "b".repeat(32);
         var begin = NativeCacheArguments.from(call("{\"operation\":\"beginWrite\",\"size\":3,\"ownerEpoch\":1}"));
         cache.owner(owner, begin.ownerEpoch());

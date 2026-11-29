@@ -24,7 +24,7 @@ const pathFor = (key, slot) => `cache/${key}.${slot}.json`
 export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes <= 0 || maxBytes > DEFAULT_MAX_BYTES) throw new RangeError('Cache limit must be between 1 byte and 50 MiB.')
   if (!files || !['size', 'read', 'write', 'remove'].every(method => typeof files[method] === 'function')) throw new TypeError('Cache file operations are incomplete.')
-  const queues = new Map(), validators = new Map(), validatedRevisions = new Map()
+  const queues = new Map(), validators = new Map(), validatedRevisions = new Map(), adoptedGenerations = new Map()
   // Keep only generation metadata, never a second in-memory copy of the archive.
   // A background writer/account restart invalidates this fast path by revision.
   const revisions = async key => typeof files.stat === 'function'
@@ -118,13 +118,16 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
     validatedLoads: true,
     load: async (key, validate) => queued(key, async () => {
       if (validate) validators.set(key, validate)
-      return (await current(key, validators.get(key)))?.value ?? null
+      const entry = await current(key, validators.get(key))
+      adoptedGenerations.set(key,entry?.generation ?? 0)
+      return entry?.value ?? null
     }),
     loadChanged: async key => queued(key, async () => {
       const known = validatedRevisions.get(key), before = await revisions(key)
-      if (known && sameRevisions(before, known.revisions)) return {changed:false}
+      const adopted = adoptedGenerations.get(key)
+      if (known && adopted === (known.previous?.generation ?? 0) && sameRevisions(before, known.revisions)) return {changed:false}
       const loaded = await current(key, validators.get(key))
-      if (known?.previous && loaded && loaded.generation <= known.previous.generation) return {changed:false}
+      if (adopted && loaded && loaded.generation <= adopted) return {changed:false}
       const checked = validatedRevisions.get(key)
       // Validation is not adoption: reconciliation/account guards may still
       // reject this candidate. Retain the prior proof until the caller commits.
@@ -135,15 +138,18 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       return {changed:true,value:loaded?.value ?? null,...(checked ? {confirm:()=>{
         if (validatedRevisions.get(key) !== pending) return false
         validatedRevisions.set(key,checked)
+        adoptedGenerations.set(key,loaded?.generation ?? 0)
         return true
       }} : {})}
     }),
-    save: async (key, value, {isCurrent = () => true} = {}) => queued(key, async () => {
+    save: async (key, value, {isCurrent = () => true, requireAdopted = false} = {}) => queued(key, async () => {
       const currentWrite = () => {if (!isCurrent()) throw failure('The cache write was cancelled.', 'CANCELLED')}
       currentWrite()
       const validate = validators.get(key)
       const previous = await current(key, validate, false)
       const known = validatedRevisions.get(key)
+      if (requireAdopted && (previous?.generation ?? 0) !== adoptedGenerations.get(key))
+        throw failure('A newer saved planner copy needs to be loaded before writing.', 'CANCELLED')
       const generation = (previous?.generation || 0) + 1
       if (!Number.isSafeInteger(generation)) throw failure('Account cache generation limit reached. Existing files were preserved.', 'CACHE_GENERATION')
       let text
@@ -157,18 +163,30 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       if (encoder.encode(text).length > maxBytes) throw failure('The account cache exceeds the device size limit.', 'CACHE_LIMIT')
       currentWrite()
       const target = pathFor(key, previous ? 1 - previous.slot : 0)
+      let writtenRevision
       try {
-        await files.write(target, text)
+        if (files.revisionWrites && !known?.revisions) throw failure('Saved cache changed before writing.', 'CANCELLED')
+        writtenRevision = await files.write(target, text, files.revisionWrites ? {slots: known.revisions.map(entry=>entry.revision)} : undefined)
         currentWrite()
         const after = await revisions(key), targetSlot = previous ? 1 - previous.slot : 0
         if (known?.revisions && after && after[1-targetSlot].size === known.revisions[1-targetSlot].size && after[1-targetSlot].revision === known.revisions[1-targetSlot].revision) {
           validatedRevisions.set(key, {validate, revisions: after, previous: {slot: targetSlot, generation}})
         } else validatedRevisions.delete(key)
+        adoptedGenerations.set(key,generation)
       } catch (error) {
         validatedRevisions.delete(key)
         let cancelled = false
         try {currentWrite()} catch {cancelled = true}
         if (cancelled) {
+          if (files.revisionWrites) {
+            // A background job may already have adopted or replaced this slot.
+            // Never remove a generation without its exact native commit receipt.
+            if (typeof writtenRevision === 'string') {
+              try { await files.remove(target, {revision:writtenRevision}) }
+              catch { throw failure('A cancelled cache write could not be invalidated. Saved files require recovery.', 'CACHE_REMOVE_FAILED') }
+            }
+            throw failure('The cache write was cancelled.', 'CANCELLED')
+          }
           // This key's queue still owns the target. A native write may finish
           // after its caller deadline; remove that abandoned generation before
           // another save or restart can treat it as a successful sync.
@@ -184,6 +202,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
     }),
     remove: async key => queued(key, async () => {
       validatedRevisions.delete(key)
+      adoptedGenerations.delete(key)
       const results = await Promise.allSettled([0, 1].map(slot => Promise.resolve().then(() => files.remove(pathFor(key, slot)))))
       if (results.some(result => result.status === 'rejected')) {
         // A revoked backup must not reappear if the newer snapshot is damaged.

@@ -45,6 +45,26 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 
 ## Current owner decisions
 
+- RELEASE-42 authorizes the final local Windows, Android and Nextcloud packages at **0.6.42/build44** for VIEW-20 and SYNC-27 after fast checks and source freeze. Use Windows file version **0.6.42.44** and Android versionCode **44**. Preserve prior packages and identities, and refresh `win/release/NextGlance-Latest.exe`.
+
+- RELEASE-41 authorizes the final local Windows portable package at **0.6.41/build43** for EDIT-27 after focused checks and source freeze. Use Windows file version **0.6.41.43**, preserve prior packages and existing identities, and refresh `win/release/NextGlance-Latest.exe`.
+
+- RELEASE-40 authorizes final local Windows, Android and Nextcloud packages at **0.6.40/build42** for EDIT-26 and SYNC-26 after focused checks and source freeze. Use Windows file version **0.6.40.42** and Android versionCode **42**. Preserve prior packages and existing identities, refresh `win/release/NextGlance-Latest.exe`, and keep packages local.
+
+- RELEASE-39 authorizes the final local Android APK at **0.6.39/versionCode41** for SYNC-25 and PRESENT-26 after fast checks and source freeze. Preserve prior APKs and the existing app, signing, account and storage identities. Keep the APK local.
+
+- RELEASE-38 authorizes the final local Android APK at **0.6.38/versionCode40** for SYNC-24 after fast checks and source freeze. Start the Android SQLite working copy from a fresh Nextcloud sync without importing legacy local data. Preserve the existing account, signing, application identity and cloud JSON protocol.
+
+- RELEASE-37 authorizes the final local Android APK at **0.6.37/versionCode39** for SYNC-22, SYNC-23, DIAG-04 and EDIT-25 after fast checks and source freeze. Preserve previous APKs and signing, application, account and storage identities. Windows and Nextcloud packages remain at 0.6.36.
+
+- RELEASE-36 authorizes final local Windows, Android and Nextcloud packages at **0.6.36/build38** for SYNC-21, DIAG-03, EDIT-23 and EDIT-24 after focused checks and source freeze. Use Windows file version **0.6.36.38** and Android versionCode **38**. Preserve previous versioned artifacts, signing and technical identities, and refresh `win/release/NextGlance-Latest.exe`.
+
+- RELEASE-35 authorizes final local Windows, Android and Nextcloud packages at **0.6.35/build37** for SYNC-20, PERF-23, WIDGET-10 and EDIT-22 after fast checks and source freeze. Use Windows file version **0.6.35.37** and Android versionCode **37**. Preserve prior versioned packages, signing, application, account and storage identities. Refresh `win/release/NextGlance-Latest.exe` and keep packages local.
+
+- RELEASE-34 authorizes final local Windows, Android and Nextcloud packages at **0.6.34/build36** for PERF-21 and PERF-22 after fast checks and source freeze. Use Windows file version **0.6.34.36** and Android versionCode **36**. Preserve versioned packages and signing, application, account and storage identities. Refresh `win/release/NextGlance-Latest.exe` and keep packages local.
+
+- RELEASE-33 authorizes the final local Android APK at **0.6.33/versionCode35** for SYNC-19 after fast checks and source freeze. Preserve prior packages and signing, application, account and storage identities. Keep the APK local. Windows and Nextcloud remain at 0.6.31.
+
 - RELEASE-32 authorizes the final local Android APK at **0.6.32/versionCode34** for SYNC-18 after fast checks and source freeze. Preserve prior APKs and signing, application, account and storage identities. Push the privacy-reviewed 0.6.31 and 0.6.32 source to the existing GitHub repository. Keep packages local. Windows and Nextcloud stay at 0.6.31.
 
 - RELEASE-31 authorizes final local Windows, Android and Nextcloud packages at **0.6.31/build33** for HISTORY-03, VIEW-19 and EDIT-21. Use Windows file version **0.6.31.33** and Android versionCode **33**. Preserve previous versioned artifacts, signing and technical identities. Refresh the stable Windows shortcut after packaging.

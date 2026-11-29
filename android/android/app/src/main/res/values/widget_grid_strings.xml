@@ -3,6 +3,9 @@
     <string name="widget_timeline_work">Tasks &amp; cards</string>
     <string name="widget_timeline_status">Status</string>
     <string name="widget_timeline_due">Due</string>
+    <string name="widget_show_rows">Show item list</string>
+    <string name="widget_show_chart">Show calendar grid</string>
+    <string name="widget_no_items_in_period">No items in this period</string>
     <string name="widget_enlarge_month">Enlarge for month grid</string>
     <string name="widget_open_day">Open day</string>
     <string name="widget_open_day_named">Open %1$s in Calendar</string>
