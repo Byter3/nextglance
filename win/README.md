@@ -4,6 +4,18 @@ This is the working Electron client. `electron/` contains the main process, prel
 
 The client consumes `@nextspace/contracts`, `@nextspace/core`, `@nextspace/ui` and `@nextspace/nextcloud-node` through package exports. UI dependencies are bundled during the frontend build. The Node connector and core runtime dependencies are included by Electron packaging.
 
+## Tray and floating windows
+
+Closing the main window keeps NextGlance in the Windows notification area. Click its tray icon to bring the planner forward. Right-click for saved floating windows or **Quit NextGlance**.
+
+Open **Floating windows** from the planner’s navigation menu. Pick a Space and page, give the window a name and choose **Create window**. Drag its heading to move it, resize its edges or use the pin to toggle always-on-top. Selecting an item opens it in the main planner. Closing an overlay keeps its definition available from the menu and tray. Open overlays also return at the next launch with their saved bounds and pin setting.
+
+## Adjust dates in Calendar
+
+In the Windows Calendar, drag the top or bottom of a timed item to adjust its start or finish. In an all-day row or Month view, drag the left or right edge by whole days. Drag the middle to move the entire interval. Check the preview and release to save, or press Escape to cancel. A deadline with only one date opens in the date editor if you need to give it a range.
+
+The item side panel pairs icons with its Details, Schedule, Links and Attachments labels. Deck cards also offer Comments.
+
 ## Work from the repository root
 
 Install the workspace once with `pnpm install` at the repository root. The established commands remain aliases for this client. Build, start and packaging commands below are reference instructions for an explicitly authorized playable-build milestone; regular coding uses targeted tests and no-emit type checks under [AGENTS.md](AGENTS.md).
@@ -49,7 +61,7 @@ UI fixture tests need the development server running. The connected desktop test
 
 ## Profile and identity
 
-The visible application name is **NextGlance**. The host explicitly keeps `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences; `NEXTSPACE_DATA_DIR` still selects an isolated profile when supplied. The `local.nextspace.workspace` app ID remains unchanged. The current release target is **0.6.42/build 44**. The Windows executable's numeric file version is `0.6.42.44`. It includes the approved [project icon](../docs/BRANDING.md) in the executable, window, favicon and shared interface. Final packages follow `win/release/NextGlance-<version>-Windows.exe`. Close any running copy before opening a newer portable executable. Previous artifacts are retained. Do not reset the user's profile, delete encrypted credentials, move cloud metadata or introduce a different schema to accommodate display naming or source relocation.
+The visible application name is **NextGlance**. The host explicitly keeps `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences; `NEXTSPACE_DATA_DIR` still selects an isolated profile when supplied. The `local.nextspace.workspace` app ID remains unchanged. The current release target is **0.6.51/build 53**. The Windows executable's numeric file version is `0.6.51.53`. It includes the approved [project icon](../docs/BRANDING.md) in the executable, window, favicon and shared interface. Final packages follow `win/release/NextGlance-<version>-Windows.exe`. Close any running copy before opening a newer portable executable. Previous artifacts are retained. Do not reset the user's profile, delete encrypted credentials, move cloud metadata or introduce a different schema to accommodate display naming or source relocation.
 
 In Settings & connection → Appearance, choose which weekdays receive weekend shading. Saturday and Sunday are selected initially; selecting no days is supported. The choice applies across this installation's pages and Spaces and stays local to this Windows profile.
 

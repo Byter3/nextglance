@@ -3,6 +3,7 @@ import { normalizeStatusMapping, mappedBoardColumns, effectiveStatusMapping, fil
 import { normalizeArrangements } from './planning-order.mjs'
 import { organizationMembership, organizationSourcePool } from './organization-tags.mjs'
 import { normalizeCompletedDays, workCompletionVisible } from './history.mjs'
+import { subtaskRelations } from './subtasks.mjs'
 const SOURCES = ['tasks', 'calendar', 'deck', 'notes', 'collectives']
 const VIEWS = ['overview', 'calendar', 'timeline', 'board', 'list']
 const ASSOCIATIONS = new Set(['for_event', 'scheduled_during', 'reference'])
@@ -51,7 +52,7 @@ export function filterCompletedWork(records, relations = [], view = 'overview', 
   if(showCompleted)return records
   if(view!=='board')return records.filter(record=>!action(record)||!isClosed(record))
   const cards=new Set(records.filter(record=>record.kind==='card'&&record.source==='deck').map(record=>record.id)),linked=new Set()
-  for(const edge of relations)if(['depends_on','related','reference'].includes(edge.type)){
+  for(const edge of relations)if(['depends_on','related','reference','subtask_of'].includes(edge.type)){
     if(cards.has(edge.fromId))linked.add(edge.toId)
     if(cards.has(edge.toId))linked.add(edge.fromId)
   }
@@ -201,10 +202,10 @@ export function allRelations(workspace, records) {
     if (seen.has(key)) continue
     seen.add(key); edges.push(edge)
   }
-  return edges
+  return edges.concat(subtaskRelations(workspace,records))
 }
 
-function scopeMembership(workspace, scopeId, availableIds=[]) {
+export function scopeMembership(workspace, scopeId, availableIds=[]) {
   const space = list(workspace.spaces).find(item => item.id === scopeId)
   const category = list(workspace.categories).find(item => item.id === scopeId)
   const project = list(workspace.projects).find(item => item.id === scopeId)
@@ -316,6 +317,10 @@ function selectionSettings(workspace, overrides) {
 }
 const matchesQuery = (record, query) => !query || [record.title, record.collectionTitle, ...(record.tags || [])].some(value => value?.toLocaleLowerCase().includes(query))
 
+export function plannerAssignmentAndQueryMatch(record, settings, username, normalizedQuery) {
+  return assignmentMatches(record, settings, username) && matchesQuery(record, normalizedQuery)
+}
+
 /** The open-work badge needs the same selection, not a complete sorted model.
  * Context associations only add events/notes/pages, never another work item. */
 export function countPlannerActions(state, overrides = {}) {
@@ -355,8 +360,7 @@ export function selectPlanner(state, overrides = {}) {
   const inScope = base.filter(record => scopeIds.has(record.id))
   const relations = allRelations(workspace, records)
   const openScope = filterCompletion(inScope)
-  const eligible = inScope.filter(record => assignmentMatches(record, settings, state.connection?.username))
-  const selected = filterCompletion(filterUnifiedStatuses(eligible.filter(record => matchesQuery(record, query)),effectiveStatusMapping(workspace,settings.scopeId,state.collections),overrides.statusIds))
+  const selected = filterCompletion(filterUnifiedStatuses(inScope.filter(record => plannerAssignmentAndQueryMatch(record,settings,state.connection?.username,query)),effectiveStatusMapping(workspace,settings.scopeId,state.collections),overrides.statusIds))
   const primaryIds = settings.scopeId === 'all' ? scopeIds : baseScopeRecordIds(workspace, base, settings.scopeId,membership)
   const contextRecordIds = selected.filter(record => !primaryIds.has(record.id)).map(record => record.id)
   const actions = selected.filter(action)

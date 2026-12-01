@@ -157,12 +157,22 @@ export function reorderIds(savedIds, visibleIds, draggedId, targetId, placement 
 export function boardTaskStacks(records, relations = []) {
   const byId = new Map(records.map(record => [record.id, record])), cards = orderBoardRecords(records.filter(record => record.kind === 'card' && record.source === 'deck'))
   const links = new Map(), parentByTask = {}, byCard = {}
+  const explicit = new Set()
+  for (const edge of relations) if (edge.type === 'subtask_of') {
+    explicit.add(edge.fromId)
+    const task = byId.get(edge.fromId), card = byId.get(edge.toId)
+    if (task?.kind !== 'task' || card?.kind !== 'card' || card.source !== 'deck' || !safeArrangementId(task.id) || !safeArrangementId(card.id) || own(parentByTask,task.id)) continue
+    parentByTask[task.id] = card.id
+    byCard[card.id] ||= {incoming:[],outgoing:[],subtasks:[]}
+    byCard[card.id].subtasks.push(task)
+  }
   for (const edge of relations) {
     if (edge.type !== 'depends_on') continue
     const from = byId.get(edge.fromId), to = byId.get(edge.toId)
     const card = from?.kind === 'card' && from.source === 'deck' && to?.kind === 'task' ? from : to?.kind === 'card' && to.source === 'deck' && from?.kind === 'task' ? to : null
     if (!card) continue
     const task = card === from ? to : from, direction = card === from ? 'incoming' : 'outgoing'
+    if (explicit.has(task.id)) continue
     if (!safeArrangementId(task.id) || !safeArrangementId(card.id)) continue
     if (!links.has(card.id)) links.set(card.id, new Map())
     const existing = links.get(card.id).get(task.id)

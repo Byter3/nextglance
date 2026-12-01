@@ -5,6 +5,8 @@ import path from 'node:path'
 import {chromium} from 'playwright'
 import {createServer} from 'vite'
 import {plannerFixture} from './fixtures.mjs'
+import {selectScope} from './ui-navigation.mjs'
+import {scopePreferenceStorageKey} from '@nextspace/core/scope-preferences.mjs'
 const root=path.resolve(import.meta.dirname,'..'),artifacts=path.join(root,'.runtime/unscheduled-trays')
 await mkdir(artifacts,{recursive:true})
 const server=await createServer({configFile:path.join(root,'win/vite.config.ts'),server:{host:'127.0.0.1',port:0,strictPort:false},logLevel:'error'})
@@ -17,14 +19,39 @@ try{
  const state=plannerFixture();state.workspace.planner.view='overview';state.storage.syncStatus='synced'
  state.workspace.relations.push({id:'tray-link',type:'depends_on',fromId:'task-undated',toId:'card-mine'})
  for(let index=0;index<2000;index++)state.records.push({id:`tray-task-${index}`,kind:'task',source:'tasks',title:`Fictional unscheduled ${index}`,collectionId:'tasks-work',collectionTitle:'Fixture tasks',readonly:false})
- await page.addInitScript(initial=>{const read=async()=>structuredClone(initial);window.workspaceApi={getState:read,refresh:read,syncWorkspace:read,openExternal:async()=>{},readDeckAttachments:async()=>({attachments:[]}),readRelatedResources:async()=>({resources:[]}),saveWorkspace:async()=>{throw Error('Unexpected write')}}},state)
+ const overviewKey=`nextspace.unscheduled-tray.v1:${scopePreferenceStorageKey(state.connection)}:all:overview`
+ await page.addInitScript(key=>{
+  if(localStorage.getItem(key)===null)localStorage.setItem(key,JSON.stringify({open:true,width:260,inline:false}))
+ },overviewKey)
+ await page.addInitScript(initial=>{
+  const read=async()=>structuredClone(initial)
+  window.workspaceApi={
+   getState:read,refresh:read,syncWorkspace:read,openExternal:async()=>{},
+   async readSavedCalendarWindow({scopeId,view,from,to}){
+    if(!window.__exerciseSavedWindows)return null
+    if(!Number.isFinite(from)||to<=from)throw Error('Invalid requested window')
+    const slice=await read(),task=slice.records.find(record=>record.id==='task-undated')
+    slice.records.unshift({...task,id:`saved-${scopeId}-${view}`,title:'A saved undated task'})
+    return slice
+   },
+   readDeckAttachments:async()=>({attachments:[]}),readRelatedResources:async()=>({resources:[]}),
+   saveWorkspace:async()=>{throw Error('Unexpected write')}
+  }
+ },state)
  await page.route('**/*',route=>route.request().url().startsWith(origin)||route.request().url().startsWith('data:')?route.continue():route.abort())
  await page.goto(origin,{waitUntil:'domcontentloaded',timeout:60000})
  const tray=()=>page.getByRole('complementary',{name:'Not scheduled',exact:true})
+ const hideRows=()=>page.getByRole('checkbox',{name:'Hide unscheduled items in timeline',exact:true})
+ const undatedRows=()=>page.locator('.timeline-row-label[data-record-id="task-undated"]')
  await tray().getByRole('button',{name:/Collect reference material/}).waitFor()
+ assert.equal(await hideRows().isChecked(),false,'Older Overview geometry had no row choice')
+ await undatedRows().waitFor()
+ assert.equal(await page.locator('.overview-calendar-pane [data-record-id="task-undated"]').count(),0)
+ await hideRows().check()
+ await undatedRows().waitFor({state:'detached'})
+ assert.ok(await tray().getByRole('button',{name:/Collect reference material/}).isVisible())
  await tray().getByRole('button',{name:/Collect reference material/}).hover()
  await page.locator('.timeline-row-label[data-record-id="card-mine"].hover-linked').waitFor()
- assert.equal(await page.locator('.timeline-row-label[data-record-id="task-undated"]').count(),0)
  assert.ok(await page.locator('.overview-work-pane .timeline-scroll').evaluate(e=>e.clientHeight)>100)
  assert.ok(await page.locator('.overview-calendar-pane .calendar-times-scroll').evaluate(e=>e.clientHeight)>100)
  const resize=()=>page.getByRole('separator',{name:'Resize unscheduled sidebar',exact:true})
@@ -36,7 +63,7 @@ try{
  assert.equal(await tray().count(),0)
  assert.ok(await page.locator('.overview-panels').evaluate(e=>e.clientWidth)>chartBefore+200)
  await page.getByRole('button',{name:'Show unscheduled sidebar',exact:true}).click()
- checks.push('Overview removes undated timeline rows, both aligned chart panes retain usable height, keyboard resize works, hidden tray releases width')
+ checks.push('Overview shows undated work by default and hides its row independently of the tray, calendar and tray geometry')
  assert.equal(await page.locator('.unscheduled-item').count(),40,'Thousands of undated items render a bounded page')
  await page.getByRole('tab',{name:'List',exact:true}).click()
  const query=page.getByRole('textbox',{name:'Search this view',exact:true});if(!await query.isVisible())await page.locator('#page-options-toggle').click()
@@ -53,8 +80,6 @@ try{
  assert.equal(await page.evaluate(()=>document.activeElement?.classList.contains('unscheduled-item')),true,'Keyboard paging restores row focus')
  checks.push('Two thousand undated items keep at most40 rendered rows during far-down Jump to and keyboard paging')
  await page.getByRole('tab',{name:'Timeline',exact:true}).click()
- const hideRows=()=>page.getByRole('checkbox',{name:'Hide unscheduled items in timeline',exact:true})
- const undatedRows=()=>page.locator('.timeline-list-entry[data-record-id="task-undated"],.timeline-row-label[data-record-id="task-undated"]')
  await tray().waitFor()
  assert.equal(await hideRows().isChecked(),false)
  assert.ok(await undatedRows().count()>0)
@@ -129,6 +154,7 @@ try{
  await page.getByRole('tab',{name:'Overview',exact:true}).click()
  await tray().waitFor()
  assert.equal(Number(await resize().getAttribute('aria-valuenow')),280,'Overview restores its independent per-page width')
+ assert.ok(await hideRows().isChecked(),'Explicit Overview row choice survives a restart')
  await page.getByRole('tab',{name:'Calendar',exact:true}).click()
  await tray().waitFor()
  assert.equal(Number(await resize().getAttribute('aria-valuenow')),savedWidth,'Calendar presentation survives app reload')
@@ -157,6 +183,31 @@ try{
   assert.equal(Number(await resize().getAttribute('aria-valuenow')),savedWidth,'Matching items restore saved tray size/visibility')
  }
  checks.push('Empty filtered trays leave all content width available on desktop and phone, then restore saved presentation when records return')
+ await page.setViewportSize({width:1600,height:980})
+ await page.evaluate(()=>{window.__exerciseSavedWindows=true})
+ await selectScope(page,'Freelance',{kind:'space'})
+ for(const view of ['Overview','Timeline']){
+  await page.getByRole('tab',{name:view,exact:true}).click()
+  const sliceRow=page.locator(`.timeline-row-label[data-record-id="saved-space-work-${view.toLowerCase()}"]`)
+  await sliceRow.waitFor()
+  await undatedRows().waitFor()
+  assert.equal(await hideRows().isChecked(),false,`A named Space has an independent default on ${view}`)
+  await hideRows().check()
+  await undatedRows().waitFor({state:'detached'})
+  await sliceRow.waitFor({state:'detached'})
+  assert.ok(await tray().getByRole('button',{name:/Collect reference material/}).isVisible())
+  await hideRows().uncheck()
+  await undatedRows().waitFor()
+ }
+ await selectScope(page,'My overview')
+ for(const view of ['Overview','Timeline']){
+  await page.getByRole('tab',{name:view,exact:true}).click()
+  assert.ok(await hideRows().isChecked(),`Switching Space preserves the original ${view} row choice`)
+  await hideRows().uncheck()
+  await undatedRows().waitFor()
+  await page.locator(`.timeline-row-label[data-record-id="saved-all-${view.toLowerCase()}"]`).waitFor()
+ }
+ checks.push('Scoped date-window replies admit undated rows in both work timelines in My overview and a named Space')
  assert.deepEqual(errors,[])
  console.log(JSON.stringify({result:'PASS',checks},null,2))
 }catch(error){await page?.screenshot({path:path.join(artifacts,'failure.png')}).catch(()=>{});throw error}

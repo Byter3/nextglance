@@ -34,6 +34,7 @@ test('public state projection handles thousands of source records without copyin
 
 test('9950-row worker status projections reuse detached source arrays until authority or data changes', t => {
   const base = {connection:{serverUrl:'https://example.test',username:'fixture'},metadata:{ready:true,privateMarker:'discarded'},
+    workspace:{identities:[{id:'one',key:'fixture-one'}]},recordIdAliases:{old:'one'},
     nativeWriteSources:['tasks','deck'], statuses:[{source:'tasks',state:'connected'}], collections:[
       {id:'list',source:'tasks',title:'Fixture list',readonly:false,remote:{privateMarker:'discarded'}},
       {id:'board',source:'deck',title:'Fixture board',readonly:false},
@@ -45,6 +46,10 @@ test('9950-row worker status projections reuse detached source arrays until auth
   const next=projector(status)
   assert.equal(next.records,first.records)
   assert.equal(next.collections,first.collections)
+  assert.equal(next.workspace,first.workspace)
+  assert.equal(next.recordIdAliases,first.recordIdAliases)
+  assert.notEqual(next.workspace,base.workspace)
+  assert.notEqual(next.recordIdAliases,base.recordIdAliases)
   assert.notEqual(next.statuses,status.statuses)
   assert.deepEqual(next,publicSnapshot(status))
   assert.notEqual(first.records[0].tags,base.records[0].tags)
@@ -69,4 +74,8 @@ test('9950-row worker status projections reuse detached source arrays until auth
   assert.equal(changed.collections,allowed.collections)
   const otherAccount=projector({...status,connection:{...status.connection,username:'another-fixture'}})
   assert.notEqual(otherAccount.collections,changed.collections)
+  assert.notEqual(otherAccount.workspace,changed.workspace)
+  const replacement=projector({...status,workspace:{identities:[]},recordIdAliases:{}})
+  assert.deepEqual(replacement.workspace,{identities:[]})
+  assert.deepEqual(replacement.recordIdAliases,{})
 })

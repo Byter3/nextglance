@@ -2,6 +2,7 @@ package com.nextspace.app;
 
 import com.google.gson.*;
 import java.util.*;
+import java.util.function.BiPredicate;
 
 /** Pure pixel-independent chart layout. Shared projection owns all membership and calendar semantics. */
 final class NativeWidgetChartLayout {
@@ -23,9 +24,48 @@ final class NativeWidgetChartLayout {
         String inline() { return String.join(" · ", List.of(status, dates, source).stream().filter(value -> !value.isBlank()).toList()); }
     }
     record Grid(int width, int height, double gutter, double header, double timedTop, List<Day> days,
-                List<Rule> hours, List<Mark> marks, int hiddenAllDay, String label) {}
+                List<Rule> hours, List<Mark> marks, int hiddenAllDay, String label, Rect nowLine) {}
     enum GridChoice { AUTOMATIC, CHART, ROWS }
     record GridPresentation(boolean switchable, boolean chart) {}
+    /** Switch to named rows whenever the chart has no readable, tappable depiction of a projected item. */
+    static boolean labelsReachable(JsonObject snapshot, Grid grid, int workHeight, float fontScale,
+                                   BiPredicate<String,Rect> calendarLabelFits, BiPredicate<String,Float> workLabelFits) {
+        return labelsReachable(snapshot,grid,workHeight,fontScale,true,calendarLabelFits,workLabelFits);
+    }
+    static boolean labelsReachable(JsonObject snapshot, Grid grid, int workHeight, float fontScale, boolean requireTap,
+                                   BiPredicate<String,Rect> calendarLabelFits, BiPredicate<String,Float> workLabelFits) {
+        if (grid.hiddenAllDay()>0 && workHeight==0) return false;
+        Set<String> visible=new HashSet<>();
+        for (var mark:grid.marks()) {
+            if ((requireTap && !mark.rect().actionable()) || !calendarLabelFits.test(mark.title(),mark.rect())) return false;
+            visible.add(mark.recordId());
+        }
+        if (workHeight>0) {
+            var plan=overviewPlan(snapshot,grid.width(),workHeight,fontScale);
+            if (plan.hidden()>0) return false;
+            var dependencies=overviewDependencies(snapshot,plan,grid.width(),fontScale);
+            for (int index=0;index<plan.lines().size();index++) {
+                var line=plan.lines().get(index);
+                if (line.heading()) continue;
+                if (line.height()<MIN_WORK_TARGET_HEIGHT) return false;
+                JsonObject row=line.row();
+                float width=(float)(grid.width()-grid.gutter()-21);
+                if (plan.workColumns().split()) width=plan.workColumns().titleWidth()-32;
+                else {
+                    if (plan.columns()) width=width*.57f-8;
+                    if (!plan.details() && !dependencies.fallback(index).isEmpty()) width*=.38f;
+                }
+                if (!workLabelFits.test(NativeWidgetPolicy.text(row,"title",""),width)) return false;
+                visible.add(NativeWidgetPolicy.text(row,"recordId",""));
+            }
+        }
+        for (JsonElement element:NativeWidgetPolicy.array(snapshot,"rows")) {
+            if (!element.isJsonObject()) continue;
+            var row=element.getAsJsonObject();
+            if ("item".equals(NativeWidgetPolicy.text(row,"type","")) && !visible.contains(NativeWidgetPolicy.text(row,"recordId",""))) return false;
+        }
+        return true;
+    }
     record Raster(int width, int height) { long bytes() { return (long) width * height * 4; } }
     record Fit(double scale, double x, double y) {
         Rect map(Rect value) { return new Rect(x + value.x * scale, y + value.y * scale, value.width * scale, value.height * scale); }
@@ -97,6 +137,12 @@ final class NativeWidgetChartLayout {
     }
     static GridPresentation gridPresentation(Grid grid, float fontScale, boolean positioned, boolean overview, GridChoice choice) {
         double dayWidth = grid.days().get(0).rect().width(), timeHeight = grid.height() - grid.timedTop();
+        if (!overview) {
+            // The chosen Calendar layout remains recognizable at ordinary launcher sizes.
+            // Named rows are always one tap away when a dense booking cannot fit its title.
+            boolean usable = grid.width() >= 154 && dayWidth >= 16 && grid.height() >= 76 && timeHeight >= 16;
+            return new GridPresentation(usable, usable && choice != GridChoice.ROWS);
+        }
         // Keep room for the title and three 44dp actions. Smaller time grids keep their usable rows.
         boolean switchable = grid.width() >= 180 && dayWidth >= 36 * fontScale && timeHeight >= 80 * fontScale;
         boolean widePeriod = grid.days().size() == 1 || grid.width() >= 440 * fontScale;
@@ -238,8 +284,9 @@ final class NativeWidgetChartLayout {
         double header = height >= 200 ? 46 : height >= 90 ? 26 : 18;
         double column = Math.max(1, (width - gutter) / dayCount);
         int suppliedLanes = Math.max(0, NativeWidgetPolicy.number(value, "allDayLanes", 0));
-        int visibleLanes = overview ? 0 : Math.min(suppliedLanes, height >= 140 ? 2 : height >= 80 ? 1 : 0);
-        double allDayHeight = visibleLanes * 18.0, timedTop = header + allDayHeight;
+        double laneHeight = Math.max(46, Math.ceil(32 * fontScale + 6));
+        int visibleLanes = overview ? 0 : Math.min(suppliedLanes, Math.min(3,(int)Math.max(0,(height-header-64*fontScale)/laneHeight)));
+        double allDayHeight = visibleLanes * laneHeight, timedTop = header + allDayHeight;
         double timedHeight = Math.max(1, height - timedTop - 2);
         double start = Math.max(0, Math.min(23, number(value, "hourStart", 8))) * 60;
         double end = Math.max(start + 60, Math.min(1440, number(value, "hourEnd", 18) * 60));
@@ -258,7 +305,7 @@ final class NativeWidgetChartLayout {
             JsonObject item = element.getAsJsonObject(); int lane = NativeWidgetPolicy.number(item, "lane", 0);
             if (lane < 0 || lane >= visibleLanes) { hidden++; continue; }
             double first = clamp(number(item, "startDay", 0), 0, dayCount), last = clamp(number(item, "endDay", first), first, dayCount);
-            if (last > first) marks.add(mark(item, new Rect(gutter + first * column + 1, header + lane * 18 + 1, Math.max(1, (last - first) * column - 2), 16), false));
+            if (last > first) marks.add(mark(item, new Rect(gutter + first * column + 1, header + lane * laneHeight + 1, Math.max(1, (last - first) * column - 2), laneHeight-2), false));
         }
         examined = 0;
         for (JsonElement element : NativeWidgetPolicy.array(value, "timed")) if (element.isJsonObject() && examined++ < 175) {
@@ -273,7 +320,14 @@ final class NativeWidgetChartLayout {
             double laneWidth = column / laneCount, inset = Math.min(1, laneWidth / 4);
             marks.add(mark(item, new Rect(gutter + (day + lane / (double) laneCount) * column + inset, y, laneWidth - inset * 2, h), point));
         }
-        return new Grid(width, height, gutter, header, timedTop, List.copyOf(days), List.copyOf(rules), List.copyOf(marks), hidden, NativeWidgetPolicy.text(value, "label", "Calendar"));
+        Rect nowLine = null;
+        double minute = number(value, "nowMinute", -1);
+        if (minute >= start && minute < end) for (Day day : days) if (day.today) {
+            double y = timedTop + (minute-start)/(end-start)*timedHeight;
+            nowLine = new Rect(day.rect.x, y, day.rect.width, 1.5);
+            break;
+        }
+        return new Grid(width, height, gutter, header, timedTop, List.copyOf(days), List.copyOf(rules), List.copyOf(marks), hidden, NativeWidgetPolicy.text(value, "label", "Calendar"),nowLine);
     }
     static List<Mark> actionable(Grid grid) {
         return grid.marks.stream().filter(mark -> mark.rect.actionable() && !mark.recordId.isBlank()

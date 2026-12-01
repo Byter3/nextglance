@@ -94,10 +94,14 @@ public class NextcloudSsoPlugin extends Plugin {
             switch(call.getString("operation","")){
                 case "size":{var stat=cache.stat(path,guard);result.put("size",stat.size()==null?JSONObject.NULL:stat.size());result.put("revision",stat.revision());result.put("prefix",stat.prefix());break;}
                 case "read":result.put("chunk",Base64.encodeToString(cache.read(path,numeric.offset(),numeric.length(),numeric.size(),call.getString("revision"),guard),Base64.NO_WRAP));break;
-                case "beginWrite":result.put("token",cache.begin(path,numeric.size(),epoch,owner,guard));break;
-                case "append":{
+                case "beginWrite":result.put("token",cache.begin(path,numeric.size(),epoch,owner,guard));result.put("gzip",true);break;
+                case "append":
+                case "appendGzip":{
                     String chunk=call.getString("chunk");if(chunk==null||chunk.length()>((NativeCacheFile.CHUNK+2)/3)*4||chunk.length()%4!=0||!chunk.matches("[A-Za-z0-9+/]*={0,2}"))throw new BridgeFailure("CACHE_FORMAT","Invalid cache chunk.");
-                    cache.append(path,token,epoch,owner,numeric.offset(),Base64.decode(chunk,Base64.NO_WRAP),guard);break;
+                    byte[] data=Base64.decode(chunk,Base64.NO_WRAP);
+                    if ("appendGzip".equals(call.getString("operation"))) cache.appendGzip(path,token,epoch,owner,numeric.offset(),numeric.length(),data,guard);
+                    else cache.append(path,token,epoch,owner,numeric.offset(),data,guard);
+                    break;
                 }
                 case "commit":{
                     org.json.JSONArray slots=call.getData().optJSONArray("slots");
@@ -227,6 +231,8 @@ public class NextcloudSsoPlugin extends Plugin {
     private final ThreadPoolExecutor browserAuthorization = NativeDeadline.executor("browser-authorization", 1, 4);
     private final ThreadPoolExecutor cacheRequests = new ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, new ArrayBlockingQueue<>(32));
     private final ThreadPoolExecutor editAdmission = NativeDeadline.executor("edit-admission", 1, 8);
+    private final ThreadPoolExecutor sourceViewReads = NativeDeadline.executor("source-view-read", 2, 8);
+    private final ThreadPoolExecutor sourceViewWrites = NativeDeadline.executor("source-view-write", 1, 8);
     private final ThreadPoolExecutor controls = NativeDeadline.executor("sync-control", 1, 4);
     private final ThreadPoolExecutor diagnosticRequests = NativeDeadline.executor("diagnostic-checkpoint", 1, 4);
     private final java.util.Set<TimedCall> pendingCalls = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -586,13 +592,46 @@ public class NextcloudSsoPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void sourceView(PluginCall call) {
+        String operation = call.getString("operation", "");
+        boolean read = "header".equals(operation) || "rows".equals(operation) || "manifest".equals(operation)
+                || "detail".equals(operation) || "readHeaderPart".equals(operation);
+        final String owner = call.getString("owner");
+        long ownerEpoch;
+        try {
+            ownerEpoch=NativeCacheArguments.number(call.getData().opt("ownerEpoch"),9_007_199_254_740_991L);
+            privateCache().owner(owner,ownerEpoch);
+        } catch (Exception error) {reject(call,error);return;}
+        localWork(call, read ? sourceViewReads : sourceViewWrites, "Saved source view", timed -> {
+            var session = NativeSyncRuntime.session(getContext(), call.getString("accountName"));
+            session.check();
+            String key = NativeLoginFlow.digest(session.account().serverUrl() + "\0" + session.account().username() + "\0" + session.account().name());
+            var store = new NativeSourceViewStore(NativeSyncDatabase.forContext(session.context()),key,() -> {
+                timed.check();
+                session.checkEpoch();
+                privateCache().checkOwner(owner,ownerEpoch);
+            });
+            try {
+                var input = com.google.gson.JsonParser.parseString(call.getData().toString()).getAsJsonObject();
+                var result = operation.startsWith("archive")
+                    ? NativeSyncRuntime.cacheOperation(()->store.execute(operation,input))
+                    : store.execute(operation,input);
+                session.check();
+                return new JSObject(result.toString());
+            } catch (android.database.sqlite.SQLiteException error) {
+                throw new BridgeFailure(read ? "CACHE_READ_FAILED" : "CACHE_WRITE_FAILED","The saved source view could not be accessed.");
+            }
+        });
+    }
+
+    @PluginMethod
     public void durableSync(PluginCall call) {
         final NativeSyncRuntime.Session session;
         try { session = NativeSyncRuntime.session(getContext(), call.getString("accountName")); }
         catch (Exception error) { reject(call, error); return; }
         String operation = call.getString("operation", "");
         ThreadPoolExecutor executor = switch (operation) {
-            case "enqueue", "retry", "discard" -> editAdmission;
+            case "enqueue", "enqueueChecklist", "retry", "discard" -> editAdmission;
             default -> cacheRequests;
         };
         localWork(call, executor, "Saved edit storage", timed -> {
@@ -614,6 +653,7 @@ public class NextcloudSsoPlugin extends Plugin {
                         if (!supported)
                             throw new BridgeFailure("UNAVAILABLE", "This Android JavaScript provider cannot send saved edits in the background.");
                         var entry = com.google.gson.JsonParser.parseString(call.getObject("entry", new JSObject()).toString()).getAsJsonObject();
+                        if (entry.has("checklist")) throw new BridgeFailure("VALIDATION", "Submit checklist tasks together.");
                         new NativeDurableEditPolicy(session.account(), entry, false);
                         scheduleDurableEdits(session, false);
                         session.checkEdit();
@@ -621,6 +661,39 @@ public class NextcloudSsoPlugin extends Plugin {
                         var row = database.enqueue(key, entry);
                         result.put("entry", new JSObject(row.toString()));
                         result.put("scheduled", scheduleDurableEdits(session, true));
+                    }
+                    case "readPlannerDocuments", "savePlannerDocuments" -> {
+                        var input = call.getArray("entries");
+                        if (input == null) throw new BridgeFailure("VALIDATION", "Missing planner document page.");
+                        boolean write = "savePlannerDocuments".equals(operation);
+                        var entries = com.google.gson.JsonParser.parseString(input.toString()).getAsJsonArray();
+                        var hits = NativePlannerDocumentCache.access(database, key, call.getString("generation"), entries,
+                                write, () -> { session.checkEdit(); timed.check(); });
+                        if (write) result.put("saved", true);
+                        else result.put("entries", new org.json.JSONArray(hits.toString()));
+                    }
+                    case "enqueueChecklist" -> {
+                        if (!supported || !NativeSyncRuntime.isDirect(getContext()))
+                            throw new BridgeFailure("UNAVAILABLE", "Background checklist delivery needs the direct connection.");
+                        var input=call.getArray("entries");
+                        if (input==null || input.length()<1 || input.length()>200)
+                            throw new BridgeFailure("VALIDATION","Choose 1–200 checklist rows.");
+                        var entries=com.google.gson.JsonParser.parseString(input.toString()).getAsJsonArray();
+                        var ids=new java.util.HashSet<String>();
+                        String cardKey=null;
+                        for (var value:entries) {
+                            var entry=value.getAsJsonObject();
+                            var policy=new NativeDurableEditPolicy(session.account(),entry,false);
+                            String keyForCard=policy.checklistCardKey();
+                            if (keyForCard==null || cardKey!=null && !cardKey.equals(keyForCard) || !ids.add(NativeDurableEditPolicy.editId(entry)))
+                                throw new BridgeFailure("VALIDATION","Invalid checklist selection.");
+                            cardKey=keyForCard;
+                        }
+                        if(!scheduleDurableEdits(session,false))
+                            throw new BridgeFailure("UNAVAILABLE","Android could not schedule these checklist tasks.");
+                        var saved=database.enqueueChecklist(key,entries,()->{session.checkEdit();timed.check();});
+                        result.put("entries",new org.json.JSONArray(saved.toString()));
+                        result.put("scheduled",scheduleDurableEdits(session,true));
                     }
                     case "retry" -> {
                         String id = call.getString("id");
@@ -681,8 +754,40 @@ public class NextcloudSsoPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void retainReadDenials(PluginCall call) {
+        localWork(call,controls,"Saving source access restrictions",timed->{
+            var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));
+            var denied=com.google.gson.JsonParser.parseString(call.getData().getJSONArray("denials").toString()).getAsJsonArray();
+            timed.check();NativeSyncRuntime.retainReadDenials(session,denied);return new JSObject();
+        });
+    }
+
+    @PluginMethod
     public void confirmSourceReads(PluginCall call) {
-        localWork(call,controls,"Source access verification",timed->{var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));timed.check();NativeSyncRuntime.verifiedReads(session,stringSet(call,"sources"));return new JSObject();});
+        localWork(call,controls,"Source access verification",timed->{
+            var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));
+            var sources=stringSet(call,"sources");
+            timed.check();
+            boolean eligible=call.getData().has("davReceipt") && sources.containsAll(java.util.Set.of("tasks","calendar"))
+                    && NativeSyncRuntime.isDirect(getContext()) && NativeSyncRuntime.readDenials(getContext(),session.account()).isEmpty();
+            NativeSyncRuntime.verifiedReads(session,sources);
+            JSObject result=new JSObject();
+            if(eligible) {
+                var store=NativeDavForegroundReceipt.store(session);
+                var proof=com.google.gson.JsonParser.parseString(call.getObject("davReceipt").toString()).getAsJsonObject();
+                boolean saved=NativeSyncRuntime.cacheOperation(()->{
+                    if(!NativeSyncRuntime.isForeground() || !NativeSyncRuntime.readDenials(getContext(),session.account()).isEmpty())return false;
+                    return store.save(proof,store.environment(session),()->{
+                        timed.check();session.checkEpoch();
+                        if(!NativeSyncRuntime.isForeground() || !NativeSyncRuntime.readDenials(getContext(),session.account()).isEmpty())
+                            throw NativeSyncPolicy.failure("CANCELLED","Source access changed before the calendar checkpoint was recorded.");
+                    });
+                });
+                result.put("davReceiptSaved",saved);
+                android.util.Log.i("NextGlanceSync","DAV foreground receipt saved="+saved+" reason="+store.reason());
+            }
+            return result;
+        });
     }
 
     @PluginMethod
@@ -848,6 +953,8 @@ public class NextcloudSsoPlugin extends Plugin {
         browserAuthorization.shutdownNow();
         cacheRequests.shutdownNow();
         editAdmission.shutdownNow();
+        sourceViewReads.shutdownNow();
+        sourceViewWrites.shutdownNow();
         controls.shutdownNow();
         diagnosticRequests.shutdownNow();
         deadlines.shutdownNow();

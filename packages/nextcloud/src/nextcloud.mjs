@@ -10,13 +10,14 @@ import { DAV_SCAN_LIMITS, davDownloadReservation, roundRobinDavJobs, DavResource
 import { syncDiagnostic } from './sync-diagnostics.mjs';
 import {sourceSelection, checkedResourceEntry, validResourceLocator, httpEtag, completeDeckStacks} from './resource-cache-policy.mjs';
 import {sanitizeDiagnosticInput} from '@nextspace/core/performance-diagnostics.mjs';
-import {DAV_PROJECTION_VERSION, davProjectionWindow, checkedDavToken, checkedDavCheckpoint, davCheckpointCompatible, davInventoryCompatible, checkedDavResourceIndex} from './dav-checkpoint-policy.mjs';
+import {DAV_PROJECTION_VERSION, davProjectionWindow, checkedDavToken, checkedDavCheckpoint, davCheckpointCompatible, davInventoryCompatible, checkedDavResourceIndex, reuseTimedDavEvent, restoredDavBodies} from './dav-checkpoint-policy.mjs';
 import {calendarContentEquivalent, calendarDeletePreflight} from './calendar-representation.mjs';
 import {normalizeEventDetails} from '@nextspace/core/event-details.mjs';
 import {eventAlarmDetails, replaceEventReminders} from './event-alarms.mjs';
 import {eventMailbox, normalizeEventAttendees, normalizeEventParticipation} from '@nextspace/core/event-scheduling.mjs';
 import {eventSchedulingDetails, eventStructureReason, applyEventAuthority, replaceEventAttendees, simpleEventRepeat} from './event-scheduling.mjs';
 import {mergeDavDelta,davMemberHref,davSyncCollectionBody,davMultigetBody} from './dav-delta-policy.mjs';
+import {normalizeTimelineScope,TIMELINE_SOURCES} from '@nextspace/core/timeline-refresh.mjs';
 
 const DAY = 86_400_000;
 const MAX_BODY = 24 * 1024 * 1024;
@@ -26,6 +27,29 @@ const MAX_PLANNER_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_PLANNER_CACHE_ENTRIES = 32;
 const DECK_DETACH_BUDGET_MS = 25_000;
 const DECK_SHARE_BUDGET_MS = 75_000;
+async function readCollectionGroups(items, width, context, read) {
+  const results = new Array(items.length);
+  let next = 0, failure;
+  const checkActive = () => {
+    context?.checkActive();
+    if (failure) throw failure;
+  };
+  async function worker() {
+    try {
+      while (next < items.length) {
+        checkActive();
+        const index = next++;
+        results[index] = await read(items[index], index, checkActive);
+      }
+    } catch (error) {
+      // Drain in-flight siblings before publishing a fatal error or clearing caches.
+      if (!failure || error?.code === 'AUTH') failure = error;
+    }
+  }
+  await Promise.all(Array.from({length:Math.min(width,items.length)}, worker));
+  checkActive();
+  return results;
+}
 function mobileDavContext(isActive = () => true, extra = {}) {
   return {scan: null, isActive, authError: null, cancelError: null, checkActive() {
     if (this.cancelError) throw this.cancelError;
@@ -469,6 +493,15 @@ function replaceCalendarTags(component, tags) {
   component.addProperty(categories);
 }
 
+function deckCommentText(row, cardId) {
+  if (!nativeNumber(row?.id) || String(row.objectId) !== cardId || typeof row.message !== 'string' ||
+      typeof row.creationDateTime !== 'string' || !Number.isFinite(Date.parse(row.creationDateTime))) {
+    throw fail('Deck returned an invalid card comment.', 'FORMAT');
+  }
+  const author = [row.actorDisplayName, row.actorId].find(value => typeof value === 'string' && value.trim());
+  return {id: String(row.id), author: author || 'Unknown author', message: row.message, createdAt: row.creationDateTime};
+}
+
 function deckLabels(labels) {
   return list(labels).filter(label => nativeNumber(label?.id) && typeof label.title === 'string' && label.title).map(label => ({id: String(label.id), title: label.title, ...(normalizeColor(label.color) ? {color: normalizeColor(label.color)} : {})}));
 }
@@ -589,6 +622,7 @@ export class NextcloudClient {
   #accountUser;
   #includeTheme;
   #davConcurrentReads;
+  #concurrentCollectionReads;
   #themeImage;
   #plannerDirectories = new Set();
   #plannerJsonCache = new Map();
@@ -596,6 +630,11 @@ export class NextcloudClient {
   #plannerJsonEpoch = 0;
   #deckAttachments = new Map();
   #noteTags = new Map();
+  #incrementalNotes;
+  #notesBaseline;
+  #notesEpoch = 0;
+  #notesAccessEpoch = 0;
+  #notesRead = 0;
   #attachmentReads = new Map();
   #noteTagReads = new Map();
   #knownDeckAttachments = new Set();
@@ -613,12 +652,16 @@ export class NextcloudClient {
   #davNoDelta = new Set();
   #davNoMultiget = new Set();
   #revokedResources = new Set();
+  #timelineFilesReader;
+  #timelineBoardVersions = new Map();
+  #davWindowResources = new DavResourceCache({maxBytes: 8 * 1024 * 1024, maxEntries: 2048});
+  #davWindowCollections = new Map();
 
   /**
    * Delegated authentication is for a host-owned authenticated transport such as
    * Nextcloud Android SSO. Its account password never enters this client.
    * @param {{serverUrl: string, username: string, appPassword?: string, accountUser?: string}} credentials
-   * @param {{fetch?: (url: string, options: any) => Promise<any>, now?: () => Date, elapsedNow?: () => number, includeTheme?: boolean, runtime?: {sha256: (value: string) => string, randomUUID: () => string}, authentication?: 'password'|'delegated', davReadMode?: 'report'|'propfind-get', davConcurrentReads?:1|2, fileLookupMode?: 'search'|'notes-propfind', accountKey?:string, resourceCache?: {get: Function, getMany?: Function, list?:Function, put: Function, remove: Function, prune: Function, retainCollections: Function, clear: Function}}} [options]
+   * @param {{fetch?: (url: string, options: any) => Promise<any>, now?: () => Date, elapsedNow?: () => number, includeTheme?: boolean, incrementalNotes?: boolean, runtime?: {sha256: (value: string) => string, randomUUID: () => string}, authentication?: 'password'|'delegated', davReadMode?: 'report'|'propfind-get', davConcurrentReads?:1|2, concurrentCollectionReads?:1|2, fileLookupMode?: 'search'|'notes-propfind', accountKey?:string, resourceCache?: {get: Function, getMany?: Function, list?:Function, put: Function, remove: Function, prune: Function, retainCollections: Function, clear: Function}}} [options]
    */
   constructor(credentials, options = {}) {
     const {serverUrl, username, appPassword, accountUser} = credentials;
@@ -637,7 +680,9 @@ export class NextcloudClient {
     this.#now = now;
     this.#elapsedNow = options.elapsedNow ?? (() => performance.now());
     this.#includeTheme = options.includeTheme !== false;
+    this.#incrementalNotes = options.incrementalNotes === true;
     this.#davConcurrentReads = davReadMode === 'report' && options.davConcurrentReads === 2 ? 2 : 1;
+    this.#concurrentCollectionReads = davReadMode === 'report' && options.concurrentCollectionReads === 2 ? 2 : 1;
     this.#runtime = runtime;
     this.#davReadMode = davReadMode;
     this.#fileLookupMode = fileLookupMode;
@@ -664,8 +709,19 @@ export class NextcloudClient {
 
   primeDavState({accountKey, records, collections, checkpoint} = {}) {
     this.#davSnapshots.clear(); this.#davStaleSnapshots.clear(); this.#davEpoch++;
-    if (accountKey !== this.#davAccountKey) return false;
+    if (accountKey !== this.#davAccountKey || checkpoint?.accountKey && checkpoint.accountKey !== accountKey ||
+        !Array.isArray(records) || !Array.isArray(collections)) return false;
     const checked = checkedDavCheckpoint(checkpoint, {accountKey, serverUrl: this.serverUrl, records, collections});
+    const certified = new Set(checked?.collections.map(entry => entry.href));
+    const candidates = new Map();
+    for (const collection of collections) {
+      const href = collection?.remote?.href;
+      if (href && !certified.has(href) && !this.#revokedResources.has(href) && ['tasks','calendar'].includes(collection.source) &&
+          collection.id === this.id(collection.source,href)) candidates.set(collection.id,collection);
+    }
+    if (candidates.size) for (const body of restoredDavBodies(records, candidates, this.serverUrl)) {
+      this.#davResources.seed(body.collection, body.href, body);
+    }
     if (!checked) return false;
     const rows = new Map(records.filter(record => record?.identity?.key).map(record => [record.identity.key, record]));
     for (const entry of checked.collections) this.#davSnapshots.set(entry.href, davSnapshot(entry, new Map(entry.resources.flatMap(resource => [...resource.taskKeys, ...resource.eventKeys]).map(key => [key, rows.get(key)]))));
@@ -695,7 +751,14 @@ export class NextcloudClient {
   }
 
   async request(target, options = {}) {
-    const response = await request(this.#fetch, this.serverUrl, target, { priority: 'high', ...options, headers: { Accept: 'application/json', 'OCS-APIRequest': 'true', ...options.headers, ...(this.#authorization ? {Authorization: this.#authorization} : {}) } });
+    const noteWrite = this.#incrementalNotes && ['POST','PUT','PATCH','DELETE'].includes(options.method) &&
+      /\/(?:index\.php\/apps\/notes\/api\/v1\/notes|remote\.php\/dav\/systemtags-relations\/files)(?:\/|$)/.test(new URL(target, this.serverUrl + '/').pathname);
+    if (noteWrite) this.#forgetNotes();
+    let response;
+    try {
+      response = await request(this.#fetch, this.serverUrl, target, { priority: 'high', ...options, headers: { Accept: 'application/json', 'OCS-APIRequest': 'true', ...options.headers, ...(this.#authorization ? {Authorization: this.#authorization} : {}) } });
+    } finally { if (noteWrite) this.#forgetNotes(); }
+    if (this.#incrementalNotes && response.status === 401) this.#forgetNotes(true);
     if (response.status >= 200 && response.status < 300 && ['PUT', 'POST', 'DELETE', 'PATCH', 'MOVE'].includes(options.method)) {
       const href = sameOrigin(this.serverUrl, target), url = new URL(href);
       this.#plannerJsonEpoch++;
@@ -705,6 +768,7 @@ export class NextcloudClient {
         if (this.#davSnapshots.has(collection)) this.#davStaleSnapshots.set(collection, this.#davSnapshots.get(collection));
         this.#davSnapshots.delete(collection); this.#davEpoch++;
         this.#davResources.remove(collection, href);
+        this.#davWindowResources.remove(collection, href);
         await this.resourceOperation('remove', {kind: 'dav', collection, href});
       }
       const board = /^(.*\/index\.php\/apps\/deck\/api\/v1\.0\/boards\/\d+)(?:\/|$)/.exec(href);
@@ -757,21 +821,32 @@ export class NextcloudClient {
   }
 
   async revokeResources(kind, collection, context) {
+    if (!kind && this.#incrementalNotes) this.#forgetNotes(true);
     this.#cacheEpoch++;
     if (!kind || kind === 'dav') { this.#davEpoch++; if (collection) {this.#davSnapshots.delete(collection);this.#davStaleSnapshots.delete(collection);} else {this.#davSnapshots.clear();this.#davStaleSnapshots.clear();} }
     if (collection) {
       this.#revokedResources.add(collection);
-      if (kind === 'dav') this.#davResources.deleteCollection(collection);
+      if (kind === 'dav') {
+        this.#davResources.deleteCollection(collection);
+        this.#davWindowResources.deleteCollection(collection);
+        this.#davWindowCollections.delete(collection);
+      }
       await this.resourceOperation('prune', {kind, collection, hrefs: []});
-    } else { this.#davResources.clear(); await this.resourceOperation('clear'); }
+    } else {
+      this.#davResources.clear();
+      this.#davWindowResources.clear();
+      this.#davWindowCollections.clear();
+      await this.resourceOperation('clear');
+    }
     context?.checkActive();
   }
 
   async revokeSourceResources(source) {
+    if (source === 'notes' && this.#incrementalNotes) this.#forgetNotes(true);
     const kind = ['tasks', 'calendar'].includes(source) ? 'dav' : source === 'deck' ? 'deck' : null;
     if (!kind) return;
     this.#cacheEpoch++;
-    if (kind === 'dav') {this.#davResources.clear();this.#davSnapshots.clear();this.#davStaleSnapshots.clear();this.#davEpoch++;}
+    if (kind === 'dav') {this.#davResources.clear();this.#davWindowResources.clear();this.#davWindowCollections.clear();this.#davSnapshots.clear();this.#davStaleSnapshots.clear();this.#davEpoch++;}
     await this.resourceOperation('retainCollections', {kind, collections: []});
   }
 
@@ -862,6 +937,7 @@ export class NextcloudClient {
   async discover(context, {includeTheme = this.#includeTheme} = {}) {
     const identity = ocsData(await this.sourceRequest(context, this.url('ocs/v2.php/cloud/user?format=json')));
     if (typeof identity?.id !== 'string' || !identity.id) throw fail('Nextcloud did not return your account identity.', 'FORMAT');
+    if (identity.id !== this.username && this.#incrementalNotes) this.#forgetNotes(true);
     if (this.#accountUser && identity.id !== this.#accountUser) throw fail('Saved sign-in information now identifies a different Nextcloud account. Reconnect before syncing.', 'IDENTITY');
     this.username = identity.id;
     this.#accountUser = identity.id;
@@ -932,7 +1008,93 @@ export class NextcloudClient {
     };
   }
 
-  async readAll({sources, isActive = () => true, onProgress, onSource, onCollections, onTheme, onDavProgress, calendarHistoryDays, calendarWindow} = {}) {
+  timelineSources(scope, sources = TIMELINE_SOURCES) {
+    return TIMELINE_SOURCES.filter(source => {
+      if (!sources.includes(source)) return false;
+      const prefix = this.id(source, '');
+      return scope.collectionIds === null || scope.collectionIds.some(id => id.startsWith(prefix));
+    });
+  }
+
+  /** Inspect only collection validators. Never promote a probe to source freshness. */
+  async checkTimeline(input, {isActive = () => true} = {}) {
+    const scope = normalizeTimelineScope(input);
+    if (!scope) throw fail('Choose a valid Timeline range and sources.', 'VALIDATION');
+    const sources = this.timelineSources(scope);
+    if (!sources.length) return null;
+    const context = mobileDavContext(isActive, {deadline:Date.now()+12_000,timeoutMessage:'Timeline update check timed out.'});
+    const ids = scope.collectionIds === null ? null : new Set(scope.collectionIds);
+    const davSources = sources.filter(source => source !== 'deck');
+    const readDavVersions = async () => {
+      const calendars = await this.discoverCalendars(() => context.checkActive(), context, {includeOutbox:false});
+      return calendars.flatMap(calendar => davSources.flatMap(source => {
+        const id = this.id(source, calendar.href);
+        if (!calendar.components.includes(source === 'tasks' ? 'VTODO' : 'VEVENT') || ids && !ids.has(id)) return [];
+        return [[id, calendar.token?.kind, calendar.token?.value, calendar.readonly, calendar.title]];
+      }));
+    };
+    const readDeckVersions = async () => {
+      const base = 'index.php/apps/deck/api/v1.0';
+      const inventory = assertStatus(await this.sourceRequest(context,this.url(`${base}/boards`),{headers:{'Content-Type':'application/json'}}));
+      const boards = jsonBody(inventory);
+      if (!Array.isArray(boards) || boards.some(board => !nativeNumber(board?.id))) throw fail('Deck returned an incomplete board inventory.','FORMAT');
+      const visible = boards.filter(board => !board.deletedAt && !board.archived && (!ids || ids.has(this.id('deck', board.id))));
+      if (visible.length > 16) {
+        const etag = scope.collectionIds === null && httpEtag(inventory.headers.get('ETag'));
+        if (!etag) throw fail('Too many Deck boards for a Timeline update check.','LIMIT');
+        return [['deck-inventory',etag]];
+      }
+      const versions = [];
+      for (const board of visible) {
+        context.checkActive();
+        const id = this.id('deck', board.id), saved = this.#timelineBoardVersions.get(id);
+        const response = assertStatus(await this.sourceRequest(context,this.url(`${base}/boards/${encode(board.id)}`),{
+          headers:{'Content-Type':'application/json',...(saved ? {'If-None-Match':saved} : {})},allowNotModified:Boolean(saved),
+        }),saved ? [304] : []);
+        const etag = response.status === 304 ? saved : httpEtag(response.headers.get('ETag'));
+        if (etag) {
+          if (this.#timelineBoardVersions.size >= 128) this.#timelineBoardVersions.clear();
+          this.#timelineBoardVersions.set(id,etag);
+        } else this.#timelineBoardVersions.delete(id);
+        versions.push([id,etag || null,board.lastModified ?? null,board.permissions?.PERMISSION_EDIT===true,board.title]);
+      }
+      return versions;
+    };
+    const knownUnavailable = async (reader, family) => {
+      try { return await reader(); }
+      catch (error) {
+        if (['UNAVAILABLE','PERMISSION'].includes(error.code) || error.status === 404) return [[family,error.code || 'UNAVAILABLE']];
+        throw error;
+      }
+    };
+    const result = await Promise.all([
+      davSources.length ? knownUnavailable(readDavVersions,'dav') : [],
+      sources.includes('deck') ? knownUnavailable(readDeckVersions,'deck') : [],
+    ]);
+    context.checkActive();
+    return this.#runtime.sha256(JSON.stringify(result.flat().sort((left,right)=>left[0].localeCompare(right[0]))));
+  }
+
+  /** Keep windowed reports and Files-only inventories out of the full archive's checkpoint. */
+  async readTimeline(input, {isActive = () => true, sources = TIMELINE_SOURCES} = {}) {
+    const scope = normalizeTimelineScope(input);
+    if (!scope) throw fail('Choose a valid Timeline range and sources.', 'VALIDATION');
+    const selected = this.timelineSources(scope, sources);
+    if (!selected.length) return {records:[],collections:[],statuses:[]};
+    let reader = this;
+    if (this.#davReadMode === 'propfind-get') {
+      this.#timelineFilesReader ??= new NextcloudClient({serverUrl:this.serverUrl,username:this.username,accountUser:this.username},{
+        authentication:'delegated',fetch:this.#fetch,runtime:this.#runtime,now:this.#now,elapsedNow:this.#elapsedNow,davReadMode:'propfind-get',includeTheme:false,onDiagnostic:this.#onDiagnostic,
+      });
+      reader = this.#timelineFilesReader;
+      reader.#authorization = this.#authorization;
+      reader.discovered = this.discovered;
+      reader.capabilities = this.capabilities;
+    }
+    return reader.readAll({sources:selected,calendarWindow:scope,timelineScope:scope,isActive});
+  }
+
+  async readAll({sources, isActive = () => true, onProgress, onSource, onCollections, onTheme, onDavProgress, calendarHistoryDays, calendarWindow, timelineScope, includeIntermediateCheckpoints = true, captureDavDiscovery = false} = {}) {
     const selected = sourceSelection(sources);
     let lastProgress = 0;
     const progress = (group, stage, completed, total, message, force = false) => {
@@ -946,7 +1108,9 @@ export class NextcloudClient {
       }
     };
     const projectionWindow = calendarHistoryDays !== undefined || calendarWindow !== undefined ? davProjectionWindow(this.#now().getTime(), {calendarHistoryDays, calendarWindow}) : undefined;
-    const davContext = mobileDavContext(isActive, {deadline: Date.now() + 120_000, selected, progress, publishCollections, onDavProgress, projectionWindow});
+    const capture = captureDavDiscovery && this.#davReadMode === 'report' && this.#resourceCache && projectionWindow && !calendarWindow && !timelineScope &&
+      selected.includes('tasks') && selected.includes('calendar') ? {digests:[], complete:true, calendars:[]} : null;
+    const davContext = mobileDavContext(isActive, {deadline: Date.now() + 120_000, selected, progress, publishCollections, onDavProgress, projectionWindow, timelineScope, boundedCalendar:calendarWindow !== undefined});
     davContext.checkActive();
     const stamp = this.#now().toISOString();
     const errorStatus = (source, error, stage = 'source-read') => {
@@ -964,12 +1128,12 @@ export class NextcloudClient {
     progress(selected, 'discovery', 0, undefined, 'Checking Nextcloud source access', true);
     if (!this.discovered) {
       try {
-        const discovery = await this.discover(davContext);
+        const discovery = await this.discover(davContext, timelineScope ? {includeTheme:false} : undefined);
         if (Object.hasOwn(discovery, 'theme')) themeResult = { theme: discovery.theme };
       }
       catch (error) { if (['AUTH', 'PERMISSION'].includes(error.code)) await this.revokeResources(); return discoveryFailure(error); }
     } else {
-      try { if (await this.refreshCapabilities(davContext) && this.#includeTheme) themeResult = await this.readTheme(davContext); }
+      try { if (!timelineScope && await this.refreshCapabilities(davContext) && this.#includeTheme) themeResult = await this.readTheme(davContext); }
       catch (error) {
         if (error.code === 'CANCELLED') throw error;
         if (error.code === 'AUTH') { await this.revokeResources(); return discoveryFailure(error); }
@@ -983,7 +1147,13 @@ export class NextcloudClient {
       catch { /* Appearance observers are independent of source reads. */ }
     }
     const publish = result => {
-      if (typeof onSource === 'function' && isActive()) {try {onSource({records:result.records,collections:result.collections,statuses:[result.status],davCheckpoint:this.davCheckpoint()});} catch { /* A presentation observer cannot change source results. */ }}
+      if (typeof onSource === 'function' && isActive()) {
+        try {
+          const part = {records:result.records, collections:result.collections, statuses:[result.status]};
+          if (includeIntermediateCheckpoints) part.davCheckpoint = this.davCheckpoint();
+          onSource(part);
+        } catch { /* A presentation observer cannot change source results. */ }
+      }
       this.diagnostic({kind:'source',source:result.status.source,stage:result.status.state === 'connected' ? 'finish' : 'error',count:result.records.length,success:result.status.state === 'connected',code:result.status.errorCode});
       return result;
     };
@@ -1000,16 +1170,18 @@ export class NextcloudClient {
     // Android's Files SSO supports PROPFIND + GET, not REPORT. Share bounded
     // downloads between task/event projections of the same calendar resources.
     davContext.checkActive();
-    const dav = selected.some(source => ['tasks', 'calendar'].includes(source)) ? this.discoverCalendars(() => davContext.checkActive(), davContext).then(available => {
+    const dav = selected.some(source => ['tasks', 'calendar'].includes(source)) ? this.discoverCalendars(() => davContext.checkActive(), davContext, {capture}).then(available => {
       davContext.checkActive();
+      if (capture) capture.calendars = available.filter(calendar => calendar.components.some(component => component === 'VTODO' || component === 'VEVENT'));
       // Permission discovery is complete before potentially large resource
       // scans. Publish only authority, never pretend the content is refreshed.
+      const scoped = timelineScope?.collectionIds == null ? available : available.map(calendar => ({...calendar,components:calendar.components.filter(component => timelineScope.collectionIds.includes(this.id(component==='VTODO'?'tasks':'calendar',calendar.href)))})).filter(calendar => calendar.components.length);
       if (typeof onCollections === 'function') {
         const sources = selected.filter(source => ['tasks', 'calendar'].includes(source));
-        const collections = this.davCollections(sources, available);
+        const collections = this.davCollections(sources, scoped);
         publishCollections({sources, collections});
       }
-      return available;
+      return scoped;
     }) : null;
     const readers = {tasks: async () => this.readDav('tasks', await dav, davContext), calendar: async () => this.readDav('calendar', await dav, davContext), notes: () => this.readNotes(davContext), deck: () => this.readDeck(davContext), collectives: () => this.readCollectives(davContext)};
     const results = await Promise.all(selected.map(source => collect(source, readers[source])));
@@ -1018,62 +1190,152 @@ export class NextcloudClient {
     if (!isActive()) throw fail('The source refresh was cancelled.', 'CANCELLED');
     if (davContext.authError) await this.revokeResources();
     progress(selected, 'source-read', selected.length, selected.length, 'Source check finished', true);
-    return { records: results.flatMap(r => r.records), collections: results.flatMap(r => r.collections), statuses: results.map(r => r.status), davCheckpoint:this.davCheckpoint(), ...themeResult, ...(davContext.cacheWarning ? {cacheWarning: davContext.cacheWarning} : {}) };
+    const davCheckpoint = this.davCheckpoint();
+    const statuses = results.map(r => r.status);
+    let davDiscoveryStamp;
+    if (capture?.complete && capture.digests.length >= 3 && capture.calendars.length && !davContext.cacheWarning && !davContext.authError &&
+        statuses.filter(status => ['tasks','calendar'].includes(status.source)).every(status => status.state === 'connected' && !status.metadataStale && !status.revokedCollectionIds?.length)) {
+      const byHref = new Map(davCheckpoint.collections.map(entry => [entry.href, entry]));
+      if (new Set(capture.calendars.map(c => c.href)).size === capture.calendars.length && byHref.size === capture.calendars.length &&
+          capture.calendars.every(calendar => davCheckpointCompatible(byHref.get(calendar.href), calendar, projectionWindow))) {
+        davDiscoveryStamp = this.#runtime.sha256(capture.digests.sort().join('\n'));
+      }
+    }
+    return { records: results.flatMap(r => r.records), collections: results.flatMap(r => r.collections), statuses, davCheckpoint, ...(davDiscoveryStamp ? {davDiscoveryStamp} : {}), ...themeResult, ...(davContext.cacheWarning ? {cacheWarning: davContext.cacheWarning} : {}) };
   }
 
-  async readNotes(context) {
-    const records = new Map();
-    const categories = new Map();
+  #forgetNotes(clearTags = false) {
+    this.#notesBaseline = undefined;
+    this.#notesEpoch++;
+    if (clearTags) { this.#notesAccessEpoch++; this.#noteTags.clear(); this.#noteTagReads.clear(); }
+  }
+
+  async #notesPages(context, baseline) {
+    const rows = new Map();
     const seenCursors = new Set();
-    let cursor = '';
+    let cursor = '', modified = null, etag = null, firstQuery = '', safeUpdates = true, cacheBytes = 0;
     for (let page = 0; page < 200; page++) {
-      const params = new URLSearchParams({ chunkSize: '200', ...(cursor ? { chunkCursor: cursor } : {}) });
-      const response = assertStatus(await this.sourceRequest(context, this.url(`index.php/apps/notes/api/v1/notes?${params}`)));
+      const params = new URLSearchParams({chunkSize:'200'});
+      if (baseline?.modified) params.set('pruneBefore', String(baseline.modified));
+      if (cursor) params.set('chunkCursor', cursor);
+      const query = params.toString();
+      const validator = !page && baseline?.query === query && baseline.etag;
+      const response = assertStatus(await this.sourceRequest(context, this.url(`index.php/apps/notes/api/v1/notes?${query}`),
+        validator ? {headers:{'If-None-Match':validator},allowNotModified:true} : {}), validator ? [304] : []);
+      context?.checkActive();
       const versionHeader = response.headers.get('X-Notes-API-Versions');
       const versions = versionHeader ? versionHeader.split(',').map(v => v.trim()) : this.capabilities.notes?.api_version;
-      const safeUpdates = !Array.isArray(versions) || versions.some(v => /^1\.(\d+)$/.test(v) && Number(v.split('.')[1]) >= 2);
+      const pageSafe = !Array.isArray(versions) || versions.some(v => /^1\.(\d+)$/.test(v) && Number(v.split('.')[1]) >= 2);
+      if (this.#incrementalNotes) safeUpdates &&= pageSafe;
+      if (response.status === 304) return {...baseline, safeUpdates:safeUpdates && baseline.safeUpdates};
+      if (!page && this.#incrementalNotes) {
+        firstQuery = query;
+        const stamp = Math.floor(Date.parse(response.headers.get('Last-Modified')) / 1000);
+        if (stamp > 0) modified = stamp;
+        etag = httpEtag(response.headers.get('ETag'));
+      }
       const notes = jsonBody(response);
       if (!Array.isArray(notes)) throw fail('Notes returned an unexpected list format.', 'FORMAT');
       for (const note of notes) {
-        if (note.id == null) continue;
-        const category = String(note.category ?? '');
-        const collectionId = this.id('notes', `category:${category}`);
-        categories.set(collectionId, { id: collectionId, source: 'notes', title: category || 'Uncategorized (default)', remote: { category } });
-        const fileTags = this.#noteTags.get(String(note.id));
-        records.set(String(note.id), { id: this.id('notes', note.id), source: 'notes', kind: 'note', fileId: String(note.id), title: note.title || 'Untitled note', body: note.content ?? '', url: this.url(`index.php/apps/notes/#/note/${encode(note.id)}`), collectionId, collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag || !safeUpdates, etag: note.etag, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), identity: this.identity('notes', note.id, this.url(`index.php/apps/notes/api/v1/notes/${encode(note.id)}`)), remote: { nativeId: note.id, category } });
+        if (note?.id == null) {
+          if (this.#incrementalNotes) throw fail('Notes returned a record without an identity.', 'FORMAT');
+          continue;
+        }
+        const id = String(note.id);
+        if (this.#incrementalNotes && Object.keys(note).length === 1) {
+          if (!baseline?.modified || !baseline.rows.has(id)) {
+            if (baseline) return null;
+            throw fail('Notes returned an incomplete record without a saved version.', 'FORMAT');
+          }
+          rows.set(id, baseline.rows.get(id));
+          safeUpdates &&= baseline.safeUpdates;
+        } else if (this.#incrementalNotes) {
+          const {id:nativeId, title, content, category, etag, modified, readonly, favorite} = note;
+          rows.set(id, {id:nativeId, title, content, category, etag, modified, readonly, favorite});
+        } else rows.set(id, pageSafe ? note : {...note, readonly:true});
+        if (this.#incrementalNotes && cacheBytes <= 8 * 1024 * 1024) {
+          cacheBytes += 256;
+          for (const field of Object.values(rows.get(id))) {
+            if (typeof field === 'string') cacheBytes += field.length * 2;
+            else if (field && typeof field === 'object') cacheBytes = Infinity;
+          }
+        }
       }
       cursor = response.headers.get('X-Notes-Chunk-Cursor') || '';
-      if (!cursor) {
-        const loaded = [...records.values()], known = loaded.filter(record => this.#noteTags.has(record.fileId));
-        let tagFailure = false;
-        // Refresh only tags that were opened before, in bounded batches. Do not
-        // add one Files request per unseen note to every background sync.
-        for (let i = 0; i < known.length; i += 4) await Promise.all(known.slice(i, i + 4).map(async record => {
-          context?.checkActive();
-          const epoch = this.#noteTagReads.get(record.fileId) ?? 0;
-          try {
-            let tags = await this.fileTags(`systemtags-relations/files/${encode(record.fileId)}`, '1', context);
-            if (epoch === (this.#noteTagReads.get(record.fileId) ?? 0)) this.#noteTags.set(record.fileId, tags);
-            else tags = this.#noteTags.get(record.fileId) ?? tags;
-            record.fileTags = tags; record.tagDetails = tags; record.tags = [...(record.tags.includes('Favorite') ? ['Favorite'] : []), ...tags.map(tag => tag.title)];
-          } catch (error) { if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error; tagFailure = true; }
-        }));
-        return { records: loaded, collections: [...categories.values()], ...(tagFailure ? {metadataStale: true, message: 'Notes loaded, but some file tags could not be refreshed. Open the note to retry.'} : {}) };
-      }
+      if (!cursor) return {rows, safeUpdates, modified, etag:page ? null : etag, query:firstQuery, withinBudget:cacheBytes <= 8 * 1024 * 1024};
       if (seenCursors.has(cursor)) throw fail('Notes returned a repeated pagination cursor. Refresh to try again.', 'FORMAT');
       seenCursors.add(cursor);
     }
     throw fail('The Notes list exceeded the prototype pagination limit.', 'LIMIT');
   }
 
-  async discoverCalendars(checkActive = () => {}, context) {
+  readNotes(context) {
+    return this.#readNotes(context, true);
+  }
+
+  async #readNotes(context, retryAfterEdit) {
+    const epoch = this.#notesEpoch, access = this.#notesAccessEpoch, read = ++this.#notesRead;
+    const check = () => {
+      context?.checkActive();
+      if (access !== this.#notesAccessEpoch) throw fail('Access to Notes changed during refresh.', 'PERMISSION');
+      if (epoch !== this.#notesEpoch) throw fail('A note was edited during refresh. Refresh Notes to check its latest version.', 'CONFLICT');
+    };
+    try {
+      let list = await this.#notesPages(context, this.#notesBaseline);
+      check();
+      if (!list) list = await this.#notesPages(context);
+      check();
+      const records = new Map(), categories = new Map();
+      for (const note of list.rows.values()) {
+        const category = String(note.category ?? '');
+        const collectionId = this.id('notes', `category:${category}`);
+        categories.set(collectionId, { id: collectionId, source: 'notes', title: category || 'Uncategorized (default)', remote: { category } });
+        const fileTags = this.#noteTags.get(String(note.id));
+        records.set(String(note.id), { id: this.id('notes', note.id), source: 'notes', kind: 'note', fileId: String(note.id), title: note.title || 'Untitled note', body: note.content ?? '', url: this.url(`index.php/apps/notes/#/note/${encode(note.id)}`), collectionId, collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag || !list.safeUpdates, etag: note.etag, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), identity: this.identity('notes', note.id, this.url(`index.php/apps/notes/api/v1/notes/${encode(note.id)}`)), remote: { nativeId: note.id, category } });
+      }
+      const loaded = [...records.values()], known = loaded.filter(record => this.#noteTags.has(record.fileId));
+      let tagFailure = false;
+      // Refresh only previously opened file tags, including after a Notes list 304.
+      for (let i = 0; i < known.length; i += 4) await Promise.all(known.slice(i, i + 4).map(async record => {
+        check();
+        const tagEpoch = this.#noteTagReads.get(record.fileId) ?? 0;
+        try {
+          let tags = await this.fileTags(`systemtags-relations/files/${encode(record.fileId)}`, '1', context);
+          check();
+          if (tagEpoch === (this.#noteTagReads.get(record.fileId) ?? 0)) this.#noteTags.set(record.fileId, tags);
+          else tags = this.#noteTags.get(record.fileId) ?? tags;
+          record.fileTags = tags; record.tagDetails = tags; record.tags = [...(record.tags.includes('Favorite') ? ['Favorite'] : []), ...tags.map(tag => tag.title)];
+        } catch (error) { if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error; tagFailure = true; }
+      }));
+      check();
+      if (this.#incrementalNotes && read === this.#notesRead) {
+        this.#notesBaseline = (list.modified || list.etag) && list.rows.size <= 2048 && list.withinBudget ? list : undefined;
+      }
+      return { records: loaded, collections: [...categories.values()], ...(tagFailure ? {metadataStale: true, message: 'Notes loaded, but some file tags could not be refreshed. Open the note to retry.'} : {}) };
+    } catch (error) {
+      if (retryAfterEdit && error.code === 'CONFLICT' && access === this.#notesAccessEpoch && epoch !== this.#notesEpoch) return this.#readNotes(context, false);
+      if (this.#incrementalNotes && ['AUTH','PERMISSION','UNAVAILABLE','IDENTITY'].includes(error.code)) this.#forgetNotes(true);
+      throw error;
+    }
+  }
+
+  async discoverCalendars(checkActive = () => {}, context, {includeOutbox = true, capture = null} = {}) {
     checkActive();
-    const principalResponse = multistatus(await this.sourceRequest(context, this.url('remote.php/dav/'), { method: 'PROPFIND', headers: { Depth: '0', 'Content-Type': 'application/xml' }, body: propfind('<d:current-user-principal/>') }));
+    const properties = async (target, depth, requested) => {
+      const response = await this.sourceRequest(context, target, {method:'PROPFIND', headers:{Depth:depth,'Content-Type':'application/xml'}, body:propfind(requested)});
+      const rows = multistatus(response);
+      if (capture) {
+        if (response.status !== 207 || !rows.length || rows.some(row => !row.href || row.denied || row.unauthorized || row.status && !/\s2\d\d(?:\s|$)/.test(row.status))) capture.complete = false;
+        else capture.digests.push(this.#runtime.sha256(target + '\0' + response.status + '\0' + response.body));
+      }
+      return rows;
+    };
+    const principalResponse = await properties(this.url('remote.php/dav/'), '0', '<d:current-user-principal/>');
     checkActive();
     const principal = principalResponse.map(r => scalar(r.properties['current-user-principal']?.href)).find(Boolean);
     if (!principal) throw fail('Nextcloud did not expose a CalDAV principal for this account.', principalResponse.some(r => r.denied) ? 'PERMISSION' : 'UNAVAILABLE');
     const principalUrl = sameOrigin(this.serverUrl, principal);
-    const homes = multistatus(await this.sourceRequest(context, principalUrl, { method: 'PROPFIND', headers: { Depth: '0', 'Content-Type': 'application/xml' }, body: propfind('<c:calendar-home-set/><c:calendar-user-address-set/><c:schedule-outbox-URL/><d:displayname/>') }));
+    const homes = await properties(principalUrl, '0', '<c:calendar-home-set/><c:calendar-user-address-set/><c:schedule-outbox-URL/><d:displayname/>');
     checkActive();
     const home = homes.flatMap(r => list(r.properties['calendar-home-set']?.href)).map(scalar).find(Boolean);
     if (!home) throw fail('Nextcloud did not expose a calendar home for this account.', homes.some(r => r.denied) ? 'PERMISSION' : 'UNAVAILABLE');
@@ -1083,19 +1345,30 @@ export class NextcloudClient {
     const readOutbox = async () => {
       if (!addresses.length || !outbox) return [];
       try {
-        const rows = multistatus(await this.sourceRequest(context, sameOrigin(this.serverUrl, outbox), {method:'PROPFIND', headers:{Depth:'0','Content-Type':'application/xml'}, body:propfind('<d:current-user-privilege-set/>')}));
+        const rows = await properties(sameOrigin(this.serverUrl, outbox), '0', '<d:current-user-privilege-set/>');
         return rows.flatMap(row => list(row.properties['current-user-privilege-set']?.privilege));
       } catch (error) {
+        if (capture) capture.complete = false;
         checkActive();
         if (['AUTH','CANCELLED'].includes(error.code)) throw error;
         return [];
       }
     };
-    const [homeResponse, outboxPrivileges] = await Promise.all([
-      this.sourceRequest(context, sameOrigin(this.serverUrl, home), { method: 'PROPFIND', headers: { Depth: '1', 'Content-Type': 'application/xml' }, body: propfind('<d:displayname/><d:resourcetype/><d:owner/><c:supported-calendar-component-set/><d:current-user-privilege-set/><a:calendar-color/><d:sync-token/><cs:getctag/>') }),
-      readOutbox(),
+    const [responses, outboxPrivileges] = await Promise.all([
+      properties(sameOrigin(this.serverUrl, home), '1', '<d:displayname/><d:resourcetype/><d:owner/><c:supported-calendar-component-set/><d:current-user-privilege-set/><a:calendar-color/><d:sync-token/><cs:getctag/>'),
+      includeOutbox ? readOutbox() : [],
     ]);
-    const responses = multistatus(homeResponse);
+    if (capture) {
+      // The native background reader requires depth-one discovery to include
+      // the home collection itself and a unique type for every member.
+      const homeUrl = sameOrigin(this.serverUrl,home).replace(/\/+$/,'');
+      try {
+        const hrefs = responses.map(row=>sameOrigin(this.serverUrl,row.href).replace(/\/+$/,''));
+        const self = responses[hrefs.indexOf(homeUrl)];
+        if (!self || !Object.hasOwn(self.properties.resourcetype??{},'collection') ||
+            new Set(hrefs).size!==hrefs.length || responses.some(row=>!Object.hasOwn(row.properties,'resourcetype'))) capture.complete=false;
+      } catch {capture.complete=false;}
+    }
     const sendInvite = outboxPrivileges.some(value => ['all','schedule-send','schedule-send-invite'].some(key => Object.hasOwn(value,key)));
     const sendReply = outboxPrivileges.some(value => ['all','schedule-send','schedule-send-reply'].some(key => Object.hasOwn(value,key)));
     checkActive();
@@ -1121,12 +1394,19 @@ export class NextcloudClient {
 
   async readDavDelta(calendar, baseline, context) {
     if(this.#davReadMode!=='report'||this.#davNoDelta.has(calendar.href)||baseline?.checkpoint.token?.kind!=='sync-token'||calendar.token?.kind!=='sync-token')return null;
-    const response=await this.sourceRequest(context,calendar.href,{method:'REPORT',headers:{Depth:'1','Content-Type':'application/xml','Cache-Control':'no-cache'},body:davSyncCollectionBody(baseline.checkpoint.token.value),maxBytes:DAV_SCAN_LIMITS.fileBytes});
+    const response=await this.sourceRequest(context,calendar.href,{method:'REPORT',headers:{Depth:'0','Content-Type':'application/xml','Cache-Control':'no-cache'},body:davSyncCollectionBody(baseline.checkpoint.token.value),maxBytes:DAV_SCAN_LIMITS.fileBytes});
     context.checkActive();
-    if([404,405,501].includes(response.status)){this.#davNoDelta.add(calendar.href);return null;}
+    if([404,405,501].includes(response.status)){
+      this.#davNoDelta.add(calendar.href);
+      this.diagnostic({kind:'source',source:'caldav',stage:'discovery',checkpointReason:'unsupported-report'});
+      return null;
+    }
     if(response.status===403&&!/<!DOCTYPE|<!ENTITY/i.test(response.body)&&XMLValidator.validate(response.body)===true){
       const error=xml.parse(response.body)?.error;
-      if(error&&Object.hasOwn(error,'valid-sync-token'))return null;
+      if(error&&Object.hasOwn(error,'valid-sync-token')){
+        this.diagnostic({kind:'source',source:'caldav',stage:'discovery',checkpointReason:'expired-token'});
+        return null;
+      }
     }
     const rows=multistatus(response);
     if(rows.some(row=>row.unauthorized))throw fail('Nextcloud rejected this sign-in.','AUTH',401);
@@ -1137,6 +1417,7 @@ export class NextcloudClient {
     this.#davResources.pruneCollection(calendar.href,retained);
     await this.resourceOperation('prune',{kind:'dav',collection:calendar.href,hrefs:[...retained]},context);
     calendar.token=merged.token;
+    this.diagnostic({kind:'source',source:'caldav',stage:'discovery',checkpointReason:'change-report',count:merged.changed.length,completed:merged.deleted.length,total:merged.resources.length});
     return {resources:merged.resources,resourceCount:merged.resources.length,failures:0,denied:false};
   }
 
@@ -1266,6 +1547,7 @@ export class NextcloudClient {
             resourceCount += inventory.resources.length;
             inventory.completeInventory = true;
             inventory.compatible = davCheckpointCompatible(certified.checkpoint, calendar, window, sourceNames(calendar));
+            this.diagnostic({kind:'source',source:'caldav',stage:'discovery',checkpointReason:inventory.compatible?'membership-checked':'coverage-changed',total:inventory.resources.length});
             if (!inventory.compatible) {this.#davStaleSnapshots.set(calendar.href, certified);this.#davSnapshots.delete(calendar.href);}
             continue;
           }
@@ -1273,7 +1555,9 @@ export class NextcloudClient {
           // must not survive an interrupted refresh of a changed collection.
           if (baseline) this.#davStaleSnapshots.set(calendar.href, baseline);
           this.#davSnapshots.delete(calendar.href);
-          const listed = await this.readDavDelta(calendar, baseline, context) || await this.readDavInventory(calendar, context);
+          const delta = await this.readDavDelta(calendar, baseline, context);
+          const listed = delta || await this.readDavInventory(calendar, context);
+          if (!delta) this.diagnostic({kind:'source',source:'caldav',stage:'discovery',checkpointReason:baseline?'inventory-list':'missing',total:listed.resourceCount});
           inventory.denied = listed.denied;
           if (listed.denied) { await this.revokeResources('dav', calendar.href); failed(inventory, 'PERMISSION'); continue; }
           this.#revokedResources.delete(calendar.href);
@@ -1308,7 +1592,7 @@ export class NextcloudClient {
         for(const source of selected){inventory.records[source]=baseline.flat[source];count[source]+=baseline.flat[source].length;}
         inventory.projectedBytes=bytes;projectedBytes+=bytes;inventory.bulk=true;reusedResources+=inventory.resources.length;
       }
-      let projectionMs=0;
+      let projectionMs=0, bodyProjections=0;
       // Hot-cache scans otherwise parse/project up to 250 resources in one task.
       // Yield work without publishing an unverified partial source snapshot.
       let projectionItems = 0;
@@ -1319,16 +1603,35 @@ export class NextcloudClient {
         if (!previous || previous.etag !== strongEtag(resource.etag) || baseline.checkpoint.readonly !== Boolean(inventory.calendar.readonly) || !baseline.checkpoint.components.every(component=>inventory.calendar.components.includes(component))) return {};
         const result = {};
         for (const source of sourceNames(inventory.calendar)) {
-          if (!baseline.checkpoint.components.includes(source === 'tasks' ? 'VTODO' : 'VEVENT') || source === 'calendar' && (baseline.checkpoint.from !== window.from || baseline.checkpoint.to !== window.to)) continue;
-          result[source] = previous[source === 'tasks' ? 'taskKeys' : 'eventKeys'].map(key=>baseline.records.get(key));
+          if (!baseline.checkpoint.components.includes(source === 'tasks' ? 'VTODO' : 'VEVENT')) continue;
+          const records = previous[source === 'tasks' ? 'taskKeys' : 'eventKeys'].map(key=>baseline.records.get(key));
+          if (source === 'calendar' && (baseline.checkpoint.from !== window.from || baseline.checkpoint.to !== window.to)) {
+            // A VTODO in a mixed collection has no date-dependent event rows
+            // when the verified source contains no VEVENT component at all.
+            if (!records.length && previous.taskKeys.length) {
+              const raw = baseline.records.get(previous.taskKeys[0]).remote.raw;
+              if (!/VEVENT/i.test(raw.replace(/\r?\n[ \t]/g, ''))) {
+                result.calendar = [];
+                continue;
+              }
+            }
+            const visible = reuseTimedDavEvent(records, window);
+            if (visible !== null) result[source] = visible ? records : [];
+          } else result[source] = records;
         }
         inventory.reused.set(resource.href,result); return result;
       };
       const fullyReusable = (inventory, resource) => sourceNames(inventory.calendar).every(source=>Object.hasOwn(reusable(inventory,resource),source));
+      const snapshotBody = (inventory, resource) => {
+        const saved = inventory.baseline?.accounting.get(resource.href);
+        if (saved && saved.etag === strongEtag(resource.etag)) return {etag:saved.etag, raw:saved.raw, bytes:saved.rawBytes};
+      };
       const project = async (inventory, resource, raw, etag, parsed, reused = reusable(inventory,resource)) => {
         const started=Date.now();
         try {
         if (inventory.denied) return;
+        if (raw === null) reusedResources++;
+        else bodyProjections++;
         // Occurrences share the exact source document/write baseline. Charge it
         // once, then count only the distinct normalized metadata for each row.
         let retainedDocument = false;
@@ -1358,7 +1661,7 @@ export class NextcloudClient {
       const jobs = roundRobinDavJobs(inventories.filter(inventory=>!inventory.bulk), this.#davReadMode==='report'?DAV_SCAN_LIMITS.multigetMembers:1);
       const cacheIndices = new Map();
       if (typeof this.#resourceCache?.list === 'function') for (const inventory of inventories) {
-        if (inventory.denied || inventory.bulk || !inventory.resources.some(resource=>!fullyReusable(inventory,resource))) continue;
+        if (inventory.denied || inventory.bulk || !inventory.resources.some(resource=>!fullyReusable(inventory,resource) && !snapshotBody(inventory,resource))) continue;
         const index=checkedDavResourceIndex(await this.resourceOperation('list',{kind:'dav',collection:inventory.calendar.href},context),inventory.calendar.href,this.serverUrl);
         cacheIndices.set(inventory.calendar.href,index);
       }
@@ -1430,7 +1733,7 @@ export class NextcloudClient {
         const pending = jobs.slice(cursor,batchEnd).filter(({inventory,resource})=>!inventory.denied&&strongEtag(resource.etag)&&!fullyReusable(inventory,resource));
         if (typeof this.#resourceCache?.getMany === 'function' && pending.length) {
           const candidates=pending.filter(job=>{
-            const hit=this.#davResources.get(job.inventory.calendar.href,job.resource.href,strongEtag(job.resource.etag));
+            const hit=this.#davResources.get(job.inventory.calendar.href,job.resource.href,strongEtag(job.resource.etag)) || snapshotBody(job.inventory, job.resource);
             if(hit)prefetched.set(job,{memory:hit});return !hit;
           });
           let prefetchedBytes=0;
@@ -1463,7 +1766,11 @@ export class NextcloudClient {
             if (completed % 128 === 0) await yieldProjection();
             return;
           }
-          let cached = prefetched.get(job)?.memory || this.#davResources.get(inventory.calendar.href, resource.href, revision);
+          let cached = prefetched.get(job)?.memory || this.#davResources.get(inventory.calendar.href, resource.href, revision) || snapshotBody(inventory, resource);
+          if (cached) {
+            try { cached.parsed = parseCalendar(cached.raw); }
+            catch { this.#davResources.remove(inventory.calendar.href, resource.href); cached = undefined; }
+          }
           if (!cached && revision) {
             const saved = await this.cachedResource(locator, context, prefetched.get(job)?.entry, revision);
             if (saved?.etag === revision) cached = {raw: saved.body, etag: saved.etag, bytes: saved.bytes, parsed:saved.parsed};
@@ -1558,6 +1865,7 @@ export class NextcloudClient {
       }
       context.checkActive();
       publishVerified(true);
+      this.diagnostic({kind:'projection',source:'caldav',stage:'finish',count:bodyProjections,cacheHits:reusedResources,completed:verified,total:resourceCount});
       return byHref;
     })().catch(async error => { if (error.code === 'AUTH') { context.authError = error; await this.revokeResources(); } throw error; });
     return context.scan;
@@ -1585,11 +1893,78 @@ export class NextcloudClient {
     return {records, collections, revokedCollectionIds, ...(limits.size ? {errorCode: 'LIMIT', warning: `Calendar refresh could not finish within its safety limits (${[...limits].join('; ')}). Only part of this source is loaded. Open Nextcloud to see all items.${details}`} : failures ? {...(commonCode ? {errorCode: commonCode} : {}), warning: `${failures} calendar collection(s) or item(s) could not be read. Other data is available; open Nextcloud for the affected items.${details}`} : {message: source === 'calendar' && !context?.projectionWindow ? 'Agenda includes the previous 14 days and next 90 days.' : undefined})};
   }
 
+  async readDavWindowRows(calendar, query, context) {
+    const started = this.#elapsedNow();
+    const baseline = this.#davSnapshots.get(calendar.href) || this.#davStaleSnapshots.get(calendar.href);
+    const queryRows = async (includeBodies) => {
+      const response = await this.sourceRequest(context, calendar.href, {method:'REPORT', headers:{Depth:'1','Content-Type':'application/xml','Cache-Control':'no-cache'}, body:query(includeBodies)});
+      if (!includeBodies && [400,405,415,501].includes(response.status)) return null;
+      const rows = multistatus(response, 'getetag');
+      if (rows.length > DAV_SCAN_LIMITS.collectionResources) throw fail('The selected calendar range returned too many items.', 'LIMIT');
+      if (rows.some(row => row.unauthorized)) throw fail('Nextcloud rejected this sign-in.', 'AUTH', 401);
+      if (rows.some(row => row.denied)) return rows;
+      const seen = new Set();
+      for (const row of rows) {
+        row.href = davMemberHref(this.serverUrl, calendar.href, row.href);
+        if (seen.has(row.href)) throw fail('The selected calendar range returned a duplicate member.', 'FORMAT');
+        seen.add(row.href);
+      }
+      return rows;
+    };
+    const windows = this.#davWindowCollections.get(calendar.href) || [], window = context.projectionWindow;
+    const warm = baseline || windows.some(previous=>previous.from < window.to && previous.to > window.from);
+    let items = warm ? await queryRows(false) : null;
+    if (!items || (!items.some(item => item.denied) && items.some(item => !strongEtag(scalar(item.properties.getetag))))) items = await queryRows(true);
+    if (items.some(item => item.denied)) return items;
+    const pending = [];
+    let downloads = 0, cacheHits = 0, bytes = 0, projectedBytes = 0;
+    const applyBody = (item, raw, fromCache, parsed) => {
+      item.bytes = byteLength(raw);
+      projectedBytes += item.bytes;
+      if (projectedBytes > DAV_SCAN_LIMITS.projectedBytes) throw fail('The selected calendar range exceeds its data limit.', 'LIMIT');
+      if (fromCache) cacheHits++; else { downloads++; bytes += item.bytes; }
+      item.properties['calendar-data'] = raw;
+      if (parsed) item.parsed = parsed;
+    };
+    for (const item of items) {
+      const raw = scalar(item.properties['calendar-data']), etag = strongEtag(scalar(item.properties.getetag));
+      if (item.status && !/\s2\d\d(?:\s|$)/.test(item.status)) {delete item.properties['calendar-data']; continue;}
+      if (raw) { applyBody(item, raw, false); continue; }
+      if (!etag) continue;
+      const cached = this.#davWindowResources.get(calendar.href, item.href, etag) || this.#davResources.get(calendar.href, item.href, etag);
+      const saved = baseline?.accounting.get(item.href);
+      if (cached || saved?.etag === etag) {
+        const body = cached?.raw ?? saved.raw;
+        let parsed;
+        try { parsed = parseCalendar(body); } catch { this.#davResources.remove(calendar.href, item.href); }
+        if (parsed) { applyBody(item, body, true, parsed); continue; }
+      }
+      pending.push({item, etag});
+    }
+    const width = this.#davConcurrentReads * DAV_SCAN_LIMITS.multigetMembers;
+    for (let cursor=0; cursor<pending.length; cursor+=width) {
+      context.checkActive();
+      const batch = pending.slice(cursor,cursor+width);
+      const local = await Promise.all(batch.map(({item,etag}) => this.cachedResource({kind:'dav',collection:calendar.href,href:item.href},context,undefined,etag)));
+      await Promise.all(batch.map(async ({item, etag}, index) => {
+        const saved = local[index];
+        if (saved) {applyBody(item, saved.body, true, saved.parsed); return;}
+        const response = assertStatus(await this.readDavResource(calendar, item, etag, DAV_SCAN_LIMITS.fileBytes, context));
+        const actual = response.headers.get('ETag');
+        if (actual && actual !== etag) throw fail('A calendar item changed during refresh.', 'CONFLICT');
+        applyBody(item, response.body, false);
+      }));
+    }
+    this.diagnostic({kind:'source',source:'calendar',stage:'download',durationMs:this.#elapsedNow()-started,total:items.length,cacheHits,downloads,bytes});
+    return items;
+  }
+
   async readDav(source, available, context = undefined) {
     // Collection tokens do not opt a REPORT host into downloading its entire
     // history. That scan needs a durable resource cache to resume across runs;
     // otherwise keep the server-side event horizon and complete task query.
-    if (this.#davReadMode === 'propfind-get' || this.#resourceCache) return this.readMobileDav(source, available, context || mobileDavContext());
+    const scopedCalendar = source === 'calendar' && Boolean(context?.boundedCalendar) && (!this.#resourceCache || !context.selected.includes('tasks') || context.timelineScope);
+    if (this.#davReadMode === 'propfind-get' || this.#resourceCache && !context?.timelineScope && !scopedCalendar) return this.readMobileDav(source, available, context || mobileDavContext());
     const component = source === 'tasks' ? 'VTODO' : 'VEVENT';
     const calendars = available.filter(c => c.components.includes(component));
     const collections = calendars.map(c => ({ id: this.id(source, c.href), source, title: c.title, readonly: Boolean(c.readonly), ...(hexColor(c.color) ? { color: hexColor(c.color) } : {}), remote: { href: c.href },...calendarSchedulingFields(c,source) }));
@@ -1597,35 +1972,52 @@ export class NextcloudClient {
     const to = new Date(context?.projectionWindow?.to ?? this.#now().getTime() + 90 * DAY);
     const compact = date => date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '');
     const range = source === 'calendar' ? `<c:time-range start="${compact(from)}" end="${compact(to)}"/>` : '';
-    const body = `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="${component}">${range}</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
+    const query = includeBodies => `<?xml version="1.0"?><c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:prop><d:getetag/>${includeBodies ? '<c:calendar-data/>' : ''}</d:prop><c:filter><c:comp-filter name="VCALENDAR"><c:comp-filter name="${component}">${range}</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>`;
     const records = [];
     const revokedCollectionIds = [];
     let failures = 0, projectedResources = 0;
     for (let index = 0; index < calendars.length; index++) {
+      const calendar = calendars[index];
       try {
         context?.checkActive();
-        const items = multistatus(await this.sourceRequest(context, calendars[index].href, { method: 'REPORT', headers: { Depth: '1', 'Content-Type': 'application/xml' }, body }));
+        const epoch = this.#davEpoch;
+        const items = scopedCalendar ? await this.readDavWindowRows(calendar, query, context) : multistatus(await this.sourceRequest(context, calendar.href, { method: 'REPORT', headers: { Depth: '1', 'Content-Type': 'application/xml' }, body:query(true) }));
         if (items.some(item => item.denied)) {
           revokedCollectionIds.push(collections[index].id);
+          if (scopedCalendar) await this.revokeResources('dav',calendar.href,context);
           failures++;
           continue;
         }
+        const priorFailures = failures;
         for (const item of items) {
           if (++projectedResources % 8 === 0) await new Promise(resolve => setTimeout(resolve, 0));
           context?.checkActive();
           const raw = scalar(item.properties['calendar-data']);
-          if (!raw) { if (item.status && !/\s2\d\d(?:\s|$)/.test(item.status)) failures++; continue; }
+          if (!raw) { if (scopedCalendar || item.status && !/\s2\d\d(?:\s|$)/.test(item.status)) failures++; continue; }
           try {
-            const parsed = await this.calendarRecordsCooperative(raw, sameOrigin(this.serverUrl, item.href), scalar(item.properties.getetag) || undefined, collections[index], from, to, context);
+            const href = sameOrigin(this.serverUrl, item.href), etag = scalar(item.properties.getetag) || undefined;
+            const parsed = await this.calendarRecordsCooperative(raw, href, etag, collections[index], from, to, context, item.parsed);
+            if (scopedCalendar && records.length + parsed.length > DAV_SCAN_LIMITS.recordsPerSource) throw fail('The selected calendar range contains too many events.', 'LIMIT');
             records.push(...parsed);
+            if (scopedCalendar && epoch === this.#davEpoch) this.#davWindowResources.set(calendar.href,href,{etag,raw,bytes:item.bytes});
           }
-          catch (error) { context?.checkActive(); if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error; failures++; }
+          catch (error) { context?.checkActive(); if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code) || scopedCalendar && error.code==='LIMIT') throw error; failures++; }
+        }
+        if (scopedCalendar && epoch === this.#davEpoch && failures === priorFailures) {
+          const window = context.projectionWindow;
+          const windows = this.#davWindowCollections.get(calendar.href) || [];
+          this.#davWindowCollections.delete(calendar.href);
+          this.#davWindowCollections.set(calendar.href, [window,...windows.filter(value=>value.from!==window.from || value.to!==window.to)].slice(0,4));
+          if (this.#davWindowCollections.size > DAV_SCAN_LIMITS.collections) this.#davWindowCollections.delete(this.#davWindowCollections.keys().next().value);
         }
       } catch (error) {
         context?.checkActive();
         if (['AUTH', 'CANCELLED'].includes(error.code)) throw error;
-        if (error.code === 'PERMISSION') revokedCollectionIds.push(collections[index].id);
-        if (calendars.length === 1) throw error;
+        if (error.code === 'PERMISSION') {
+          revokedCollectionIds.push(collections[index].id);
+          if (scopedCalendar) await this.revokeResources('dav',calendar.href,context);
+        }
+        if (calendars.length === 1 && !(context?.timelineScope && error.code === 'PERMISSION')) throw error;
         failures++;
       }
     }
@@ -1746,42 +2138,45 @@ export class NextcloudClient {
   async readDeck(context) {
     const base = 'index.php/apps/deck/api/v1.0';
     const headers = { 'Content-Type': 'application/json' };
-    const visibleBoards = await this.discoverDeckBoards(context);
+    const boards = await this.discoverDeckBoards(context);
+    const ids = context?.timelineScope?.collectionIds;
+    const visibleBoards = ids == null ? boards : boards.filter(board => ids.includes(this.id('deck', board.id)));
     context?.checkActive();
     // Stacks intentionally remain absent until read. A current board inventory
     // certifies access; it does not certify old cached stack choices or content.
     context?.publishCollections?.({sources: ['deck'], collections: visibleBoards.map(board => this.deckCollection(board))});
-    await this.resourceOperation('retainCollections', {kind: 'deck', collections: visibleBoards.map(board => this.url(`${base}/boards/${encode(board.id)}`))}, context);
+    if (!context?.timelineScope) await this.resourceOperation('retainCollections', {kind: 'deck', collections: visibleBoards.map(board => this.url(`${base}/boards/${encode(board.id)}`))}, context);
     const collections = [];
-    const records = [];
-    const revokedCollectionIds = [];
+    const revoked = new Set();
     let failures = 0;
     let attachmentFailures = 0;
     let completed = 0;
-    for (const board of visibleBoards) {
-      context?.checkActive();
+    const boardRows = await readCollectionGroups(visibleBoards, this.#concurrentCollectionReads, context, async (board, index, checkActive) => {
+      const records = [];
       const locator = {kind: 'deck', collection: this.url(`${base}/boards/${encode(board.id)}`), href: this.url(`${base}/boards/${encode(board.id)}/stacks`)};
       this.#revokedResources.delete(locator.collection);
       const collectionId = this.id('deck', board.id);
       const editable = board.permissions?.PERMISSION_EDIT === true;
       const collection = {...this.deckCollection(board), stacks: []};
-      collections.push(collection);
+      collections[index] = collection;
       try {
         let saved = await this.cachedResource(locator, context);
+        checkActive();
         let savedStacks;
         try { savedStacks = saved && JSON.parse(saved.body); } catch { saved = null; }
         if (saved && !completeDeckStacks(savedStacks)) { saved = null; await this.resourceOperation('remove', locator, context); }
         const response = assertStatus(await this.sourceRequest(context, locator.href, {headers: {...headers, ...(saved ? {'If-None-Match': saved.etag} : {})}, allowNotModified: Boolean(saved)}), saved ? [304] : []);
+        checkActive();
         const stacks = response.status === 304 ? savedStacks : jsonBody(response);
         if (!Array.isArray(stacks)) throw fail('Deck returned an unexpected stack list.', 'FORMAT');
         if (response.status !== 304 && completeDeckStacks(stacks) && httpEtag(response.headers.get('ETag'))) await this.saveResource(locator, response.headers.get('ETag'), response.body, context);
         collection.stacks = stacks.filter(s => !s.deletedAt && nativeNumber(s.id)).map(s => ({ id: String(s.id), title: String(s.title || 'Untitled stack') }));
         for (const stack of stacks.filter(s => !s.deletedAt)) for (const card of list(stack.cards).filter(c => !c.deletedAt && !c.archived)) {
-          context?.checkActive();
+          checkActive();
           if (!nativeNumber(card.id)) continue;
           const nativeDependencies = Array.isArray(card.dependentCards) ? [...new Set(card.dependentCards.filter(nativeNumber).map(id => this.id('deck', id)))] : [];
           const record = { id: this.id('deck', card.id), source: 'deck', kind: 'card', title: card.title || 'Untitled card', body: card.description || '', url: this.url(`index.php/apps/deck/board/${encode(board.id)}/card/${encode(card.id)}`), collectionId, collectionTitle: board.title, status: stack.title, stackId: String(stack.id), start: card.startdate || undefined, due: card.duedate || undefined, completed: Boolean(card.done), completedAt: completionDate(card.done), tags: deckLabels(card.labels).map(label => label.title), tagDetails: deckLabels(card.labels), color: normalizeColor(card.color), updatedAt: isoSeconds(card.lastModified), readonly: !editable || card.permissions?.PERMISSION_EDIT === false, etag: card.ETag ? String(card.ETag) : undefined, ...deckAssignments(card), nativeDependencies, identity: this.identity('deck', card.id, this.url(`${base}/boards/${encode(board.id)}/stacks/${encode(stack.id)}/cards/${encode(card.id)}`)), remote: { nativeId: card.id, boardId: board.id, stackId: stack.id, lastModified: card.lastModified, snapshot: card } };
-          if (Number(card.attachmentCount) > 0 || card.attachments?.length > 0 || this.#deckAttachments.has(String(card.id)) || this.#knownDeckAttachments.has(String(card.id))) {
+          if (!context?.timelineScope && (Number(card.attachmentCount) > 0 || card.attachments?.length > 0 || this.#deckAttachments.has(String(card.id)) || this.#knownDeckAttachments.has(String(card.id)))) {
             try {
               const {attachments} = await this.readDeckAttachments(record, {cached: true, context});
               record.attachmentFileIds = [...new Set(attachments.flatMap(item => item.fileId ? [item.fileId] : []))];
@@ -1796,13 +2191,15 @@ export class NextcloudClient {
         }
       } catch (error) {
         if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error;
-        if (error.code === 'PERMISSION') { revokedCollectionIds.push(collectionId); await this.revokeResources('deck', locator.collection); }
+        if (error.code === 'PERMISSION') { revoked.add(collectionId); await this.revokeResources('deck', locator.collection); }
         failures++;
       }
       completed++;
       context?.progress?.(['deck'], 'source-read', completed, visibleBoards.length, 'Checking Deck boards');
-    }
-    return { records, collections: collections.filter(c => !revokedCollectionIds.includes(c.id)), revokedCollectionIds, ...(failures ? {warning: `${failures} Deck board(s) could not be read.`} : attachmentFailures ? {metadataStale: true, message: `Cards loaded, but attachments on ${attachmentFailures} card(s) could not be refreshed. Open the card to retry.`} : {}) };
+      return revoked.has(collectionId) ? [] : records;
+    });
+    const revokedCollectionIds = collections.filter(c => revoked.has(c.id)).map(c => c.id);
+    return { records: boardRows.flat(), collections: collections.filter(c => !revoked.has(c.id)), revokedCollectionIds, ...(failures ? {warning: `${failures} Deck board(s) could not be read.`} : attachmentFailures ? {metadataStale: true, message: `Cards loaded, but attachments on ${attachmentFailures} card(s) could not be refreshed. Open the card to retry.`} : {}) };
   }
 
   async readCollectives(context) {
@@ -1810,17 +2207,18 @@ export class NextcloudClient {
     const data = ocsData(await this.sourceRequest(context, this.url(`${base}?format=json`)));
     const groups = Array.isArray(data) ? data : data?.collectives;
     if (!Array.isArray(groups)) throw fail('Collectives returned an unexpected list format.', 'FORMAT');
-    const records = [];
     const collections = [];
-    const revokedCollectionIds = [];
+    const revoked = new Set();
     let failures = 0;
-    for (const group of groups.filter(g => !g.trashTimestamp)) {
-      context?.checkActive();
+    const active = groups.filter(g => !g.trashTimestamp);
+    const collectiveRows = await readCollectionGroups(active, this.#concurrentCollectionReads, context, async (group, index, checkActive) => {
+      const records = [];
       const title = group.name || group.title || 'Collective';
       const collectionId = this.id('collectives', group.id);
-      collections.push({ id: collectionId, source: 'collectives', title, readonly: true, remote: { nativeId: group.id } });
+      collections[index] = { id: collectionId, source: 'collectives', title, readonly: true, remote: { nativeId: group.id } };
       try {
         const pageData = ocsData(await this.sourceRequest(context, this.url(`${base}/${encode(group.id)}/pages?format=json`)));
+        checkActive();
         const pages = Array.isArray(pageData) ? pageData : pageData?.pages;
         if (!Array.isArray(pages)) throw fail('Collectives returned an unexpected page list.', 'FORMAT');
         for (const page of pages.filter(p => !p.trashTimestamp)) {
@@ -1830,11 +2228,13 @@ export class NextcloudClient {
         }
       } catch (error) {
         if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error;
-        if (error.code === 'PERMISSION') revokedCollectionIds.push(collectionId);
+        if (error.code === 'PERMISSION') revoked.add(collectionId);
         failures++;
       }
-    }
-    return { records, collections: collections.filter(c => !revokedCollectionIds.includes(c.id)), revokedCollectionIds, ...(failures ? { warning: `${failures} collective(s) could not be read.` } : { message: 'Select a page to read its content. Collaborative editing opens in Nextcloud.' }) };
+      return revoked.has(collectionId) ? [] : records;
+    });
+    const revokedCollectionIds = collections.filter(c => revoked.has(c.id)).map(c => c.id);
+    return { records: collectiveRows.flat(), collections: collections.filter(c => !revoked.has(c.id)), revokedCollectionIds, ...(failures ? { warning: `${failures} collective(s) could not be read.` } : { message: 'Select a page to read its content. Collaborative editing opens in Nextcloud.' }) };
   }
 
   async resolvePage(record) {
@@ -1954,6 +2354,27 @@ export class NextcloudClient {
   }
 
   attachmentUrl(record) { return `${this.deckCardUrl(record, '1.1')}/attachments`; }
+
+  async readDeckComments(record, {offset = 0, checkActive} = {}) {
+    const nativeId = record?.remote?.nativeId;
+    if (record?.kind !== 'card' || record.source !== 'deck' || !nativeNumber(nativeId)) {
+      throw fail('Select a saved Deck card to read its comments.', 'VALIDATION');
+    }
+    const limit = 20;
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > Number.MAX_SAFE_INTEGER - limit) {
+      throw fail('Invalid comment page.', 'VALIDATION');
+    }
+    const cardId = String(nativeId);
+    const url = this.url(`ocs/v2.php/apps/deck/api/v1.0/cards/${cardId}/comments?format=json&limit=${limit}&offset=${offset}`);
+    const rows = ocsData(await this.request(url, {method: 'GET', cache: 'no-store', headers: {'Cache-Control':'no-store'}, maxBytes: 1024 * 1024, checkActive}));
+    if (!Array.isArray(rows) || rows.length > limit) throw fail('Deck returned an unexpected comment list.', 'FORMAT');
+    const comments = rows.map(row => {
+      const comment = deckCommentText(row, cardId);
+      if (row.replyTo && String(row.replyTo.objectId) === cardId) comment.replyTo = deckCommentText(row.replyTo, cardId);
+      return comment;
+    });
+    return {comments, nextOffset: rows.length === limit ? offset + limit : null};
+  }
 
   attachmentMemberUrl(record, type, id) { return `${this.attachmentUrl(record)}/${encode(type)}/${encode(id)}`; }
 
@@ -2174,11 +2595,12 @@ export class NextcloudClient {
 
   async readNoteTags(record) {
     if (record?.source !== 'notes' || !nativeNumber(record.remote?.nativeId)) throw fail('Choose an available Nextcloud note.', 'VALIDATION');
-    const key = String(record.remote.nativeId), epoch = (this.#noteTagReads.get(key) ?? 0) + 1;
+    const key = String(record.remote.nativeId), epoch = (this.#noteTagReads.get(key) ?? 0) + 1, access = this.#notesAccessEpoch;
     this.#noteTagReads.set(key, epoch);
     // Opening a note must not enumerate an instance's potentially huge tag
     // catalog. The picker gets suggestions from sources already loaded by the app.
     const tags = await this.fileTags(`systemtags-relations/files/${encode(record.remote.nativeId)}`);
+    if (access !== this.#notesAccessEpoch) throw fail('Access to Notes changed during the tag check.', 'PERMISSION');
     if (this.#noteTagReads.get(key) === epoch) this.#noteTags.set(key, tags);
     const assigned = this.#noteTags.get(key) ?? tags;
     return {tags: assigned, availableTags: assigned};
@@ -2582,14 +3004,28 @@ export class NextcloudClient {
     return {title, description, requestId, completed, tags, first, last};
   }
 
-  async createTask(input, collection) {
-    const {title, description, requestId, completed, tags, first, last} = this.prepareTaskCreation(input, collection);
+  async readCreatedTask(input, collection) {
+    const {requestId} = this.prepareTaskCreation(input, collection);
+    if (!requestId) throw fail('A saved task creation request is required to verify this task.', 'VALIDATION');
     collection = await this.freshDavWriteCollection(collection);
+    const href = `${sameOrigin(this.serverUrl, collection.remote.href).replace(/\/?$/, '/')}${requestId}.ics`;
+    return this.#readCreatedTask({href, uid:requestId, requestId}, collection);
+  }
+
+  async createTask(input, collection, {verifyBeforeWrite = false} = {}) {
+    const {title, description, requestId, completed, tags, first, last} = this.prepareTaskCreation(input, collection);
+    if (verifyBeforeWrite && !requestId) throw fail('A saved task creation request is required to verify an interrupted save.', 'VALIDATION');
+    collection = await this.freshDavWriteCollection(collection);
+    const uid = requestId || this.#runtime.randomUUID();
+    const href = `${sameOrigin(this.serverUrl, collection.remote.href).replace(/\/?$/, '/')}${uid}.ics`;
+    if (verifyBeforeWrite) {
+      const existing = await this.#readCreatedTask({href,uid,requestId}, collection, true);
+      if (existing) return existing;
+    }
     const calendar = new ICAL.Component('vcalendar');
     calendar.addPropertyWithValue('version', '2.0');
     calendar.addPropertyWithValue('prodid', '-//Nextspace//Workspace 0.1//EN');
     const todo = new ICAL.Component('vtodo');
-    const uid = requestId || this.#runtime.randomUUID();
     todo.addPropertyWithValue('uid', uid);
     todo.addPropertyWithValue('summary', title.trim());
     if (description) todo.addPropertyWithValue('description', description);
@@ -2601,20 +3037,27 @@ export class NextcloudClient {
     if (first) todo.addPropertyWithValue('dtstart', first);
     if (last) todo.addPropertyWithValue('due', last);
     calendar.addSubcomponent(todo);
-    const href = `${sameOrigin(this.serverUrl, collection.remote.href).replace(/\/?$/, '/')}${uid}.ics`;
     const raw = calendar.toString();
     const result = await this.request(href, { method: 'PUT', headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'Accept-Encoding': 'identity', 'If-None-Match': '*' }, body: raw });
-    if(requestId&&result.status===412){
-      const response=assertStatus(await this.request(href,{headers:{Accept:'text/calendar','Cache-Control':'no-cache'},maxBytes:2*1024*1024}));
-      const existing=parseCalendar(response.body),task=existing.getFirstSubcomponent('vtodo');
-      if(!task||isComplexTask(existing,task)||existing.getAllSubcomponents('vtodo').length!==1||existing.getAllSubcomponents('vevent').length||task.getFirstPropertyValue('uid')!==uid||task.getFirstPropertyValue('x-nextspace-request')!==requestId)throw fail('The task resource no longer matches this creation request. It was not overwritten. Refresh and review the task.','CONFLICT');
-      const records=this.calendarRecords(response.body,href,response.headers.get('ETag')||undefined,collection,new Date(-8640000000000000),new Date(8640000000000000));
-      const record=records.find(value=>value.kind==='task'&&value.remote?.uid===uid);
-      if(!record||records.length!==1)throw fail('The created task could not be verified. Refresh before retrying.','CONFLICT');
-      return {href,uid,raw:response.body,etag:response.headers.get('ETag'),record,reused:true};
-    }
+    if (requestId && result.status === 412) return this.#readCreatedTask({href,uid,requestId},collection);
     assertStatus(result);
     return { href, uid, raw, etag: identityCalendarEtag(result) };
+  }
+
+  async #readCreatedTask({href, uid, requestId}, collection, allowMissing = false) {
+    const response = await this.request(href,{headers:calendarReadHeaders,maxBytes:2*1024*1024});
+    if (allowMissing && response.status === 404) return null;
+    assertStatus(response);
+    const mismatch = () => fail('The task resource no longer matches this creation request. Refresh and review the task.','CONFLICT');
+    let existing;
+    try {existing = parseCalendar(response.body);} catch {throw mismatch();}
+    const task = existing.getFirstSubcomponent('vtodo');
+    if (!task || isComplexTask(existing,task) || existing.getAllSubcomponents('vtodo').length !== 1 || existing.getAllSubcomponents('vevent').length || task.getFirstPropertyValue('uid') !== uid || task.getFirstPropertyValue('x-nextspace-request') !== requestId) throw mismatch();
+    const etag = response.headers.get('ETag');
+    const records = this.calendarRecords(response.body,href,etag||undefined,collection,new Date(-8640000000000000),new Date(8640000000000000));
+    const record = records.find(value=>value.kind==='task'&&value.remote?.uid===uid);
+    if (!record || records.length !== 1) throw mismatch();
+    return {href,uid,raw:response.body,etag,record,reused:true};
   }
 
   async setTaskCompleted({ completed }, record) {
@@ -3107,7 +3550,8 @@ export class NextcloudClient {
     // The owner waits for its selected cards. Keep the API direction identical
     // to the visible Deck selector: from depends on to.
     const url = this.deckCardUrl(fromRecord), targetId = String(toRecord.remote.nativeId);
-    const response = assertStatus(await this.request(url));
+    const freshRead = {headers: {'Cache-Control': 'no-cache'}};
+    const response = assertStatus(await this.request(url, freshRead));
     const card = jsonBody(response);
     if (!card || String(card.id) !== String(fromRecord.remote.nativeId) || String(card.stackId) !== String(fromRecord.remote.stackId) || card.deletedAt || card.archived) throw fail('The dependent Deck card moved or is unavailable. Refresh the board.', 'CONFLICT');
     if (card.permissions?.PERMISSION_EDIT === false || card.relatedBoard?.permissions?.PERMISSION_EDIT === false) throw fail('The dependent Deck card is read-only.', 'PERMISSION');
@@ -3121,7 +3565,7 @@ export class NextcloudClient {
     const written = assertStatus(await this.request(`${url}/dependentCards/${encode(toRecord.remote.nativeId)}`, { method: remove ? 'DELETE' : 'POST', headers: { 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) } }));
     let saved;
     try { saved = jsonBody(written); } catch (error) { if (error.code !== 'FORMAT') throw error; }
-    if (!matches(saved)) saved = jsonBody(assertStatus(await this.request(url)));
+    if (!matches(saved)) saved = jsonBody(assertStatus(await this.request(url, freshRead)));
     if (!matches(saved)) throw fail('Deck did not confirm this dependency change. Retry to check the native card before continuing.', 'UNAVAILABLE');
     return saved;
   }

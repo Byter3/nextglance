@@ -9,7 +9,7 @@ export interface OrderedTimelineGroup {id:string;name?:string;title?:string;reco
 export function orderTimelineGroups<T extends OrderedTimelineGroup>(groups:T[],manualIds?:string[]):T[]
 export function orderBoardRecords<T extends WorkspaceRecord>(records:T[],manualIds?:string[]):T[]
 export function reorderIds(savedIds:string[],visibleIds:string[],draggedId:string,targetId:string,placement?:'before'|'after'):string[]
-export function boardTaskStacks<T extends WorkspaceRecord>(records:T[],relations:Relation[]):{parentByTask:Record<string,string>;byCard:Record<string,{incoming:T[];outgoing:T[]}>}
+export function boardTaskStacks<T extends WorkspaceRecord>(records:T[],relations:Relation[]):{parentByTask:Record<string,string>;byCard:Record<string,{incoming:T[];outgoing:T[];subtasks?:T[]}>}
 export function buildLinkIndex(relations:Relation[]):Map<string,Set<string>>
 export function boardHighlightState(index:Map<string,Set<string>>,activeIds:(string|null|undefined)[]):{primary:Set<string>;linked:Set<string>}
 export function boardColumnDropAllowed(input:{mode:'source'|'deck'|'mapped'|'planning';currentColumnId:string;columnId:string;canMove:boolean;statusTargetCount?:number}):boolean

@@ -105,11 +105,12 @@ export function mergeSourceRefresh(state, incoming, selected = SOURCES) {
     const preserve = !denied && status.state !== 'connected'
     const beforeRecords = preserve ? state.records.filter(record => record.source === source && !revoked.has(record.collectionId)) : []
     const beforeCollections = preserve ? state.collections.filter(collection => collection.source === source && !revoked.has(collection.id)) : []
-    const loaded = denied ? [] : incoming.records.filter(record => validRecord(record) && record.source === source && !revoked.has(record.collectionId)).map(record => optionalMetadata(old.get(nativeKey(record)), record))
-    const loadedCollections = denied ? [] : incoming.collections.filter(collection => validCollection(collection) && collection.source === source && !revoked.has(collection.id))
-    records.push(...new Map([...beforeRecords, ...loaded].map(record => [nativeKey(record), record])).values())
+    const loaded = denied ? [] : incoming.records.filter(record => record?.source === source && !revoked.has(record.collectionId) && validRecord(record)).map(record => optionalMetadata(old.get(nativeKey(record)), record))
+    const loadedCollections = denied ? [] : incoming.collections.filter(collection => collection?.source === source && !revoked.has(collection.id) && validCollection(collection))
+    const familyRecords = new Map([...beforeRecords, ...loaded].map(record => [nativeKey(record), record]))
+    records.push(...familyRecords.values())
     collections.push(...new Map([...beforeCollections, ...loadedCollections].map(collection => [collection.id, collection])).values())
-    statuses.push({...status, ...(denied ? {state: 'error'} : {}), count: records.filter(record => record.source === source).length})
+    statuses.push({...status, ...(denied ? {state: 'error'} : {}), count: familyRecords.size})
   }
   return {records, collections, statuses}
 }

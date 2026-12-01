@@ -2,7 +2,7 @@
 import type {DeviceSync,DeviceSyncSettings} from '@nextspace/contracts'
 defineProps<{sync:DeviceSync;busy:boolean;error:string}>()
 const emit=defineEmits<{change:[settings:DeviceSyncSettings]}>()
-const intervals=[{value:0,label:'Manual only'},{value:15,label:'Every 15 minutes'},{value:30,label:'Every 30 minutes'},{value:60,label:'Every hour'},{value:240,label:'Every 4 hours'}] as const
+const intervals=[{value:0,label:'Manual only'},{value:15,label:'Every 15 minutes'},{value:30,label:'Every 30 minutes'},{value:60,label:'Every hour'},{value:240,label:'Every 4 hours'},{value:360,label:'Every 6 hours'}] as const
 function timestamp(value?:string){return value&&Number.isFinite(Date.parse(value))?new Date(value).toLocaleString():'Not yet recorded'}
 </script>
 <template>

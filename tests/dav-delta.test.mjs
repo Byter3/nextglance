@@ -10,7 +10,7 @@ const row=(href,props)=>`<d:response><d:href>${escape(href)}</d:href><d:propstat
 const wrap=(rows,token='')=>`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${rows}${token?`<d:sync-token>${escape(token)}</d:sync-token>`:''}</d:multistatus>`
 const ics=uid=>`BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nUID:${uid}\r\nSUMMARY:${uid}\r\nEND:VTODO\r\nEND:VCALENDAR\r\n`
 function world(){
-  const state={items:new Map([['one.ics',{body:ics('one'),etag:'"1"'}],['gone.ics',{body:ics('gone'),etag:'"1"'}]]),token:'token:1',delta:null,deltaStatus:207,multigetStatus:207,calls:[],malformed:false}
+  const state={items:new Map([['one.ics',{body:ics('one'),etag:'"1"'}],['gone.ics',{body:ics('gone'),etag:'"1"'}]]),token:'token:1',delta:null,deltaStatus:207,multigetStatus:207,calls:[],diagnostics:[],malformed:false}
   // REPORT delta/multiget scanning is an explicit cache-backed opt-in.
   const entries=new Map(),resourceCache={
     get:async({href})=>structuredClone(entries.get(href)||null),
@@ -20,10 +20,14 @@ function world(){
     retainCollections:async({collections})=>{for(const [href,entry] of entries)if(!collections.includes(entry.collection))entries.delete(href)},
     clear:async()=>entries.clear(),
   }
-  const client=new NextcloudClient({serverUrl:SERVER,username:'tester'},{authentication:'delegated',accountKey:'fixture',resourceCache,now:()=>new Date('2026-11-17T12:00:00Z'),fetch:async(url,input)=>{
+  const client=new NextcloudClient({serverUrl:SERVER,username:'tester'},{authentication:'delegated',accountKey:'fixture',resourceCache,onDiagnostic:event=>state.diagnostics.push(event),now:()=>new Date('2026-11-17T12:00:00Z'),fetch:async(url,input)=>{
     state.calls.push({url,...input})
     if(input.method==='PROPFIND')return new Response(wrap(row(ROOT,'<d:resourcetype><d:collection/></d:resourcetype>')+[...state.items].map(([name,value])=>row(ROOT+name,`<d:getetag>${escape(value.etag)}</d:getetag>`)).join('')),{status:207})
-    if(input.method==='REPORT'&&input.body.includes('sync-collection'))return new Response(state.delta??wrap('',state.token),{status:state.deltaStatus})
+    if(input.method==='REPORT'&&input.body.includes('sync-collection')){
+      assert.equal(new Headers(input.headers).get('depth'),'0')
+      assert.match(input.body,/<d:sync-level>1<\/d:sync-level>/)
+      return new Response(state.delta??wrap('',state.token),{status:state.deltaStatus})
+    }
     if(input.method==='REPORT'&&input.body.includes('calendar-multiget')){
       const names=[...state.items.keys()].filter(name=>input.body.includes(new URL(ROOT+name).pathname))
       const rows=names.map(name=>{const value=state.items.get(name);return row(ROOT+name,`<d:getetag>${escape(value.etag)}</d:getetag><c:calendar-data>${escape(value.body)}</c:calendar-data>`)}).join('')
@@ -61,6 +65,8 @@ test('REPORT reader batches bodies, skips unchanged collections, and applies cha
   const changed=await read();assert.equal(changed.warning,undefined);assert.deepEqual(changed.records.map(item=>item.title),['edited'])
   assert.deepEqual(state.calls.map(call=>call.method),['REPORT','REPORT']);assert.ok(state.calls.every(call=>call.priority==='low'))
   assert.equal(client.davCheckpoint().collections[0].token.value,'token:2')
+  assert.deepEqual(state.diagnostics.filter(event=>event.checkpointReason).map(event=>event.checkpointReason),['missing','membership-checked','change-report'])
+  const delta=state.diagnostics.find(event=>event.checkpointReason==='change-report');assert.deepEqual([delta.count,delta.completed,delta.total],[1,1,1])
   await client.request(ROOT+'one.ics');assert.equal(state.calls.at(-1).priority,'high')
 })
 

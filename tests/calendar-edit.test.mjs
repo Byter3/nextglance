@@ -41,3 +41,17 @@ test('clicks, invalid dates and invalid movement proposals produce no edits',()=
   assert.equal(calendarMoveEdit({...record,due:'broken'},1),null)
   assert.equal(calendarMoveEdit({id:'n',kind:'note'},1),null)
 })
+
+test('resizing respects the native range contract and the local clock at a month boundary',()=>{
+  const task={id:'task',kind:'task',start:'2026-11-03',due:'2026-11-05'}
+  assert.equal(calendarMoveEdit(task,2,0,'start'),null)
+  assert.equal(calendarMoveEdit(task,-3,0,'end'),null)
+  const start=new Date(2026,2,26,10,5),end=new Date(2026,2,27,17,20)
+  const edit=calendarMoveEdit({id:'meeting',kind:'event',start:start.toISOString(),end:end.toISOString()},5,0,'end')
+  assert.equal(edit.start,start.toISOString())
+  const moved=new Date(edit.end)
+  assert.equal(moved.getMonth(),3)
+  assert.equal(moved.getDate(),1)
+  assert.equal(moved.getHours(),17)
+  assert.equal(moved.getMinutes(),20)
+})

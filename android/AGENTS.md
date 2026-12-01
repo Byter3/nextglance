@@ -4,7 +4,27 @@ Read `/AGENTS.md`, `/specs/BEHAVIOR_SPEC.md` and `/specs/FEATURE_PARITY.md` FIRS
 
 The visible product name is **NextGlance**. Preserve the existing Android application ID, native credential/account-selection keys, package imports and cloud metadata path. Renaming the label must not create a separate installed identity or reset SSO/cache data.
 
+RELEASE-56 targets **0.6.56/versionCode58**. Android uses the shared VIEW-26 inspector. Verify the icon, accessible name and reachability of each available tab on a narrow screen. Publish the verified signed APK with this release. Preserve the existing application and signing identities.
+
+RELEASE-54 targets **0.6.54/versionCode56** for VIEW-25 and WIDGET-13. Verify configured Calendar surfaces, actionable row disclosures and Timeline connections before packaging. Preserve all prior packages and identities.
+
+RELEASE-52 targets **0.6.52/versionCode54** for SYNC-34 and WIDGET-12. Verify the packaged indexed widget projection, Timeline grouping and background sync paths against the frozen source.
+
 ## Scope and current milestone
+
+RELEASE-51 targets Android **0.6.51/versionCode53**. Verify existing item edit readiness while Calendar refreshes and the pending upload count on the cloud button. Retain earlier APKs and the signing and account identities.
+
+RELEASE-50 targets **0.6.50/versionCode52** for VIEW-24 and SYNC-32. Verify the Android package and bundled worker after source freeze. Preserve previous APKs, signing and application identity.
+
+RELEASE-48 targets **0.6.48/versionCode50** for WIDGET-11 and the VIEW-22 relationship correction. Verify exact source selection, themed setup, title and chart actions and time markers using the frozen foreground, background and native presentation sources. Retain previous APKs, signing and application identity.
+
+RELEASE-47 targets **0.6.47/versionCode49**. New checklist selections publish subtask receipts through the existing account-bound worker. Recover older queued dependency requests under their original intent. Verify the shared inspector, Timeline and native dependency confirmation using the frozen shared source and retain prior APKs and signing identity.
+
+RELEASE-46 targets **0.6.46/versionCode48**. Verify direct-account checklist replay after process exit and scoped startup after restart. Compare the packaged worker and native bridge with the frozen source and check the signer against 0.6.45.
+
+RELEASE-45 targets Android **0.6.45/versionCode47** for SYNC-30. Verify indexed saved startup, bounded Calendar navigation, durable ordinary task creation during independent history refresh, offline/restart recovery and source revocation. Preserve the existing account, pending edits, planner settings, storage identity, signing and prior APKs. Package after focused checks and source freeze.
+
+RELEASE-44 targets Android **0.6.44/versionCode46** for SYNC-29. Verify normal source refresh, bounded Calendar navigation, independent native edit recovery and destination-verified Calendar creation before final packaging. Preserve the application ID, signing, current account and database, saved interval choices and prior APKs.
 
 RELEASE-42 targets Android **0.6.42/versionCode44** for VIEW-20 and SYNC-27. Verify local admission, independent sync families and shared editing before final packaging. Preserve the application ID, signing, current account and database, and prior APKs.
 

@@ -2,6 +2,7 @@ import {createPreviewAttachments} from './preview-attachments.mjs'
 import {Capacitor, registerPlugin} from '@capacitor/core'
 import {Browser} from '@capacitor/browser'
 import type {State, Workspace, WorkspaceApi, DeviceSync, DeviceSyncSettings} from '@nextspace/contracts'
+import type {SourceFreshnessUpdate} from '@nextspace/ui'
 import {createBrowserCacheFiles} from './browser-cache-files.mjs'
 import {createWorkerApi} from './worker/client.mjs'
 import {Network} from '@capacitor/network'
@@ -26,13 +27,13 @@ export interface MobileState extends State {
 export interface MobileWorkspaceApi extends WorkspaceApi {
   takeWidgetAction():Promise<{action:WidgetIntent;config:WidgetConfig;accountKey:string;state?:State}|null>
   isNative: boolean
-  subscribe(listener: (state: MobileState) => void): () => void
+  subscribe(listener: (state: MobileState) => void, onFreshness?: (update: SourceFreshnessUpdate) => boolean): () => void
   dispose(): void
   getState(): Promise<MobileState>
   refresh(): Promise<MobileState>
   selectAccount(): Promise<MobileState>
   disconnect(): Promise<MobileState>
-  syncWorkspace(): Promise<MobileState>
+  syncWorkspace(expectedAccount?:MobileAccountIdentity): Promise<MobileState>
   saveWorkspace(workspace: Workspace, expectedRevision: number, expectedAccount?: MobileAccountIdentity, options?: {coalesceLaunch?: boolean}): Promise<{workspace: Workspace; revision: number; storage: State['storage']}>
   resolveWorkspaceConflict(choice: 'local'|'remote', expectedRevision: number, expectedAccount: MobileAccountIdentity): Promise<MobileState>
   saveDeviceState(deviceState: MobileDeviceState, expectedAccount?: MobileAccountIdentity): Promise<MobileState>
@@ -42,6 +43,7 @@ interface HostCapabilities {davReadMode: 'report'|'propfind-get'; nativeEdits?: 
 interface HostAccountResult {account: SsoAccount|null; capabilities?: HostCapabilities; authorizationMethod?: 'files'|'direct'}
 interface SsoPlugin {
   cacheFile(options:Record<string,unknown>):Promise<Record<string,unknown>>
+  sourceView(options:Record<string,unknown>):Promise<Record<string,unknown>>
   durableSync(options:Record<string,unknown>):Promise<Record<string,unknown>>
   chooseAttachment(options:{accountName:string}):Promise<unknown>
   uploadAttachment(options:Record<string,unknown>):Promise<unknown>
@@ -59,7 +61,8 @@ interface SsoPlugin {
   configureSync(options: {accountName: string; settings: DeviceSyncSettings}): Promise<{background: DeviceSync['background']}>
   enqueuePlannerUpload(options: {accountName: string}): Promise<void>
   getSyncState(options: {accountName: string}): Promise<{background: DeviceSync['background']}>
-  confirmSourceReads(options: {accountName: string; sources: string[]}): Promise<unknown>
+  retainReadDenials(options:{accountName:string;denials:unknown[]}):Promise<unknown>
+  confirmSourceReads(options: {accountName: string; sources: string[]; davReceipt?: {version:number;discoveryStamp:string;sourceRevision:string;acknowledgedSequence:number;calendarHistoryDays:number|null;from:number;to:number;collectionCount:number}}): Promise<unknown>
   selectAccount(): Promise<HostAccountResult>
   disconnect(): Promise<void>
   request(options: {accountName: string; url: string; method: string; headers: Record<string, string>; body?: string; maxBytes: number; deadlineAt?: number}): Promise<{status: number; url: string; headers: Record<string, string>; bodyBase64: string}>
@@ -73,7 +76,7 @@ export function createAndroidApi(): MobileWorkspaceApi {
   const previewAttachments=isNative?undefined:createPreviewAttachments()
   const effects:Record<string,(...args:any[])=>any>={
     ...Object.fromEntries(['state','publish','consumeAction'].map(name=>[`widgets.${name}`,(args:Record<string,unknown>)=>(widgets as any)[name](args)])),
-    ...Object.fromEntries(['cacheFile','durableSync','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','enqueuePlannerUpload','getSyncState','confirmSourceReads'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
+    ...Object.fromEntries(['cacheFile','sourceView','durableSync','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','enqueuePlannerUpload','getSyncState','confirmSourceReads','retainReadDenials'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
     ...Object.fromEntries(Object.entries(cacheFiles).map(([name,operation])=>[`files.${name}`,operation])),
     ...(!isNative?{'native.chooseAttachment':(args:any)=>previewAttachments!.chooseAttachment(args),'native.uploadAttachment':(args:any)=>previewAttachments!.uploadAttachment(args)}:{}),
     'network.status':()=>isNative?Network.getStatus():Promise.resolve({connected:navigator.onLine,connectionType:'unknown'}),

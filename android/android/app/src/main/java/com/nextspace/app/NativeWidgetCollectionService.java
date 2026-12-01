@@ -18,11 +18,13 @@ public class NativeWidgetCollectionService extends RemoteViewsService {
         @Override public void onDataSetChanged(){
             try{
                 var state=new NativeWidgetStore(getApplicationContext()).renderState(id);
-                config=state.config();snapshot=state.snapshot();
+                config=state.config();snapshot=NativeWidgetViewport.display(state.snapshot(),java.time.Instant.now(),java.time.ZoneId.systemDefault(),
+                    NativeWidgetProvider.focused(config,AppWidgetManager.getInstance(getApplicationContext()).getAppWidgetOptions(id)));
                 if(!NativeWidgetStore.accountKey(getApplicationContext()).equals(NativeWidgetPolicy.text(config,"accountKey","")))snapshot=new JsonObject();
                 rows=monthAgenda?NativeWidgetMonth.itinerary(snapshot,state.monthDate()):NativeWidgetPolicy.array(snapshot,"rows");
                 timeline="timeline".equals(NativeWidgetPolicy.text(config,"page",""))
-                    ?NativeWidgetPresentation.timeline(snapshot,width(),getResources().getConfiguration().fontScale,bitmapBudget):null;
+                    ?NativeWidgetPresentation.launcherTimeline(snapshot,width(),getResources().getConfiguration().fontScale,bitmapBudget,false,
+                        NativeWidgetProvider.gridChoice(config,AppWidgetManager.getInstance(getApplicationContext()).getAppWidgetOptions(id))==NativeWidgetChartLayout.GridChoice.ROWS,(title,w)->0):null;
             }catch(Exception unavailable){rows=new JsonArray();timeline=null;}
         }
         @Override public void onDestroy(){rows=new JsonArray();timeline=null;}

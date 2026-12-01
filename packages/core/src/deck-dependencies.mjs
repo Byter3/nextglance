@@ -14,6 +14,15 @@ export function deckDependencyProblem(records, edge, available = true) {
   return ''
 }
 
+/** Compare the native readback against the IDs in effect after the save. */
+export function deckDependencyConfirmed(records, edge, remove, canonical) {
+  const ownerId = canonical(edge.fromId)
+  const owner = records.find(record => record.id === ownerId)
+  if (owner?.source !== 'deck' || !Array.isArray(owner.nativeDependencies)) return false
+  const prerequisiteId = canonical(edge.toId)
+  return owner.nativeDependencies.some(id => canonical(id) === prerequisiteId) !== remove
+}
+
 /** Legacy directed links remain recoverable until Deck has acknowledged them. */
 export function pendingDeckDependencies(workspace, records) {
   return (workspace?.relations || []).filter(edge => edge.type === 'depends_on' && deckDependencyPair(records, edge))

@@ -1,6 +1,7 @@
 import {jsonValue} from '@nextspace/core/planner-schema.mjs'
 import {validRecord, validCollection, problem, compactCopy} from './foundation.mjs'
 import {nativeKey} from './native-edits.mjs'
+import {collectionLocator} from './read-denials.mjs'
 import {validResourceLocator} from '@nextspace/nextcloud-client/resource-cache-policy.mjs'
 
 export const SOURCE_EDIT_LIMIT = 128
@@ -9,6 +10,7 @@ const bytes = value => new TextEncoder().encode(JSON.stringify(value)).length
 const integer = value => Number.isSafeInteger(value) && value >= 0
 const nativeId = value => /^[1-9]\d*$/.test(String(value)) && Number.isSafeInteger(Number(value))
 const fail = () => {throw problem('Saved native edits could not be recovered. Their files are preserved; native editing is disabled.', 'CACHE_FORMAT')}
+const recoverableReadErrors = ['TIMEOUT', 'CANCELLED', 'UNAVAILABLE', 'CACHE_WRITE']
 
 export function checkedSourceEdits(input, accountKey, serverUrl) {
   jsonValue(input, 0, 24, 4 * 1024 * 1024)
@@ -68,11 +70,32 @@ export function createSourceEdits({cache, key, accountKey, serverUrl}) {
   }
   return {
     get invalid() {return invalid},
+    coversWatermark(watermark) {
+      if (value.sequence <= (watermark ?? 0)) return true
+      // Older entries may have been folded into the two source archives and
+      // removed from this log. A display index predating that fold needs one.
+      return watermark !== undefined && value.entries.some(entry=>entry.sequence<=watermark+1)
+    },
     get sequence() {return value.sequence},
+    async removeDenied(denials) {
+      if(invalid)fail()
+      const entries=value.entries.filter(({collection})=>!denials.some(denial=>denial.source===collection.source &&
+        (denial.collectionId ? denial.collectionId===collection.id :
+          denial.collection===null || !collectionLocator(collection,serverUrl) || collectionLocator(collection,serverUrl)===denial.collection)))
+      const cleaned={...value,entries}
+      // The backup can still contain a denied edit after the newest slot was folded.
+      await cache.save(key,cleaned);value=cleaned;await cache.save(key,cleaned)
+    },
     excludes(record){return value.entries.some(entry=>entry.deleted&&(entry.record.id===record.id||record.identity?.key&&nativeKey(entry.record)===nativeKey(record)))},
     async load() {
-      try {value = await cache.load(key, validate) || value; invalid = false}
-      catch (error) {invalid = true; throw error}
+      try {
+        const saved = await cache.load(key, validate)
+        if (saved) value = cache.validatedLoads ? saved : validate(saved)
+        invalid = false
+      } catch (error) {
+        if (!recoverableReadErrors.includes(error?.code)) invalid = true
+        throw error
+      }
     },
     apply(archive) {
       if (invalid) fail()
@@ -81,9 +104,17 @@ export function createSourceEdits({cache, key, accountKey, serverUrl}) {
       const entries = value.entries.filter(entry => entry.sequence > watermark)
       if (!entries.length) return {...archive,acknowledgedSequence:value.sequence}
       const records = new Map(archive.records.map(record => [nativeKey(record),record]))
+      const keysById = new Map(archive.records.map(record => [record.id, nativeKey(record)]))
       const collections = new Map(archive.collections.map(collection => [collection.id,collection]))
       const affected = new Set()
-      for (const {record,collection,deleted} of entries) {if(deleted)records.delete(nativeKey(record));else records.set(nativeKey(record),structuredClone(record));collections.set(collection.id,structuredClone(collection));affected.add(collection.remote?.href)}
+      for (const {record,collection,deleted} of entries) {
+        const key = nativeKey(record), previous = keysById.get(record.id)
+        if (previous && previous !== key) records.delete(previous)
+        if (deleted) records.delete(key)
+        else records.set(key, structuredClone(record))
+        collections.set(collection.id, structuredClone(collection))
+        affected.add(collection.remote?.href)
+      }
       return {...archive, records:[...records.values()],collections:[...collections.values()],acknowledgedSequence:value.sequence,
         ...(archive.davCheckpoint ? {davCheckpoint:{...archive.davCheckpoint,collections:archive.davCheckpoint.collections.filter(collection=>!affected.has(collection.href))}} : {})}
     },

@@ -4,12 +4,13 @@ import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {createSlotCache} from './cache.mjs'
 import {createMetadataStore} from './metadata.mjs'
 import {createSourceEdits} from './source-edits.mjs'
-import {checkedAccount, sourceCacheValidator, compactSourceCache, publicSnapshot} from './foundation.mjs'
-import {launchCheckpoint} from './launch-cache.mjs'
+import {checkedAccount, sourceCacheValidator, compactSourceCache, sameSourceArchive, publicSnapshot, validRecord} from './foundation.mjs'
+import {launchCheckpoint,checkedLaunchCheckpoint} from './launch-cache.mjs'
 import {cacheKey, metadataKey, launchKey, sourceEditsKey, syncSettingsKey} from './account-cache-keys.mjs'
 import {calendarPreferences} from './calendar-history.mjs'
-import {mergeSourceRefresh} from '@nextspace/core/source-refresh.mjs'
 import {widgetPublication} from './widgets.mjs'
+import {headlessArchiveParts} from './headless-archive-parts.mjs'
+import {createIndexedHeaderFields} from './indexed-source-header.mjs'
 
 /** Pure background transaction: existing foreground rules, no network or filesystem authority. */
 export async function prepareHeadlessReadStore(input, {project = projectHeadlessSources} = {}) {
@@ -34,17 +35,40 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
   const makeId = () => {const hex = sha256(`${input.seed}\0${++sequence}`); return `${hex.slice(0,8)}-${hex.slice(8,12)}-4${hex.slice(13,16)}-8${hex.slice(17,20)}-${hex.slice(20,32)}`}
   const edits = createSourceEdits({cache,key:sourceEditsKey(account),accountKey:key,serverUrl:account.serverUrl})
   const metadata = createMetadataStore({cache,key:metadataKey(account),client:{},now:()=>input.now,makeId})
-  const [archive, planner, ,preferences] = await Promise.all([cache.load(key,sourceCacheValidator(key,account.serverUrl)),metadata.load(),edits.load(),cache.load(syncSettingsKey(account))])
+  let verifiedCompact
+  const [archive,planner, ,preferences] = await Promise.all([
+    input.kind==='widgets'&&input.widgetIndex ? undefined : cache.load(key,sourceCacheValidator(key,account.serverUrl,
+      compact=>{if(input.segmentedSlots)verifiedCompact=compact})),
+    metadata.load(),edits.load(),cache.load(syncSettingsKey(account))
+  ])
   const calendarHistoryDays=calendarPreferences(preferences).calendarHistoryDays
-  // Missing durable source data is first-sync work for the interactive client.
-  if (!archive) return {complete:false,code:'CACHE_MISSING',writes:[]}
-  const previous = applyReadDenials(edits.apply(archive),input.readDenials,account.serverUrl)
   const widgets=(saved,workspace=planner)=>{
     if(!Array.isArray(input.widgetConfigs)||!Number.isSafeInteger(input.configRevision)||input.configRevision<0)return {}
     const state={...workspace,...saved,connection:{serverUrl:account.serverUrl,username:account.username,connected:false},nativeWriteSources:[]}
     const publication=widgetPublication(state,input.widgetConfigs,{accountKey:key,now:input.now,timeZone:input.timeZone||'UTC',locale:input.locale||'en',metadataRevision:workspace.revision,acknowledgedEditWatermark:saved.acknowledgedSequence||0})
     return {widgetCatalog:publication.catalog,widgetSnapshots:publication.snapshots,configRevision:input.configRevision}
   }
+  if(input.kind==='widgets' && input.widgetIndex){
+    const {header:storedHeader,records,fields}=input.widgetIndex
+    if(storedHeader?.accountKey!==key || !Array.isArray(records) || records.length>200000 ||
+      records.some(record=>!validRecord(record)||record.remote||record.identity) ||
+      new Set(records.map(record=>record.id)).size!==records.length)throw new Error('Invalid saved widget index.')
+    const header=await createIndexedHeaderFields().decode(storedHeader,async(_op,{digest,part})=>({text:fields?.[digest]?.[part]}),()=>true)
+    const {taskDestinations,rowDigest,sourceRevision,calendarHistoryDays:history,acknowledgedSequence,...checkpoint}=header
+    const {state}=checkedLaunchCheckpoint(checkpoint,key)
+    if(acknowledgedSequence!==undefined && (!Number.isSafeInteger(acknowledgedSequence)||acknowledgedSequence<0))
+      throw new Error('Invalid saved widget edit watermark.')
+    if(!edits.coversWatermark(acknowledgedSequence))return {complete:false,code:'ARCHIVE_REQUIRED',writes:[]}
+    // Widget setup can suggest the last known destinations. Opening Create
+    // still checks the current account and its actual write access in the app.
+    const saved=edits.apply({records,collections:checkpoint.state.collections,statuses:state.statuses,theme:state.theme,acknowledgedSequence:acknowledgedSequence||0})
+    // The thin index has no locators. A collection-specific denial must hide
+    // that entire family even if an acknowledged edit carries a private locator.
+    const permitted=applyReadDenials({...saved,collections:saved.collections.map(({remote,...collection})=>collection)},input.readDenials,account.serverUrl)
+    return {complete:true,accountKey:key,writes:[],...widgets(permitted,planner.metadata?.ready?planner:state)}
+  }
+  if (!archive) return {complete:false,code:'CACHE_MISSING',writes:[]}
+  const previous = applyReadDenials(edits.apply(archive),input.readDenials,account.serverUrl)
   if(input.kind==='widgets')return {complete:true,accountKey:key,acknowledgedSequence:previous.acknowledgedSequence||0,count:previous.records.length,writes:[],...widgets(previous)}
   // Presentation cannot veto a validated source transaction. A widget-only
   // request above still reports its own failure, and native denial fences remain.
@@ -53,10 +77,7 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
     const {code,collection} = input.denial
     if (!['AUTH','PERMISSION'].includes(code) || collection !== null && typeof collection !== 'string') throw new Error('Invalid background denial.')
     const selected=code==='AUTH'?['tasks','calendar','deck','notes','collectives']:input.kind==='dav'?['tasks','calendar']:['deck']
-    const matches = previous.collections.filter(item => item.remote?.href===collection || item.source==='deck' && `${account.serverUrl}/index.php/apps/deck/api/v1.0/boards/${item.remote?.nativeId}`===collection).map(item=>item.id)
-    const statuses=selected.map(source=>({source,state:'error',count:0,errorCode:code,message:'Nextcloud denied access during the background check.',...(collection===null||code==='AUTH'?{permissionDenied:true}:{revokedCollectionIds:matches})}))
-    const saved={...previous,...mergeSourceRefresh(previous,{records:[],collections:[],statuses},selected)}
-    if(saved.davCheckpoint && (code==='AUTH'||input.kind==='dav'))delete saved.davCheckpoint
+    const saved=applyReadDenials(previous,selected.map(source=>({source,code,collection:code==='AUTH'?null:collection})),account.serverUrl)
     const compact=compactSourceCache(saved),launch=launchCheckpoint(publicSnapshot({...planner,...saved,nativeWriteSources:[],deviceState:planner.deviceState}),key)
     // Both read generations lose revoked content; drafts, planner and native-edit overlay stay untouched.
     await cache.save(key,compact);await cache.save(key,compact)
@@ -65,12 +86,34 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
   }
   const result = await project({account:{...account,accountKey:key},previous,workspace:planner.workspace,sources:input.kind==='dav'?['tasks','calendar']:['deck'],snapshot:input.snapshot,now:input.now,makeId,reconcile:false,calendarHistoryDays})
   if (!result.complete) return {complete:false,code:'PROJECTION_INCOMPLETE',writes:[]}
-  const reconciled = await metadata.reconcileRecords(result.records)
+  // Replaying only changed bodies may return those rows after the reused
+  // rows. Retain the saved order for surviving IDs and append new rows.
+  const resolved = await metadata.reconcileRecords(result.records)
+  const byId = new Map(resolved.records.map(row=>[row.id,row]))
+  const records = []
+  for(const previousRow of previous.records){
+    const row=byId.get(previousRow.id)
+    if(row){records.push(row);byId.delete(row.id)}
+  }
+  for(const row of byId.values())records.push(row)
+  const reconciled = {...resolved,records}
   const saved = {...previous,records:reconciled.records,collections:result.collections,statuses:result.statuses,acknowledgedSequence:previous.acknowledgedSequence || 0}
-  if(input.kind==='dav')saved.calendarHistoryDays=calendarHistoryDays
-  if (result.davCheckpoint) saved.davCheckpoint = result.davCheckpoint
-  else if (input.kind==='dav') delete saved.davCheckpoint
-  await cache.save(key,compactSourceCache(saved))
-  await cache.save(launchKey(account),launchCheckpoint(publicSnapshot({...reconciled,...saved,nativeWriteSources:[],deviceState:reconciled.deviceState}),key))
-  return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...optionalWidgets(saved,reconciled)}
+  if(input.kind==='dav'){
+    saved.calendarHistoryDays=calendarHistoryDays
+    if(result.davCheckpoint)saved.davCheckpoint=result.davCheckpoint
+    else delete saved.davCheckpoint
+  }
+  // Native job evidence records successful refresh time independently. An
+  // identical validated resource/checkpoint generation needs no archive
+  // replacement or invalidation of the indexed first paint.
+  let archiveParts
+  if (!sameSourceArchive(archive,saved)) {
+    const compact=compactSourceCache(saved)
+    const segmented=Array.isArray(input.segmentedSlots)&&input.segmentedSlots.length===2&&input.segmentedSlots.every(value=>typeof value==='boolean')
+    await cache.save(key,compact,segmented?{writeParts:async({slot,generation})=>{
+      archiveParts=headlessArchiveParts(compact,generation,slot,input.segmentedSlots[1-slot]?verifiedCompact:undefined)
+    }}:{})
+    await cache.save(launchKey(account),launchCheckpoint(publicSnapshot({...reconciled,...saved,nativeWriteSources:[],deviceState:reconciled.deviceState}),key))
+  }
+  return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...optionalWidgets(saved,reconciled)}
 }

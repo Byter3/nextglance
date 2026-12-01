@@ -37,11 +37,29 @@ test('actual Timeline shares compact row geometry with dependency routes and has
     assert.match(collapsedHtml,/--list-width:40px/)
     assert.match(collapsedHtml,/aria-label="Expand work list"/)
     assert.match(collapsedHtml,/timeline-bar-title"[^>]*>Prepare draft/)
+    const parent={id:'cut',kind:'card',source:'deck',collectionId:'studio',title:'Studio cut',start:'2026-11-12',due:'2026-11-16'}
+    const family={...props,records:[...props.records,parent],relations:[...props.relations,{id:'hierarchy',type:'subtask_of',fromId:'first',toId:'cut'}]}
+    let hierarchyView
+    const FamilyTimeline={...Timeline,setup(input,context){hierarchyView=Timeline.setup(input,context);return hierarchyView}}
+    const familyHtml=await renderToString(createSSRApp({render:()=>h(FamilyTimeline,family)}))
+    assert.match(familyHtml,/Collapse 1 subtask of Studio cut/)
+    const itemRows=()=>hierarchyView.allRows.value.filter(row=>row.record)
+    const parentIndex=itemRows().findIndex(row=>row.record.id==='cut')
+    assert.deepEqual(itemRows().slice(parentIndex,parentIndex+2).map(row=>[row.record.id,row.parentId]),[['cut',undefined],['first','cut']])
+    assert.equal(itemRows().filter(row=>row.record.id==='first').length,1)
+    assert.doesNotMatch(familyHtml,/data-relation-id="hierarchy"/)
+    assert.match(familyHtml,/data-relation-id="dependency"/)
+    hierarchyView.toggleGroup('item:cut')
+    assert.deepEqual(itemRows().map(row=>row.record.id).sort(),['cut','second'])
+    const compactFamily=await renderToString(createSSRApp({render:()=>h(Timeline,{...family,listCollapsed:true,statusMapping:{columns:[{id:'open',title:'Ready',color:'#057982'}],assignments:{'["tasks","work","NEEDS-ACTION"]':'open'}}})}))
+    assert.match(compactFamily,/--work-status-color:#057982/)
+    assert.match(compactFamily,/Prepare draft · Ready/)
+    assert.match(compactFamily,/Studio cut · Unmapped/)
     let bindings
     const ClosedTimeline={...Timeline,setup(input,context){bindings=Timeline.setup(input,context);bindings.toggleGroup(bindings.groups.value[0].id);return bindings}}
     const closedHtml=await renderToString(createSSRApp({render:()=>h(ClosedTimeline,{...props,listCollapsed:true})}))
     assert.equal((closedHtml.match(/data-summary-record-id=/g)||[]).length,2)
-    assert.match(closedHtml,/data-summary-record-id="first"[^>]*title="Prepare draft"[^>]*aria-label="Open Prepare draft"/)
+    assert.match(closedHtml,/data-summary-record-id="first"[^>]*title="Prepare draft · ([^"]+)"[^>]*aria-label="Open Prepare draft · \1"/)
     assert.equal((closedHtml.match(/\btimeline-list-entry\b/g)||[]).length,1)
     assert.equal(bindings.collapsed.value.size,1)
     bindings.openRecord(props.records[0])

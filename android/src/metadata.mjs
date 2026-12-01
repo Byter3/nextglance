@@ -149,18 +149,12 @@ function reviewCandidate({base, local, remote}, choice) {
   return {workspace, organizationChoice, dependencyChoice}
 }
 
-export function createMetadataStore({cache, key, client, isActive = () => true, now = Date.now, makeId = () => globalThis.crypto.randomUUID()}) {
+export function createMetadataStore({cache, key, client, documentCache, getConnection = () => client, isActive = () => true, now = Date.now, makeId = () => globalThis.crypto.randomUUID()}) {
   if (!/^[a-f0-9]{64}$/.test(key || '')) throw problem('Invalid metadata account key.', 'METADATA_ACCOUNT')
   const stamp = () => new Date(now()).toISOString()
   let value = initial(key, stamp()), loaded = false, loading, queue = Promise.resolve(), syncing, syncGeneration = 0, observedRecords = []
+  let folderCache = new Map(), verifiedFolderRead
   const active = () => { if (!isActive()) throw problem('The selected Nextcloud account changed.', 'CANCELLED') }
-  // A multi-document save checks account selection before every cloud mutation.
-  const guardedClient = new Proxy(client, {get(target, name) {
-    const method = target[name]
-    if (typeof method !== 'function') return method
-    return (...args) => { active(); return method.apply(target, args) }
-  }})
-  const folder = new FolderWorkspaceClient(guardedClient)
   const exclusive = operation => { const next = queue.then(operation); queue = next.catch(() => {}); return next }
   const state = () => {
     const review = value.conflict?.remote && !blockedFolder(value.errorCode) ? value.conflict : null
@@ -189,7 +183,6 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
     active()
     if (saved !== null) value = cache.validatedLoads ? saved : validateEnvelope(saved, key)
     loaded = true
-    folder.setCheckpoint(value.checkpoint)
     return state()
   }).catch(reason => { loading = null; reason.syncStage = 'local-cache'; throw reason })
   const requireLoaded = () => { if (!loaded) throw problem('Load the local planner before using it.', 'METADATA_NOT_LOADED'); active() }
@@ -211,11 +204,18 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
   }
 
   async function syncCycle(options = {}) {
-    const epoch = syncGeneration
-    const check = () => {active(); if (epoch !== syncGeneration || options.isCurrent?.() === false) throw problem('Planner synchronization was cancelled.', 'CANCELLED')}
+    const epoch = syncGeneration, connection = getConnection()
+    const check = () => {active(); if (epoch !== syncGeneration || connection !== getConnection() || options.isCurrent?.() === false) throw problem('Planner synchronization was cancelled.', 'CANCELLED')}
     const context = {check, wait: promise => options.stopped ? Promise.race([promise, options.stopped]) : promise}
     await context.wait(load()); check()
-    const started = await context.wait(exclusive(() => {check(); return clone(value)}))
+    const {started, cached, last} = await context.wait(exclusive(() => {
+      check()
+      const saved = verifiedFolderRead?.last
+      const reuse = value.status === 'synced' && !value.publication && !value.conflict &&
+        verifiedFolderRead?.connection === connection && saved?.format === 'folder' &&
+        saved.etag === value.etag && saved.manifest.generation === value.checkpoint?.generation
+      return {started: clone(value), cached: new Map(folderCache), last: reuse ? saved : null}
+    }))
     // Each pass owns its folder/checkpoint. An obsolete provider response can
     // neither continue writing files nor alter the next pass's checkpoint.
     const passClient = new Proxy(client, {get(target, name) {
@@ -223,12 +223,20 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
       if (typeof method !== 'function') return method
       return async (...args) => {check(); const result = await context.wait(method.apply(target, args)); check(); return result}
     }})
-    const passFolder = new FolderWorkspaceClient(passClient)
+    const passFolder = new FolderWorkspaceClient(passClient, documentCache)
     passFolder.setCheckpoint(started.checkpoint)
-    passFolder.cache = new Map(folder.cache)
+    passFolder.cache = cached
+    passFolder.last = last
     const commitPass = async next => {
       const result = await commit(next, context)
-      check(); folder.cache = passFolder.cache; folder.setCheckpoint(next.checkpoint)
+      check()
+      const saved = passFolder.last
+      folderCache = passFolder.cache
+      // `last` is never mutated by a later pass. Its fresh inventory and legacy
+      // guards still run before any reuse, including generation/deletion checks.
+      verifiedFolderRead = next.status === 'synced' && saved?.format === 'folder' && !saved.legacyPending &&
+        saved.etag === next.etag && saved.manifest.generation === next.checkpoint?.generation
+        ? {connection, last:saved} : undefined
       return result
     }
     let stage = 'planner-read'
@@ -272,7 +280,8 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
         }
         // A first read establishes the durable baseline. It never initializes an
         // empty account or migrates a populated legacy account just by opening it.
-        const localChanged = started.ready && !sharedEqual(started.workspace, base)
+        const reconcileLegacy = options.checklistReconciliation && read.migrate && remote !== null
+        const localChanged = started.ready && (!sharedEqual(started.workspace, base) || reconcileLegacy)
         let published = remote || candidate, etag = read.etag, wrote = false
         const candidateHash = localChanged && sharedFolderHash(candidate)
         if (localChanged && (remote === null || candidateHash !== remoteHash || read.migrate)) {
@@ -320,7 +329,7 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
         })
       }
     } catch (reason) {
-      if (reason.code === 'CANCELLED' || !isActive() || epoch !== syncGeneration || options.isCurrent?.() === false) throw reason
+      if (reason.code === 'CANCELLED' || !isActive() || epoch !== syncGeneration || connection !== getConnection() || options.isCurrent?.() === false) throw reason
       return exclusive(async () => {
         const next = clone(value)
         const at = reason.syncStage || stage
@@ -338,6 +347,7 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
   return {
     load,
     getState: () => { requireLoaded(); return state() },
+    folderGeneration: () => value?.checkpoint?.generation,
     hasPendingUpload: () => {
       requireLoaded()
       return value.ready && !value.conflict && value.status !== 'conflict' && !blockedFolder(value.errorCode) &&
@@ -354,8 +364,8 @@ export function createMetadataStore({cache, key, client, isActive = () => true, 
       if (next.revision < value.revision) return false
       if (typeof saved.confirm !== 'function' || !saved.confirm()) throw problem('Saved planner data changed while reopening.', 'PLANNER_READ_CHANGED')
       value = next
-      folder.cache.clear()
-      folder.setCheckpoint(value.checkpoint)
+      folderCache = new Map()
+      verifiedFolderRead = undefined
       return true
     }),
     saveWorkspace: (workspace, expectedRevision, records = observedRecords) => exclusive(async () => {

@@ -1,4 +1,4 @@
-import {localCalendarClock} from './calendar-items.mjs'
+import {calendarAllDayLayout, calendarItem, calendarTimedItems, localCalendarClock} from './calendar-items.mjs'
 /** Index each timed item into its intersecting local days once, then pack overlaps.
  * Points and exclusive midnight ends retain the calendar's existing semantics. */
 export function calendarTimedLayout(items, days, {minimumMinutes = 27.5, minimumDuration = 0, clock = localCalendarClock} = {}) {
@@ -27,6 +27,58 @@ export function calendarTimedLayout(items, days, {minimumMinutes = 27.5, minimum
     arrange()
   }
   return result
+}
+
+/** Reuse the saved geometry during a drag. A native interval can hide a plan
+ * with identical dates, so preview the moved record and its own plans together. */
+export function calendarDragLayout(records, plans, days, minimumMinutes) {
+  const native = records.map(calendarItem).filter(Boolean)
+  const base = {
+    allDay: calendarAllDayLayout(native, days),
+    timed: calendarTimedLayout(calendarTimedItems(records, plans, native), days, {minimumMinutes}),
+  }
+  const recordOrder = new Map(records.map((record, index) => [record.id, index]))
+  const planOrder = new Map(plans.map((plan, index) => [plan.id, records.length + index]))
+  const order = item => (item.planned ? planOrder : recordOrder).get(item.id)
+  const plansByRecord = new Map()
+  for (const plan of plans) {
+    if (!plansByRecord.has(plan.recordId)) plansByRecord.set(plan.recordId, [])
+    plansByRecord.get(plan.recordId).push(plan)
+  }
+  const dayEnds = days.map(day => +localCalendarClock.tomorrow(day))
+
+  function preview(id, dateEdit, planEdit) {
+    const record = records[recordOrder.get(id)]
+    if (!record || (!dateEdit && !planEdit)) return base
+    const moved = dateEdit ? {...record, ...dateEdit} : record
+    const sessions = plansByRecord.get(id) || []
+    const movedSessions = planEdit ? sessions.map(plan => plan.id === planEdit.id ? {...plan, ...planEdit} : plan) : sessions
+    const before = calendarItem(record), after = dateEdit ? calendarItem(moved) : before
+    const previousTimed = calendarTimedItems([record], sessions, before ? [before] : [])
+    const nextTimed = calendarTimedItems([moved], movedSessions, after ? [after] : [])
+    let allDay = base.allDay
+    if (dateEdit && (before?.allDay || after?.allDay)) {
+      const entries = base.allDay.items.filter(item => item.id !== id)
+      if (after?.allDay) entries.push(after)
+      entries.sort((a, b) => order(a) - order(b))
+      allDay = calendarAllDayLayout(entries, days)
+    }
+
+    // Keep untouched days' arrays, including their overlap lanes, by identity.
+    // Index changes only over the old and new intervals for this record.
+    const timed = new Map(base.timed)
+    for (const [index, day] of days.entries()) {
+      const start = +day, end = dayEnds[index]
+      const intersects = item => item.start < end && (item.end > start || item.end === item.start && item.start >= start)
+      if (!previousTimed.some(intersects) && !nextTimed.some(intersects)) continue
+      const dayItems = base.timed.get(start).filter(item => item.record.id !== id)
+      dayItems.push(...nextTimed.filter(intersects))
+      dayItems.sort((a, b) => order(a) - order(b))
+      timed.set(start, calendarTimedLayout(dayItems, [day], {minimumMinutes}).get(start))
+    }
+    return {allDay, timed}
+  }
+  return {base, preview}
 }
 
 /** Render controls near the viewport without changing buffered date geometry. */

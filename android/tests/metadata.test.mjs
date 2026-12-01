@@ -4,8 +4,13 @@ import {createMetadataStore} from '../src/metadata.mjs'
 import {createSlotCache} from '../src/cache.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {FolderWorkspaceClient, assembleWorkspace, sharedFolderHash} from '@nextspace/nextcloud-client/planner-folder.mjs'
-import {createHeadlessPlannerExchange} from '../src/headless-planner.mjs'
+import {createHeadlessPlannerExchange,createHeadlessExchange} from '../src/headless-planner.mjs'
+import {plannerDocumentCache} from '../src/planner-document-cache.mjs'
 import {metadataKey} from '../src/account-cache-keys.mjs'
+import {checklistTaskCandidates,prepareCardTask} from '@nextspace/core/card-tasks.mjs'
+import {subtaskRelations} from '@nextspace/core/subtasks.mjs'
+import {createDurableController} from '../src/durable-controller.mjs'
+import {createHeadlessNativeEditExchange,runHeadlessNativeEdit} from '../src/headless-native-edit.mjs'
 
 const clone = value => structuredClone(value)
 const KEY = 'a'.repeat(64), OTHER_KEY = 'b'.repeat(64)
@@ -26,12 +31,13 @@ function disk() {
   return {files, io, cache: () => createSlotCache(io)}
 }
 function cloud(legacy = null) {
-  const files = new Map(), writes = []
+  const files = new Map(), writes = [], listings = []
   let version = 0
   const api = {
-    files, writes, beforeWrite: null, beforeRead: null,
-    readWorkspace: async () => ({workspace: clone(legacy), etag: legacy ? '"legacy"' : null}),
+    files, writes, listings, legacy, beforeWrite: null, beforeRead: null,
+    readWorkspace: async () => ({workspace: clone(api.legacy), etag: api.legacy ? '"legacy"' : null}),
     listPlannerFiles: async directory => {
+      listings.push(directory)
       const prefix = `${directory}/`, entries = new Map()
       for (const [path, value] of files) if(path.startsWith(prefix)) {
         const relative = path.slice(prefix.length), slash = relative.indexOf('/')
@@ -57,6 +63,53 @@ async function seed(remote, value = workspace()) { const folder = new FolderWork
 async function mobile(remote, storage = disk(), key = KEY, options = {}) { const store = createMetadataStore({cache: storage.cache(), key, client: remote, ...options}); await store.load(); return {store, storage} }
 async function edit(store, callback) { const current = store.getState(); callback(current.workspace); return store.saveWorkspace(current.workspace, current.revision) }
 
+test('unchanged planner reuses an accepted folder read but checks versions and required files', async () => {
+  const remote = await seed(cloud())
+  const {store} = await mobile(remote)
+  const generation = remote.manifest().generation
+  const countRoot = () => remote.listings.filter(directory => directory === generation).length
+  remote.listings.length = 0
+  assert.equal((await store.sync()).storage.syncStatus, 'synced')
+  assert.equal(countRoot(), 2)
+
+  remote.listings.length = 0
+  assert.equal((await store.sync()).storage.syncStatus, 'synced')
+  assert.equal(countRoot(), 1)
+
+  remote.listings.length = 0
+  remote.mutate(`${generation}/organization.json`, document => {
+    document.value.projects[0].name = 'Peer project'
+    return document
+  })
+  assert.equal((await store.sync()).workspace.projects[0].name, 'Peer project')
+  assert.equal(countRoot(), 2)
+
+  remote.files.delete(`${generation}/organization.json`)
+  const missing = await store.sync()
+  assert.equal(missing.storage.errorCode, 'FOLDER_MISSING')
+  assert.equal(missing.workspace.projects[0].name, 'Peer project')
+})
+
+test('pending writes and a changed connection run full planner validation', async () => {
+  const remote = await seed(cloud())
+  let connection = {}
+  const {store} = await mobile(remote, disk(), KEY, {getConnection: () => connection})
+  await store.sync()
+  const generation = remote.manifest().generation
+  const countRoot = () => remote.listings.filter(directory => directory === generation).length
+  remote.listings.length = 0
+  connection = {}
+  assert.equal((await store.sync()).storage.syncStatus, 'synced')
+  assert.equal(countRoot(), 2)
+
+  remote.listings.length = 0
+  await edit(store, workspace => { workspace.projects[0].name = 'Queued project' })
+  remote.beforeWrite = () => assert.equal(countRoot(), 2, 'The edit still requires the full pre-write verification')
+  assert.equal((await store.sync()).storage.syncStatus, 'synced')
+  assert.equal(remote.data().projects[0].name, 'Queued project')
+  assert.equal(countRoot(), 3, 'The exact write receipt still requires a post-write inventory check')
+})
+
 const plannerAccount = {name:'demo@example.invalid',serverUrl:'https://example.invalid',username:'demo'}
 const filesBase = '/remote.php/dav/files/demo/Workspace/Nextspace/'
 function scheduledDav(remote) {
@@ -75,7 +128,11 @@ function scheduledDav(remote) {
     const path = pathname.replace(/\/$/,'')
     if (path.endsWith('/cloud/user')) return ocs({id:plannerAccount.username})
     if (path.endsWith('/cloud/capabilities')) return ocs({capabilities:{}})
-    if (path.endsWith('/Workspace/planner.json')) return response(404)
+    if (path.endsWith('/Workspace/planner.json')){
+      if(!remote.legacy)return response(404)
+      if(call.method==='PROPFIND')return response(207,'<d:multistatus xmlns:d="DAV:">'+row(path,'"legacy"')+'</d:multistatus>')
+      return response(200,JSON.stringify(remote.legacy),{etag:'"legacy"'})
+    }
     const relative = path.slice(filesBase.length)
     if (call.method === 'GET') {
       const file=remote.files.get(relative)
@@ -103,13 +160,33 @@ function scheduledDav(remote) {
   }}
 }
 
-async function scheduledPass(storage,serve,{storeReceipt=true,interruptAfterPut=false}={}) {
+function documentDisk() {
+  const slots=new Map()
+  const call=async (kind,{generation,entries})=>{
+    if(kind==='readPlannerDocuments'){
+      return {entries:entries.flatMap(({path,etag})=>{
+        const saved=slots.get(generation+'/'+path)
+        return saved?.etag===etag?[clone(saved)]:[]
+      })}
+    }
+    assert.equal(kind,'savePlannerDocuments')
+    for(const row of entries)slots.set(generation+'/'+row.path,clone(row))
+    return {saved:true}
+  }
+  return {slots,call,port:plannerDocumentCache(call)}
+}
+
+async function scheduledPass(storage,serve,{storeReceipt=true,interruptAfterPut=false,documentDisk,checklistReconciliation=false}={}) {
   let publishedReceipt = false, result
-  const next = createHeadlessPlannerExchange({account:plannerAccount,files:Object.fromEntries(storage.files),now:Date.parse('2026-11-27T10:00:00Z'),seed:'44444444-4444-4444-8444-444444444444'})
+  const next = createHeadlessPlannerExchange({account:plannerAccount,files:Object.fromEntries(storage.files),plannerDocuments:Boolean(documentDisk),checklistReconciliation,now:Date.parse('2026-11-27T10:00:00Z'),seed:'44444444-4444-4444-8444-444444444444'})
   for (let step=await next(null); ; step=await next(result)) {
     if (step.done) return step.done
     const {call}=step
     result={id:call.id}
+    if(call.kind==='readPlannerDocuments'||call.kind==='savePlannerDocuments'){
+      result.value=await documentDisk.call(call.kind,call)
+      continue
+    }
     if (call.kind==='store') {
       const envelope=JSON.parse(call.text)
       const receipt=Boolean(envelope.value.publication)
@@ -132,6 +209,232 @@ async function scheduledPass(storage,serve,{storeReceipt=true,interruptAfterPut=
     }
   }
 }
+
+for (const scenario of [false,true,'offline','legacy','removePartialLink','folderRace','lostPublication','large','largeOffline','coldLarge']) test('three locally accepted checklist tasks survive closure, lost response '+scenario,async t=>{
+  const large=['large','largeOffline','coldLarge'].includes(scenario)
+  const legacy=scenario==='legacy'||scenario==='removePartialLink'
+  const cold=scenario==='coldLarge'
+  const loseResponse=scenario==='largeOffline'?'offline':scenario
+  const initial=workspace()
+  if(large)for(let index=0;index<1550;index++)initial.properties['unrelated-'+index]={estimate:15}
+  const envelopes=documentDisk()
+  const remote=await seed(cloud(),initial), saved=await mobile(remote,disk(),metadataKey(plannerAccount),{documentCache:envelopes.port})
+  const unrelatedPaths=new Set([...remote.files].filter(([,file])=>['core','organization','settings','relation','property'].includes(file.document.kind)).map(([path])=>filesBase+path))
+  const baseline=await saved.store.sync()
+  assert.ok(envelopes.slots.size>=5)
+  if(cold)envelopes.slots.clear() // An upgraded installation has no verified envelope cache.
+  const card={id:'card',kind:'card',source:'deck',title:'Fictional card',collectionId:'board',body:'- [ ] First\n- [x] Second\n- [ ] Third',
+    identity:{source:'deck',key:'0123456789abcdef:deck:card:3'},remote:{boardId:1,stackId:2,nativeId:3}}
+  const collection={id:'list',source:'tasks',title:'Test list',remote:{href:plannerAccount.serverUrl+'/remote.php/dav/calendars/demo/work/'}}
+  const data={...baseline,records:[card],collections:[collection],statuses:[],connection:{...plannerAccount,connected:true}}
+  const candidates=await checklistTaskCandidates({card,workspace:data.workspace,records:data.records})
+  const entries=await Promise.all(candidates.map(candidate=>prepareCardTask({card,workspace:data.workspace,collectionId:'list',candidate,tags:['Design']})))
+  assert.ok(entries.every(entry=>entry.subtask===true))
+  if(legacy)for(const entry of entries)delete entry.subtask // Shape saved by 0.6.46.
+  const rows=new Map(), selected={active:plannerAccount,epoch:1,visible:true}
+  let refuse=true
+  const queue=()=>createDurableController({context:()=>selected,current:()=>true,changed:()=>{},now:Date.now,
+    adopt:async()=>true,timers:{setTimeout(){},clearTimeout(){}},call:async args=>{
+      if(args.operation==='list')return {supported:true,entries:[...rows.values()].map(clone)}
+      if(args.operation==='acknowledge')return {changed:rows.delete(args.id)}
+      assert.equal(args.operation,'enqueueChecklist')
+      if(refuse)throw Error('Fixture transaction failed')
+      const saved=args.entries.map(entry=>({status:'pending',entry,attempts:0,mayHaveSent:false}))
+      saved.forEach(row=>rows.set(row.entry.id,row))
+      return {entries:saved}
+    }})
+  const foreground=queue()
+  await foreground.refresh()
+  const submit=()=>foreground.enqueueChecklist({cardId:'card',entries,expectedAccount:plannerAccount},selected,()=>data,remote.manifest().generation)
+  await assert.rejects(submit,/transaction failed/)
+  assert.equal(rows.size,0)
+  refuse=false
+  await submit()
+  assert.equal(rows.size,3)
+  assert.ok([...rows.values()].every(row=>row.entry.checklist.entry.subtask===(legacy?undefined:true)))
+  assert.equal(foreground.project(data,true).pendingNativeEdits.filter(row=>row.checklistCardId===card.id).length,3)
+  foreground.reset()
+
+  const served=scheduledDav(remote), docs=new Map(),stages=new Map(),writes=[],native=[],planner=[],unrelatedBodies=[]
+  let lost=loseResponse===true||loseResponse==='offline',deny=false,failedProbe=false,refusedReceipt=false
+  const run=async (row,siblings=[],budget)=>{
+    const {entry}=row
+    const input={account:plannerAccount,entry:clone(entry),authorizationMethod:'direct',now:Date.now(),
+      mayHaveSent:row.mayHaveSent,checklistStage:clone(stages.get(entry.id)),checklistRows:siblings.map(claim=>({...clone(claim),stage:clone(stages.get(claim.entry.id))}))}
+    const run=budget?createHeadlessExchange(input,runHeadlessNativeEdit,budget,'TIMEOUT'):createHeadlessNativeEditExchange(input)
+    let reply=null,networkElapsed=0
+    for(;;){
+      const {call,done}=await run(reply)
+      if(done)return done
+      reply={id:call.id}
+      if(large&&!cold&&(call.kind==='planner-request'||call.kind==='request')){
+        networkElapsed+=1000 // Serialized native bridge with one second per request.
+        assert.ok(networkElapsed<90000,'visible checklist upload fits the 90 s job budget in this slow-network fixture')
+      }
+      if(call.kind==='readPlannerDocuments'||call.kind==='savePlannerDocuments'){
+        reply.value=await envelopes.call(call.kind,call)
+      }else if(call.kind==='planner-request'){
+        planner.push(call.method)
+        if(call.method==='PUT')writes.push(new URL(call.url).pathname.slice(filesBase.length).split('/').slice(1).join('/'))
+        if(['removePartialLink','folderRace'].includes(loseResponse)&&!refusedReceipt&&call.method==='PUT'&&call.url.includes('/properties/')&&call.body.includes('taskIdentityKey')){
+          refusedReceipt=true
+          reply.value={status:412,body:'',headers:{}}
+        }else if(loseResponse==='lostPublication'&&!refusedReceipt&&call.method==='PUT'&&call.url.includes('/properties/')&&call.body.includes('taskIdentityKey')){
+          assert.ok(served.request(call).status<300) // Committed before the connection dropped.
+          refusedReceipt=true
+          reply.error={code:'NETWORK'}
+        }else reply.value=served.request(call)
+        const path=new URL(call.url).pathname
+        if(call.method==='GET'&&reply.value.status===200&&unrelatedPaths.has(path))unrelatedBodies.push(path.split('/').at(-1))
+      }else if(call.kind==='checklist-stage'){
+        stages.set(call.editId,clone(call.stage));reply.value={saved:true}
+      }else if(call.kind==='finish-checklist-row'){
+        const claim=rows.get(call.editId)
+        claim.status=call.result.status;claim.outcome=call.result;reply.value={saved:true}
+      }else if(call.kind==='intent-to-send'){
+        rows.get(call.editId).mayHaveSent=true;reply.value={sent:true}
+      }else{
+        assert.equal(call.kind,'request')
+        native.push(call.method)
+        const {url,method}=call
+        if(url.includes('/boards/'))reply.value={status:deny?403:200,body:'{"id":3,"stackId":2}'}
+        else if(loseResponse==='offline'&&!lost&&row.mayHaveSent&&!failedProbe && call.editId===entry.id && method==='PROPFIND'){failedProbe=true;reply.error={code:'NETWORK'}}
+        else if(method==='PROPFIND')reply.value={status:207,body:'<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>'+collection.remote.href+'</d:href><d:propstat><d:prop><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>'}
+        else if(method==='GET')reply.value={status:docs.has(url)?200:404,body:docs.get(url)??'',headers:{etag:'"task"'}}
+        else{
+          assert.equal(method,'PUT')
+          assert.equal(call.headers['If-None-Match'],'*')
+          assert.equal(stages.get(call.editId).phase,'reserved')
+          assert.equal(docs.has(url),false,'one successful native create per request')
+          docs.set(url,call.body)
+          if(lost){lost=false;reply.error={code:'NETWORK'}}
+          else reply.value={status:201,body:'',headers:{etag:'"task"'}}
+        }
+      }
+    }
+  }
+  const [leader,...siblings]=rows.values()
+  const tally=verbs=>Object.fromEntries([...new Set(verbs)].map(m=>[m,verbs.filter(v=>v===m).length]))
+  if(cold){
+    for(const budget of [96,undefined]){
+      const prior=envelopes.slots.size
+      const interrupted=await run(leader,siblings,budget)
+      assert.deepEqual(interrupted,{status:'waiting',code:'TIMEOUT'})
+      assert.ok(envelopes.slots.size>prior,'a new worker recovered and retained additional validated documents')
+      assert.equal(docs.size,0)
+      assert.ok(siblings.every(row=>row.status==='waiting'||row.status==='pending'))
+      t.diagnostic(JSON.stringify({effectBudget:budget??1536,retainedDocumentCount:envelopes.slots.size,plannerRequests:planner.length}))
+    }
+  }
+  let result=await run(leader,siblings)
+  const normalCount=planner.length,nativeCount=native.length
+  if(cold){
+    assert.ok(new Set(unrelatedBodies).size>=1550)
+    assert.ok(unrelatedBodies.length<=new Set(unrelatedBodies).size+12,'at most one unfinished six-document page can be fetched again per interruption')
+  }else assert.equal(unrelatedBodies.length,0,'the checklist transfer reuses all verified unrelated documents')
+  const beforeBodies=unrelatedBodies.length
+  t.diagnostic(JSON.stringify({firstPlanner:tally(planner),firstNative:tally(native),plannerWrites:writes.length,unrelatedBodies:beforeBodies}))
+  if(loseResponse==='lostPublication'){
+    assert.deepEqual(result,{status:'waiting',code:'NETWORK'})
+    assert.equal(docs.size,3)
+    const previousWrites=writes.length
+    result=await run(leader,siblings)
+    assert.equal(writes.length,previousWrites,'Read-only recovery adopts all confirmed card receipts')
+  }
+  if(['removePartialLink','folderRace'].includes(loseResponse)){
+    assert.deepEqual(result,{status:'waiting',code:'PLANNER_WRITE_CHANGED'})
+    assert.equal(docs.size,3)
+    if(loseResponse==='removePartialLink'){
+      const file=remote.manifest().generation+'/dependencies.json'
+      remote.mutate(file,doc=>({...doc,value:{relations:doc.value.relations.filter(edge=>edge.id!=='card-task-'+leader.entry.id)}}))
+      assert.deepEqual(await run(leader,siblings),{status:'review',code:'CONFLICT'})
+      assert.equal(remote.data().relations.some(edge=>edge.id==='card-task-'+leader.entry.id),false)
+      assert.equal(siblings.filter(row=>row.status==='confirmed').length,2)
+      assert.equal(native.filter(method=>method==='PUT').length,3)
+      return
+    }
+    result=await run(leader,siblings)
+  }
+  assert.equal(siblings.filter(row=>row.status==='confirmed').length,2)
+  if(loseResponse==='offline'){
+    assert.equal(result.status,'waiting')
+    assert.equal(result.code,'NETWORK')
+    // The retry starts a fresh exchange with only SQLite's recorded stages and claims.
+    result=await run(leader)
+    assert.equal(unrelatedBodies.length,0,'cold recovery also stays scoped')
+    t.diagnostic(JSON.stringify({recoveryPlanner:tally(planner.slice(normalCount)),recoveryNative:tally(native.slice(nativeCount)),unrelatedBodies:unrelatedBodies.length-beforeBodies}))
+  }
+  assert.equal(result.status,'confirmed',JSON.stringify(result))
+  leader.status='confirmed';leader.outcome=result
+  assert.equal(docs.size,3)
+  assert.ok(writes.every(path=>path==='identities.json'||path==='dependencies.json'||path.startsWith('properties/')),JSON.stringify(writes))
+  if(legacy)assert.equal(writes.length,5)
+  else {
+    assert.ok(!writes.includes('dependencies.json'),'Subtask conversion does not write the dependency graph')
+    assert.ok([...stages.values()].every(stage=>stage.phase==='created'),'A subtask needs only its native create and single-document receipt')
+  }
+  const recovered=await saved.store.sync(),links=recovered.workspace.relations.filter(edge=>edge.id.startsWith('card-task-'))
+  assert.equal(recovered.storage.syncStatus,'synced')
+  assert.equal(links.length,legacy?3:0)
+  const parentProperty=Object.values(recovered.workspace.properties).find(prop=>prop.cardTasks)
+  const receipts=parentProperty.cardTasks
+  assert.equal(Object.values(receipts).filter(r=>r.taskIdentityKey).length,3)
+  assert.equal(Object.keys(parentProperty.checklistSubtasks??{}).length,legacy?0:3)
+  assert.equal(subtaskRelations(recovered.workspace).length,legacy?0:3,'Restored receipts keep the relationship requested by the originating client')
+  const first=rows.values().next().value
+  // Completed receipts also cover manual unlink and native deletion.
+  const folder=new FolderWorkspaceClient(remote),read=await folder.readWorkspace()
+  const child=read.workspace.identities.find(entry=>entry.key===receipts[first.entry.checklist.entry.key].taskIdentityKey)
+  const parent=read.workspace.identities.find(entry=>entry.key===card.identity.key)
+  if(legacy){
+    const original=links.find(edge=>edge.id==='card-task-'+first.entry.id)
+    assert.deepEqual([original.type,original.fromId,original.toId],['depends_on',parent.id,child.id])
+    read.workspace.properties[child.id]={...read.workspace.properties[child.id],subtaskParentKey:parent.key}
+    read.workspace.relations=read.workspace.relations.filter(edge=>edge.id!==original.id)
+  }else{
+    read.workspace.relations.push({id:'follow-up',type:'depends_on',fromId:child.id,toId:parent.id})
+    read.workspace.properties[child.id]={...read.workspace.properties[child.id],subtaskParentKey:null}
+  }
+  await folder.writeWorkspace(read.workspace,read.etag)
+  assert.equal((await run(first)).status,'confirmed')
+  const replayed=remote.data(),replayedParents=subtaskRelations(replayed)
+  assert.equal(replayed.relations.some(edge=>edge.id==='card-task-'+first.entry.id),false)
+  if(legacy){
+    assert.deepEqual(replayedParents.map(edge=>[edge.fromId,edge.toId]),[[child.id,parent.id]],'Unlinking a prerequisite preserves its explicitly assigned parent')
+    assert.equal(replayed.relations.filter(edge=>edge.type==='depends_on').length,2)
+  }else{
+    assert.equal(replayedParents.length,2)
+    assert.ok(replayedParents.every(edge=>edge.fromId!==child.id))
+    assert.ok(replayed.relations.some(edge=>edge.type==='depends_on'&&edge.fromId===child.id&&edge.toId===parent.id),'Detaching a subtask preserves its independent follow-up dependency')
+  }
+  docs.delete(first.entry.href)
+  assert.equal((await run(first)).status,'review')
+  assert.equal(docs.has(first.entry.href),false)
+  deny=true
+  assert.deepEqual(await run(first),{status:'review',code:'PERMISSION'})
+  const reopened=queue()
+  await reopened.refresh()
+  assert.equal(rows.size,0)
+})
+
+test('scheduled ordinary planner imports an older client and reuses the foreground document cache for a waiting checklist',async()=>{
+  const initial=workspace()
+  const remote=await seed(cloud(clone(initial)),initial)
+  const storage=disk(),envelopes=documentDisk(),serve=scheduledDav(remote)
+  const {store}=await mobile(remote,storage,metadataKey(plannerAccount),{documentCache:envelopes.port})
+  assert.equal((await store.sync()).storage.syncStatus,'synced')
+  const original=remote.manifest().generation+'/legacy-import.json'
+  const oldVersion=remote.files.get(original).etag
+  const unrelated=remote.manifest().generation+'/organization.json'
+  const downloaded=[]
+  const adapter={request(call){if(call.method==='GET')downloaded.push(new URL(call.url).pathname);return serve.request(call)}}
+  remote.legacy.properties.item.estimate=120
+  assert.deepEqual(await scheduledPass(storage,adapter,{documentDisk:envelopes}),{status:'idle'})
+  assert.deepEqual(await scheduledPass(storage,adapter,{documentDisk:envelopes,checklistReconciliation:true}),{status:'synced'})
+  assert.equal(remote.data().properties.item.estimate,120)
+  assert.notEqual(remote.files.get(original).etag,oldVersion)
+  assert.equal(downloaded.includes(filesBase+unrelated),false)
+})
 
 test('scheduled planner confirms a publication and warm Android adopts the exact slot without more server writes',async()=>{
   const remote=await seed(cloud()), storage=disk(), key=metadataKey(plannerAccount)

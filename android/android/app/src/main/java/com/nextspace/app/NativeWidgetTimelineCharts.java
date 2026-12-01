@@ -56,9 +56,12 @@ final class NativeWidgetTimelineCharts {
 
         List<NativeWidgetPresentation.Tick> ticks = NativeWidgetPresentation.ticks(axis);
         int todayInk = dark ? 0xff41b5f4 : 0xff0076b5;
-        float todayEnd = ticks.size() > 1 ? position(ticks.get(1).offset(), width) : 0;
+        int today = NativeWidgetPolicy.number(axis,"todayIndex",-1);
+        boolean showsToday = today >= 0 && today + 1 < ticks.size();
+        float todayStart = showsToday ? position(ticks.get(today).offset(),width) : 0;
+        float todayEnd = showsToday ? position(ticks.get(today+1).offset(),width) : 0;
         paint.setColor(withAlpha(todayInk, part == Part.HEADING ? 26 : 12));
-        canvas.drawRect(0, 0, todayEnd, height, paint);
+        canvas.drawRect(todayStart, 0, todayEnd, height, paint);
         paint.setColor(dark ? 0x405c758c : 0x3024354b);
         paint.setStrokeWidth(.7f);
         for (var tick : ticks) {
@@ -68,8 +71,7 @@ final class NativeWidgetTimelineCharts {
         canvas.drawLine(0, height - .5f, width, height - .5f, paint);
         if (todayEnd > 0) {
             paint.setColor(part == Part.HEADING ? todayInk : withAlpha(todayInk, 96));
-            if (part == Part.HEADING) canvas.drawRect(0, height - 2, todayEnd, height, paint);
-            else canvas.drawLine(todayEnd / 2, 0, todayEnd / 2, height, paint);
+            if (part == Part.HEADING) canvas.drawRect(todayStart, height - 2, todayEnd, height, paint);
         }
 
         if (part == Part.HEADING) {
@@ -77,6 +79,11 @@ final class NativeWidgetTimelineCharts {
         } else {
             if (!routes.isEmpty()) NativeWidgetCharts.drawPlotLinks(canvas, paint, links, 0, 0, width, height, rowTop, dark);
             if (part == Part.ITEM && range.length() > 0) paintRange(canvas, paint, range, width, height, accent);
+        }
+        if (axis.has("nowFraction")) {
+            float x = (float)(axis.get("nowFraction").getAsDouble()*width);
+            paint.setColor(NativeWidgetViewport.NOW_RED); paint.setStrokeWidth(1.5f);
+            canvas.drawLine(x,part == Part.HEADING ? height - 4 : 0,x,height,paint);
         }
         CACHE.put(key, bitmap);
         return bitmap;
@@ -94,7 +101,7 @@ final class NativeWidgetTimelineCharts {
             if (tick.offset() >= 100 || tick.label().isBlank()) continue;
             float center = position(tick.offset(), width) + dayWidth / 2;
             int day = Math.min(days - 1, (int) Math.round(tick.offset() * days / 100));
-            paint.setColor(day == 0 ? todayInk : dark ? 0xffc3cfde : 0xff435666);
+            paint.setColor(day == NativeWidgetPolicy.number(axis,"todayIndex",-1) ? todayInk : dark ? 0xffc3cfde : 0xff435666);
             paint.setTextSize(10 * fontScale);
             if (showEveryDay && date != null && dayWidth < 62 * fontScale) {
                 LocalDate current = date.plusDays(day);

@@ -22,6 +22,8 @@ public final class NativeSourceSyncService extends JobService {
         volatile long deadline; volatile boolean retry;
         volatile Future<?> future; volatile NativeSourceTransport transport; volatile NativeHeadlessProjector projector;
         String deniedCollection;
+        NativeSyncEngine engine;
+        long networkRequests, responseBytes;
         final Runnable cancellation = this::cancel;
         Work(JobParameters parameters, ThreadPoolExecutor executor) { this.parameters = parameters; this.executor = executor; }
         void finish() { if (!stoppedBySystem && completed.compareAndSet(false, true)) jobFinished(parameters, retry); }
@@ -29,6 +31,8 @@ public final class NativeSourceSyncService extends JobService {
         @Override public void run() {
             deadline=SystemClock.elapsedRealtime()+NativeSyncPolicy.JOB_MILLIS;
             NativeSyncRuntime.Session session = null; String attempt = null; String kind = parameters.getExtras().getString("kind");
+            String outcome = "CANCELLED";
+            boolean published = false;
             try {
                 session = NativeSyncRuntime.session(NativeSourceSyncService.this, parameters.getExtras().getString("accountName"));
                 if (!session.selection().equals(parameters.getExtras().getString("selection"))) return;
@@ -36,33 +40,60 @@ public final class NativeSourceSyncService extends JobService {
                 NativeResourceCache.Guard guard = () -> {
                     active.checkEpoch(); if (cancelled.get() || NativeSyncRuntime.isForeground()) throw NativeSyncPolicy.failure("CANCELLED", "Android paused this background check.");
                     if (SystemClock.elapsedRealtime() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", "Android background check reached its 90 second deadline. Completed downloads are retained for the next check.");
-                    if (parameters.getExtras().getBoolean("wifiOnly", false)) {
-                        android.net.ConnectivityManager manager = getSystemService(android.net.ConnectivityManager.class);
-                        android.net.Network network = manager == null ? null : manager.getActiveNetwork();
-                        android.net.NetworkCapabilities capabilities = manager == null ? null : manager.getNetworkCapabilities(network);
-                        if (capabilities == null || !capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) throw NativeSyncPolicy.failure("CANCELLED", "Background checks are waiting for Wi-Fi.");
-                    }
                 };
-                guard.check(); attempt = NativeSyncRuntime.started(active, kind); transport = new NativeSourceTransport(NativeSourceSyncService.this, active.account(), guard, NativeDeadline.Lane.BACKGROUND);
+                // JobScheduler watches its network constraint. Also check the active
+                // network at each request, without Binder calls in local record loops.
+                NativeResourceCache.Guard networkGuard=()->{
+                    guard.check();
+                    if(!parameters.getExtras().getBoolean("wifiOnly",false))return;
+                    android.net.ConnectivityManager manager=getSystemService(android.net.ConnectivityManager.class);
+                    android.net.Network network=manager==null?null:manager.getActiveNetwork();
+                    android.net.NetworkCapabilities capabilities=network==null?null:manager.getNetworkCapabilities(network);
+                    if(capabilities==null||!capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))throw NativeSyncPolicy.failure("CANCELLED","Background checks are waiting for Wi-Fi.");
+                };
+                networkGuard.check(); attempt = NativeSyncRuntime.started(active, kind); transport = new NativeSourceTransport(NativeSourceSyncService.this, active.account(), networkGuard, NativeDeadline.Lane.BACKGROUND);
                 projector=new NativeHeadlessProjector(active,guard,deadline);
                 long[] lastProgress = {0};
-                NativeSyncEngine engine = new NativeSyncEngine(active.account().serverUrl(), (url, method, headers, body, max, remaining) -> {
+                engine = new NativeSyncEngine(active.account().serverUrl(), (url, method, headers, body, max, remaining) -> {
                     active.check();
+                    networkRequests++;
                     NativeSourceTransport.Reply reply = transport.request(url, method, headers, body, max, Math.min(remaining, Math.max(1, deadline - SystemClock.elapsedRealtime())));
+                    responseBytes+=reply.body().length;
                     if(reply.status()==403)deniedCollection=NativeSyncPolicy.deniedCollection(active.account().serverUrl(),kind,url);
                     projector.capture(url,method,reply);
                     return new NativeSyncEngine.Reply(reply.status(), reply.headers(), new String(reply.body(), StandardCharsets.UTF_8));
                 }, active.cacheBatch(guard), guard, SystemClock::elapsedRealtime, (stage, completed, total) -> {
                     long now = SystemClock.elapsedRealtime(); if (now - lastProgress[0] >= 500) { NativeSyncRuntime.progress(active, kind, stage, completed, total); lastProgress[0] = now; }
-                },(url,reply)->projector.capture(url,"PROPFIND",new NativeSourceTransport.Reply(reply.status(),"inventory-checkpoint",reply.headers(),reply.body().getBytes(StandardCharsets.UTF_8))));
-                engine.run(kind); guard.check(); NativeSyncRuntime.downloaded(active,kind); NativeSyncRuntime.progress(active,kind,"projection",0,0);boolean projected=projector.project(kind);guard.check();if(projected)engine.projected();NativeSyncRuntime.finished(active, kind, null);
+                },(url,reply)->projector.capture(url,"PROPFIND",new NativeSourceTransport.Reply(reply.status(),"inventory-checkpoint",reply.headers(),reply.body().getBytes(StandardCharsets.UTF_8))),NativeSyncRuntime.isDirect(NativeSourceSyncService.this));
+                if(engine.run(kind,projector::useForegroundDav)) {
+                    published=true;
+                    outcome="SUCCESS";
+                    return;
+                }
+                guard.check();
+                NativeSyncRuntime.downloaded(active,kind);
+                NativeSyncRuntime.progress(active,kind,"projection",0,0);
+                boolean projected=projector.project(kind,engine);
+                guard.check();
+                if(projected)engine.projected();
+                NativeSyncRuntime.finished(active,kind,null);
+                published=projected;
+                outcome="SUCCESS";
             } catch (Exception error) {
+                outcome=cancelled.get() ? "CANCELLED" : logOutcome(error);
                 if(!cancelled.get()&&projector!=null&&error instanceof NativeLoginFlow.Failure denied&&java.util.Set.of("AUTH","PERMISSION").contains(denied.code)){
-                    try{projector.deny(kind,denied.code,"AUTH".equals(denied.code)?null:deniedCollection);}catch(Exception purgeFailure){/* Launch invalidation precedes projection; original denial remains visible. */}
+                    String collection=engine!=null&&engine.deniedCollection()!=null?engine.deniedCollection():deniedCollection;
+                    try{projector.deny(kind,denied.code,"AUTH".equals(denied.code)?null:collection);}catch(Exception purgeFailure){/* Launch invalidation precedes projection; original denial remains visible. */}
                 }
                 retry=!cancelled.get()&&(!(error instanceof NativeLoginFlow.Failure known)||java.util.Set.of("TIMEOUT","NETWORK","NEXTCLOUD").contains(known.code));
                 if (session != null && !cancelled.get()) try { NativeSyncRuntime.finished(session, kind, error); } catch (Exception stale) { /* A replaced account must not receive the old job's state. */ }
             } finally {
+                if(attempt!=null && ("dav".equals(kind)||"deck".equals(kind))) {
+                    android.util.Log.i("NextGlanceSync",("dav".equals(kind)?"DAV":"Deck")+" background outcome="+outcome
+                            +" requests="+networkRequests+" responseBytes="+responseBytes
+                            +(engine==null?"":" "+engine.readCounts())+(projector==null?"":" "+projector.projectionCounts())
+                            +" published="+published+" elapsedMs="+(SystemClock.elapsedRealtime()+NativeSyncPolicy.JOB_MILLIS-deadline));
+                }
                 if(cancelled.get()&&session!=null&&attempt!=null){
                     // Only this worker performs local cancellation bookkeeping. Activity entry
                     // merely signals; a later attempt or completed publication always wins.
@@ -76,6 +107,11 @@ public final class NativeSourceSyncService extends JobService {
                 finish();
             }
         }
+    }
+    static String logOutcome(Exception error) {
+        return error instanceof NativeLoginFlow.Failure failure && failure.code != null && java.util.Set.of("AUTH","PERMISSION","NEXTCLOUD","NETWORK",
+                "TIMEOUT","CANCELLED","FORMAT","LIMIT","VALIDATION","CACHE_READ","CACHE_WRITE","HEADLESS_UNAVAILABLE").contains(failure.code)
+                        ? failure.code : "ERROR";
     }
     @Override public boolean onStartJob(JobParameters parameters) {
         if (NativeSyncRuntime.isForeground() || !NativeSyncRuntime.currentSourceJob(parameters.getExtras())) return false;

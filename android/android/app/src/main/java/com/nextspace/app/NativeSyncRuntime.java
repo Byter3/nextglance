@@ -119,6 +119,23 @@ final class NativeSyncRuntime {
         if(!preferences(session.context).edit().putString(key(session)+":readDenials",values.toString()).commit())throw NativeSyncPolicy.failure("CACHE_WRITE","Source access restrictions could not be saved.");
         try{new NativeWidgetStore(session.context).invalidateAccount(NativeWidgetStore.accountKey(session.context));}finally{NativeWidgetProvider.refreshAll(session.context);}
     }
+    static synchronized void retainReadDenials(Session session,com.google.gson.JsonArray denied)throws Exception {
+        session.check();
+        var current=readDenials(session.context,session.account);
+        for(var element:denied){
+            var value=element.getAsJsonObject();
+            if(!List.of("tasks","calendar","deck","notes","collectives").contains(value.get("source").getAsString())
+                || !List.of("AUTH","PERMISSION").contains(value.get("code").getAsString())
+                || !value.has("collection") || !value.get("collection").isJsonNull() && !value.get("collection").getAsString().startsWith(session.account.serverUrl()+"/"))
+                throw NativeSyncPolicy.failure("VALIDATION","Invalid source restriction.");
+            if(!current.contains(value))current.add(value);
+        }
+        if(current.size()>10000)throw NativeSyncPolicy.failure("LIMIT","Too many source restrictions.");
+        if(!preferences(session.context).edit().putString(key(session)+":readDenials",current.toString()).commit())
+            throw NativeSyncPolicy.failure("CACHE_WRITE","Source access restrictions could not be saved.");
+        try{new NativeWidgetStore(session.context).invalidateAccount(NativeWidgetStore.accountKey(session.context));}
+        finally{NativeWidgetProvider.refreshAll(session.context);}
+    }
     static synchronized void verifiedReads(Session session,Set<String> sources)throws Exception {
         session.check();if(!Set.of("tasks","calendar","deck","notes","collectives").containsAll(sources))throw NativeSyncPolicy.failure("VALIDATION","Invalid verified source set.");
         var retained=new com.google.gson.JsonArray();for(var value:readDenials(session.context,session.account))if(!sources.contains(value.getAsJsonObject().get("source").getAsString()))retained.add(value);

@@ -1,10 +1,10 @@
-import {widgetCatalog, projectWidgets, normalizeWidgetConfig, validateWidgetIntent} from '@nextspace/core/widgets.mjs'
+import {projectWidgetPublication, normalizeWidgetConfig, validateWidgetIntent} from '@nextspace/core/widgets.mjs'
 import {applyReadDenials} from './read-denials.mjs'
 
 /** The worker owns selection; the native port owns only bounded private widget storage. */
 export function widgetPublication(state, configs, {accountKey, now, timeZone='UTC', locale='en', ...revisions}) {
   const options={accountKey,now,timeZone,locale,metadataVerifiedAt:state.storage?.lastSyncedAt,...revisions}
-  return {catalog:widgetCatalog(state,options),snapshots:projectWidgets(state,configs,options)}
+  return projectWidgetPublication(state,configs,options)
 }
 
 /** Coalesce commits; neither progress ticks nor launcher renders request source sync. */

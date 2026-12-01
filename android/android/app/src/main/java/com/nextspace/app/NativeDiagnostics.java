@@ -9,6 +9,8 @@ final class NativeDiagnostics {
     static final long MAX_ANDROID_ELAPSED_MS=86_400_000L;
     static final Map<String,Set<String>> ENUMS=Map.of(
         "kind",Set.of("authorization","source","request","cache","projection","planner","restore","ui"),
+        "trigger",Set.of("manual","open","resume","timer","online","continuation","background"),
+        "checkpointReason",Set.of("missing","rejected","access-changed","restored","membership-checked","revision-changed","expired-token","unsupported-report","change-report","coverage-changed","inventory-list"),
         "source",Set.of("tasks","calendar","deck","notes","collectives","caldav","planner"),
         "stage",Set.of("start","finish","error","discovery","cache-read","cache-write","download","projection","local-cache","authorization","planner-read","planner-write","page","panel","frame","scroll","worker-ready","first-checkpoint","full-restore","publication","lifecycle-resume","lifecycle-background","mutation-queue","native-write","confirmation","local-adopt","attachment-picker","attachment-share","attachment-upload","attachment-verify","attachment-adopt","process-restart","activity-start","bridge-ready","worker-crash","request-queue","recording-checkpoint","planner-restore","source-restore","resume-decision","job-start","job-finish"),
         "page",Set.of("overview","calendar","timeline","board","list","settings"),

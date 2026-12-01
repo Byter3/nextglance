@@ -1,5 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import {queryObjects} from 'node:v8'
 import {createWebController,WEB_NATIVE_OPERATIONS} from '../src/session-controller.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 
@@ -17,14 +18,152 @@ const historyResult=(records,state='connected',extra={})=>({records,collections:
 const primaryHistoryResult=()=>({records:[record,historyEvent('Recent','2026-11-23T10:00:00Z')],collections:[collection,historyCalendar],statuses})
 const historyNow=()=>new Date('2026-11-23T12:00:00Z')
 const tick=()=>new Promise(resolve=>setImmediate(resolve))
-function fixture({readError,writeError,beforeWrite,clientOverrides={},initialIdentities=[],bootstrapFor=()=>bootstrap,now}={}){
+function fixture({readError,writeError,beforeRead,beforeWrite,clientOverrides={},initialIdentities=[],bootstrapFor=()=>bootstrap,now}={}){
   let workspace=createPlannerWorkspace(),version=1,writeCalls=0
   workspace.identities=[{id:uid,source:'tasks',key:'fixture-key',aliases:[]},...initialIdentities]
   const native={readAll:async()=>({records:[record],collections:[collection],statuses}),savedRecord:async(previous,col,saved)=>({...previous,...saved}),setTaskCompleted:async input=>({completed:input.completed}),...clientOverrides}
-  const options={now,origin:'https://cloud.example.test',sessionUrl,requestToken:()=> 'fixture-token',fetch:async()=>new Response(JSON.stringify(bootstrapFor()),{headers:{'Content-Type':'application/json'}}),createClient:()=>native,createFolder:()=>({readWorkspace:async()=>{if(readError)throw readError;return {workspace:structuredClone(workspace),etag:String(version)}},writeWorkspace:async(next,etag)=>{writeCalls++;await beforeWrite?.(next,writeCalls);if(writeError)throw writeError;if(etag!==String(version))throw Object.assign(new Error('changed'),{code:'CONFLICT'});workspace=structuredClone(next);return {workspace,etag:String(++version)}}})}
+  const options={now,origin:'https://cloud.example.test',sessionUrl,requestToken:()=> 'fixture-token',fetch:async()=>new Response(JSON.stringify(bootstrapFor()),{headers:{'Content-Type':'application/json'}}),createClient:()=>native,createFolder:()=>({readWorkspace:async()=>{await beforeRead?.();if(readError)throw readError;return {workspace:structuredClone(workspace),etag:String(version)}},writeWorkspace:async(next,etag)=>{writeCalls++;await beforeWrite?.(next,writeCalls);if(writeError)throw writeError;if(etag!==String(version))throw Object.assign(new Error('changed'),{code:'CONFLICT'});workspace=structuredClone(next);return {workspace,etag:String(++version)}}})}
   const api=createWebController(options)
   return {api,native,options,get writes(){return writeCalls},get cloud(){return workspace},changeCloud(fn){workspace=fn(structuredClone(workspace));version++}}
 }
+
+function editableTasks(count, overrides={}) {
+  const records = Array.from({length:count}, (_, index) => ({
+    ...record,
+    id:uid.slice(0, -3) + String(index + 111),
+    identity:{source:'tasks', key:index ? `task-${index}` : record.identity.key},
+  }))
+  const initialIdentities = records.slice(1).map(item => ({id:item.id, ...item.identity, aliases:[]}))
+  return fixture({initialIdentities, clientOverrides:{
+    readAll:async () => ({records, collections:[collection], statuses}),
+    ...overrides,
+  }})
+}
+
+test('completed Web saves release returned snapshots while the session stays open', async t => {
+  class SnapshotMarker {}
+  const {api} = editableTasks(20)
+  t.after(() => api.dispose())
+  await api.getState()
+  const {records} = await api.refresh()
+  assert.equal(records.length, 20)
+  async function markResult(request) {
+    const snapshot = await request
+    snapshot.testMarker = new SnapshotMarker()
+  }
+  for (const item of records) await markResult(api.setTaskCompleted({id:item.id, completed:true}))
+  await markResult(api.syncWorkspace())
+  await tick()
+  assert.equal(queryObjects(SnapshotMarker, {format:'count'}), 0)
+  assert.equal(api.getHostState().phase, 'ready')
+})
+
+test('Web edits to one item remain ordered through failure while an unrelated item saves', async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers()
+  const calls = []
+  const {api} = editableTasks(2, {setTaskCompleted:async input => {
+    calls.push(input.id)
+    if (input.id === uid && calls.length === 1) await first.promise
+    if (input.id === uid && calls.length === 3) await second.promise
+    return {completed:input.completed}
+  }})
+  t.after(() => api.dispose())
+  await api.getState()
+  const {records} = await api.refresh()
+  const other = records.find(item => item.id !== uid).id
+  const failed = assert.rejects(api.setTaskCompleted({id:uid, completed:true}), /edit failed/)
+  const following = api.setTaskCompleted({id:uid, completed:false})
+  await tick()
+  assert.deepEqual(calls, [uid])
+  const independent = await api.setTaskCompleted({id:other, completed:true})
+  assert.equal(independent.records.find(item => item.id === other).completed, true)
+  first.reject(new Error('edit failed'))
+  await failed
+  await tick()
+  const last = api.setTaskCompleted({id:uid, completed:true})
+  await tick()
+  assert.deepEqual(calls, [uid, other, uid])
+  second.resolve()
+  const results = await Promise.all([following, last])
+  assert.deepEqual(results.map(state => state.records.find(item => item.id === uid).completed), [false, true])
+  assert.deepEqual(calls, [uid, other, uid, uid])
+})
+
+test('Web browser opens from authentication and reads Timeline history while planner metadata and other sources are pending',async t=>{
+  let finishPlanner,finishNotes,finishDeck,last
+  const requests=[]
+  const f=fixture({now:historyNow,beforeRead:()=>new Promise(resolve=>{finishPlanner=resolve}),clientOverrides:{readAll:async input=>{
+    requests.push(input.sources)
+    if(input.sources.includes('tasks')){
+      const result=primaryHistoryResult()
+      input.onSource({records:[record],collections:[collection],statuses:[statuses[0]]})
+      input.onSource(historyResult(result.records.filter(value=>value.source==='calendar')))
+      await new Promise(resolve=>{finishDeck=resolve})
+      return {...result,statuses:result.statuses.filter(status=>input.sources.includes(status.source))}
+    }
+    if(input.sources.includes('notes'))return new Promise(resolve=>{finishNotes=resolve})
+    return historyResult([historyEvent('Older','2001-01-12T10:00:00Z')])
+  }}})
+  t.after(()=>{finishPlanner?.();finishDeck?.();finishNotes?.({collections:[],records:[],statuses:[]});f.api.dispose()})
+  f.api.subscribe(state=>last=state)
+  const opening=await f.api.getStartupState()
+  assert.equal(opening.connection.connected,true)
+  assert.equal(f.api.getHostState().plannerReady,false)
+  assert.deepEqual(opening.nativeOperations,[])
+  while(!finishPlanner||!finishDeck||!finishNotes||!last.records.some(value=>value.title==='Recent'))await tick()
+  assert.ok(last.records.some(value=>value.title==='Review draft'))
+  assert.deepEqual(last.nativeWriteSources,[])
+  assert.equal((await f.api.resumeSync('open')).connection.connected,true)
+  const history=await f.api.readCalendarWindow(historyWindow)
+  assert.ok(history.records.some(value=>value.title==='Older'))
+  assert.deepEqual(requests,[['tasks','calendar','deck'],['notes','collectives'],['calendar']])
+  finishPlanner()
+  const ready=await f.api.getState()
+  assert.equal(f.api.getHostState().plannerReady,true)
+  assert.ok(ready.nativeWriteSources.includes('tasks'))
+  finishDeck()
+  finishNotes({collections:[],records:[],statuses:statuses.filter(status=>['notes','collectives'].includes(status.source))})
+})
+
+test('Web Timeline probe is read-only and an authorized scoped refresh preserves unrelated collections and dates',async t=>{
+  const calls=[],scope={...historyWindow,collectionIds:[historyCalendar.id]}
+  const past=historyEvent('Past meeting','2001-01-15T10:00:00Z')
+  const f=fixture({now:historyNow,clientOverrides:{
+    readAll:async input=>input.sources?historyResult([past]):primaryHistoryResult(),
+    checkTimeline:async input=>{calls.push(['check',input]);return 'opaque'},
+    readTimeline:async input=>{calls.push(['read',input]);return historyResult([historyEvent('Updated meeting','2001-01-19T10:00:00Z')])},
+  }})
+  t.after(()=>f.api.dispose())
+  await f.api.getState();await f.api.refresh();await f.api.readCalendarWindow(historyWindow)
+  const writes=f.writes
+  assert.equal(await f.api.checkTimeline(scope),'opaque')
+  assert.ok((await f.api.getState()).records.some(value=>value.title==='Past meeting'))
+  const refreshed=await f.api.refreshTimeline(scope)
+  assert.deepEqual(refreshed.records.map(value=>value.title).sort(),['Recent','Review draft','Updated meeting'])
+  assert.deepEqual(calls,[['check',scope],['read',scope]])
+  assert.equal(f.writes,writes)
+})
+
+test('Web scoped read cannot replace a newer acknowledgment or publish after the session changes',async t=>{
+  let finish,last,changed=false
+  const scope={...historyWindow,collectionIds:[collection.id]}
+  const f=fixture({bootstrapFor:()=>({...bootstrap,userId:changed?'another-example-user':bootstrap.userId}),clientOverrides:{readTimeline:()=>new Promise(resolve=>{finish=resolve})}})
+  t.after(()=>f.api.dispose())
+  f.api.subscribe(state=>last=state)
+  await f.api.getState();await f.api.refresh()
+  const result={records:[record],collections:[collection],statuses:[statuses[0]]}
+  const refresh=f.api.refreshTimeline(scope);while(!finish)await tick()
+  await f.api.setTaskCompleted({id:uid,completed:true})
+  finish(result)
+  assert.equal((await refresh).records[0].completed,true)
+  finish=undefined
+  const pending=f.api.refreshTimeline(scope);while(!finish)await tick()
+  changed=true
+  await assert.rejects(f.api.setTaskCompleted({id:uid,completed:false}),{code:'AUTH'})
+  finish(result)
+  await assert.rejects(pending,{code:'CANCELLED'})
+  assert.equal(last.records.length,0)
+})
 
 test('empty authenticated workspaces use one startup refresh and still allow explicit and timed refreshes',async t=>{
   const requests=[],transitions=[];let wall=historyNow().getTime(),finish
@@ -306,6 +445,71 @@ test('Web task deletion never reaches the connector after the authenticated sess
   }), {code: 'AUTH'})
   assert.equal(deletes, 0)
   assert.equal(f.api.getHostState().phase, 'expired')
+})
+
+test('Web reads a visible card discussion while the planner folder is still loading',async t=>{
+  const planner=Promise.withResolvers(), visible=Promise.withResolvers()
+  const card={...record,id:'card-7',source:'deck',kind:'card',collectionId:'board-2',identity:{source:'deck',key:'card-7'},readonly:true}
+  const board={...collection,id:card.collectionId,source:'deck',readonly:true}
+  let reads=0
+  const f=fixture({beforeRead:()=>planner.promise,clientOverrides:{
+    readAll:async({sources})=>({records:sources.includes('deck')?[card]:[],collections:sources.includes('deck')?[board]:[],statuses:statuses.filter(status=>sources.includes(status.source))}),
+    readDeckComments:async(selected)=>{reads++;assert.equal(selected.identity.key,card.identity.key);return {comments:[],nextOffset:null}},
+  }})
+  t.after(()=>{planner.resolve();f.api.dispose()})
+  f.api.subscribe(state=>{if(state.records.some(value=>value.kind==='card'))visible.resolve(state)})
+  await f.api.getStartupState()
+  const state=await visible.promise
+  assert.deepEqual(state.nativeOperations,['readDeckComments'])
+  assert.equal(reads,0)
+  const discussion=await f.api.readDeckComments({id:state.records[0].id})
+  assert.deepEqual(discussion,{comments:[],nextOffset:null})
+  assert.equal(reads,1)
+  assert.equal(f.api.getHostState().plannerReady,false)
+  planner.resolve()
+  await f.api.getState()
+})
+
+test('Web rejects late card discussions after a locator, access or account change',async t=>{
+  let finish, denied=false, switched=false, reads=0
+  let card={...record,source:'deck',kind:'card',id:'card-id',collectionId:'review-board',remote:{nativeId:9},identity:{source:'deck',key:'card-9'}}
+  const board={...collection,id:card.collectionId,source:'deck',readonly:true}
+  const f=fixture({bootstrapFor:()=>({...bootstrap,userId:switched?'other-user':bootstrap.userId}),clientOverrides:{
+    readAll:async()=>({
+      records:denied?[record]:[record,card],collections:denied?[collection]:[collection,board],
+      statuses:denied?statuses.map(status=>status.source==='deck'?{...status,state:'error',permissionDenied:true}:status):statuses,
+    }),
+    readDeckComments:async()=>{reads++;return new Promise(resolve=>{finish=()=>resolve({comments:[],nextOffset:null})})},
+  }})
+  t.after(()=>f.api.dispose())
+  await f.api.getState()
+  let state=await f.api.refresh()
+  const cardId=()=>state.records.find(value=>value.kind==='card').id
+  await assert.rejects(f.api.readDeckComments({id:uid}),{code:'UNAVAILABLE'})
+  assert.equal(reads,0)
+  const replaced=f.api.readDeckComments({id:cardId()})
+  while(!finish)await tick()
+  card={...card,remote:{nativeId:10}}
+  state=await f.api.refresh()
+  finish()
+  await assert.rejects(replaced,{code:'CANCELLED'})
+  finish=undefined
+  const waiting=f.api.readDeckComments({id:cardId()})
+  while(!finish)await tick()
+  denied=true
+  await f.api.refresh()
+  finish()
+  await assert.rejects(waiting,{code:'PERMISSION'})
+  denied=false
+  state=await f.api.refresh()
+  finish=undefined
+  const pending=f.api.readDeckComments({id:cardId()})
+  while(!finish)await tick()
+  switched=true
+  await assert.rejects(f.api.readDeckComments({id:cardId()}),{code:'AUTH'})
+  finish()
+  await assert.rejects(pending,{code:'CANCELLED'})
+  assert.equal(reads,3)
 })
 
 test('native Deck attachment projection exposes file identities and refreshes the changed card validator',async()=>{

@@ -7,6 +7,10 @@ const clone = value => structuredClone(value)
 const omitUndefined = value => Array.isArray(value) ? value.map(omitUndefined) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined).map(([key, field]) => [key, omitUndefined(field)])) : value
 const fail = () => { throw problem('The saved launch view is invalid. The durable planner files are preserved.', 'CACHE_FORMAT') }
 
+export function launchRecord({remote, identity, description, content, body, ...record}) {
+  return omitUndefined({...record, ...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})
+}
+
 /** Disposable public presentation only. Never restore authorization or write bases. */
 export function launchCheckpoint(state, accountKey) {
   const {workspace, revision, records, collections, statuses, theme, deviceState, storage} = state
@@ -14,7 +18,7 @@ export function launchCheckpoint(state, accountKey) {
     workspace, revision,
     // First paint needs geometry, labels and relationships, not potentially large
     // repeated note/checklist bodies or private native edit baselines.
-    records: records.map(({remote, identity, description, content, body, ...record}) => ({...record, ...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})),
+    records: records.map(launchRecord),
     collections: collections.map(({remote, ...collection}) => collection), statuses,
     ...(theme ? {theme} : {}), deviceState, storage,
   }})

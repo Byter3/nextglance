@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {createWebController} from '../web/src/session-controller.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
+import {setSubtaskParent,subtaskRelations} from '@nextspace/core/subtasks.mjs'
 import {checklistTaskCandidates,prepareCardTask,createCardTasks} from '@nextspace/core/card-tasks.mjs'
 
 // Use the actual host queues, identity reconciliation and three-way merge. Only
@@ -58,15 +59,15 @@ async function prepared(api,{index=0,collectionId='tasks-a',manualTitle}={}){
   return prepareCardTask({card:current,workspace:state.workspace,collectionId,candidate})
 }
 
-test('simultaneous devices reserve one checklist operation and converge on one native task and dependency',async t=>{
+test('simultaneous devices reserve one checklist operation and converge on one native subtask',async t=>{
   const f=cloudFixture();t.after(()=>f.dispose());const a=f.apiFor(),b=f.apiFor();await Promise.all([loaded(a),loaded(b)])
   const [entryA,entryB]=await Promise.all([prepared(a),prepared(b)]);assert.deepEqual(entryA,entryB)
   f.raceReservations();f.raceNative()
   const results=await Promise.all([createCardTasks({api:a,cardId,entries:[entryA]}),createCardTasks({api:b,cardId,entries:[entryB]})])
-  assert.equal(f.calls.length,2);assert.equal(f.tasks.size,1);assert.equal(f.cloud.relations.length,1)
+  assert.equal(f.calls.length,2);assert.equal(f.tasks.size,1);assert.equal(f.cloud.relations.length,0)
   assert.equal(new Set(f.calls.map(input=>input.requestId)).size,1)
   const identities=f.cloud.identities.filter(value=>value.source==='tasks');assert.equal(identities.length,1)
-  assert.equal(f.cloud.relations[0].fromId,cardId);assert.equal(f.cloud.relations[0].toId,identities[0].id)
+  assert.deepEqual(subtaskRelations(f.cloud).map(e=>[e.fromId,e.toId]),[[identities[0].id,cardId]])
   assert.equal(f.cloud.properties[cardId].cardTasks[entryA.key].taskIdentityKey,identities[0].key)
   for(const result of results)assert.equal(result.state.storage.syncStatus,'synced')
 })
@@ -77,7 +78,7 @@ test('simultaneous incompatible destinations reject one reservation before its n
   f.raceReservations()
   const results=await Promise.allSettled([createCardTasks({api:a,cardId,entries:[entries[0]]}),createCardTasks({api:b,cardId,entries:[entries[1]]})])
   assert.equal(results.filter(value=>value.status==='fulfilled').length,1);assert.equal(results.filter(value=>value.status==='rejected').length,1)
-  assert.equal(f.calls.length,1);assert.equal(f.tasks.size,1);assert.equal(f.cloud.relations.length,1)
+  assert.equal(f.calls.length,1);assert.equal(f.tasks.size,1);assert.equal(subtaskRelations(f.cloud).length,1)
   assert.equal(f.calls[0].collectionId,f.cloud.properties[cardId].cardTasks[entries[0].key].collectionId)
 })
 
@@ -88,14 +89,14 @@ test('cloud canonical card UUID replacement before reservation preserves native 
   const result=await createCardTasks({api,cardId,entries:[entry]})
   assert.equal(f.tasks.size,1);assert.equal(f.calls[0].requestId,entry.receipt.requestId)
   assert.ok(f.cloud.properties[canonical].cardTasks[entry.key]);assert.equal(f.cloud.properties[cardId],undefined)
-  assert.equal(f.cloud.relations[0].fromId,canonical);assert.equal(result.state.records.find(value=>value.kind==='card').id,canonical)
+  assert.equal(subtaskRelations(f.cloud)[0].toId,canonical);assert.equal(result.state.records.find(value=>value.kind==='card').id,canonical)
 })
 
-test('missing completed target and deliberate unlink never recreate or silently restore a dependency',async t=>{
+test('missing completed target and deliberate unlink never recreate or restore the subtask',async t=>{
   const f=cloudFixture();t.after(()=>f.dispose());const api=f.apiFor();await loaded(api);const entry=await prepared(api)
-  await createCardTasks({api,cardId,entries:[entry]});const nativeCalls=f.calls.length
-  f.changeCloud(workspace=>({...workspace,relations:[]}))
-  const unlinked=await createCardTasks({api,cardId,entries:[entry]});assert.equal(unlinked.reused,1);assert.equal(f.cloud.relations.length,0);assert.equal(f.calls.length,nativeCalls)
+  const {state}=await createCardTasks({api,cardId,entries:[entry]});const nativeCalls=f.calls.length
+  f.changeCloud(workspace=>setSubtaskParent(workspace,state.records,subtaskRelations(workspace)[0].fromId,null))
+  const unlinked=await createCardTasks({api,cardId,entries:[entry]});assert.equal(unlinked.reused,1);assert.equal(subtaskRelations(f.cloud).length,0);assert.equal(f.calls.length,nativeCalls)
   f.tasks.clear();await api.refresh()
   await assert.rejects(createCardTasks({api,cardId,entries:[entry]}),/already created but is not loaded/)
   assert.equal(f.calls.length,nativeCalls);assert.equal(f.tasks.size,0);assert.equal(f.cloud.relations.length,0)
@@ -106,12 +107,12 @@ test('a later native failure preserves earlier linked rows and retries only the 
   const f=cloudFixture();t.after(()=>f.dispose());const api=f.apiFor();await loaded(api)
   const entries=await Promise.all([prepared(api,{index:0}),prepared(api,{index:1})]);f.failTitle=entries[1].receipt.title
   await assert.rejects(createCardTasks({api,cardId,entries}),/1 task\(s\) were created or recovered/)
-  assert.equal(f.tasks.size,1);assert.equal(f.cloud.relations.length,1)
+  assert.equal(f.tasks.size,1);assert.equal(subtaskRelations(f.cloud).length,1)
   assert.ok(f.cloud.properties[cardId].cardTasks[entries[0].key].taskIdentityKey);assert.equal(f.cloud.properties[cardId].cardTasks[entries[1].key].taskIdentityKey,undefined)
   f.failTitle=undefined
   await createCardTasks({api,cardId,entries})
   assert.equal(f.calls.filter(value=>value.requestId===entries[0].receipt.requestId).length,1)
-  assert.equal(f.tasks.size,2);assert.equal(f.cloud.relations.length,2)
+  assert.equal(f.tasks.size,2);assert.equal(subtaskRelations(f.cloud).length,2)
   assert.equal([...f.tasks.values()].find(value=>value.title===entries[1].receipt.title).completed,true)
 })
 
@@ -121,8 +122,11 @@ test('duplicate normalized labels retain distinct occurrences and become ambiguo
   const candidates=await checklistTaskCandidates({...state,card:current});assert.deepEqual(candidates.map(value=>value.text),['review draft','review draft']);assert.deepEqual(candidates.map(value=>value.occurrence),[1,2])
   const entries=await Promise.all(candidates.map(candidate=>prepareCardTask({card:current,workspace:state.workspace,collectionId:'tasks-a',candidate})))
   assert.notEqual(entries[0].receipt.requestId,entries[1].receipt.requestId)
-  await createCardTasks({api,cardId,entries});assert.equal(f.tasks.size,2)
-  f.changeCloud(workspace=>({...workspace,properties:{}}));const missing=await api.syncWorkspace()
+  const created=await createCardTasks({api,cardId,entries});assert.equal(f.tasks.size,2)
+  f.changeCloud(workspace=>{
+    const tasks=created.state.records.filter(r=>r.kind==='task')
+    return tasks.reduce((result,task)=>setSubtaskParent(result,created.state.records,task.id,cardId),{...workspace,properties:{}})
+  });const missing=await api.syncWorkspace()
   const ambiguous=await checklistTaskCandidates({...missing,card:missing.records.find(value=>value.kind==='card')})
   assert.deepEqual(ambiguous.map(value=>value.state),['ambiguous','ambiguous'])
   await assert.rejects(prepareCardTask({card:current,workspace:missing.workspace,collectionId:'tasks-a',candidate:ambiguous[0]}),/Several checklist/)
@@ -133,6 +137,6 @@ test('account change between completed first row and second row prevents further
   const f=cloudFixture();t.after(()=>f.dispose());const api=f.apiFor();await loaded(api)
   const entries=await Promise.all([prepared(api,{index:0}),prepared(api,{index:1})])
   await assert.rejects(createCardTasks({api,cardId,entries,onProgress:value=>{if(value.completed===1)f.switched=true}}),/account|session|signing in/i)
-  assert.equal(f.calls.length,1);assert.equal(f.tasks.size,1);assert.equal(f.cloud.relations.length,1)
+  assert.equal(f.calls.length,1);assert.equal(f.tasks.size,1);assert.equal(subtaskRelations(f.cloud).length,1)
   assert.ok(f.cloud.properties[cardId].cardTasks[entries[0].key].taskIdentityKey);assert.equal(f.cloud.properties[cardId].cardTasks[entries[1].key].taskIdentityKey,undefined)
 })

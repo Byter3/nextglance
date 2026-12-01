@@ -33,6 +33,11 @@ public class NativeWidgetDependenciesTest {
         assertEquals("1 waiting", plan.fallback(0));
         assertEquals("1 prerequisite", plan.fallback(4));
         assertEquals("4 prerequisites", plan.description(4));
+        snapshot.addProperty("page","timeline");
+        var timeline=NativeWidgetDependencies.plan(snapshot,List.of("a","b","c","d","ship"),(from,to)->true);
+        assertEquals(4,timeline.routes().size());
+        assertEquals("",timeline.fallback(4));
+        assertEquals("4 prerequisites",timeline.description(4));
     }
 
     @Test public void compactOrMissingRowsUseCountsAndOldSnapshotsStayEmpty() {

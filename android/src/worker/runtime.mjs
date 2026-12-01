@@ -1,3 +1,4 @@
+import {plannerDocumentCache} from '../planner-document-cache.mjs'
 import {createChunkCacheFiles} from '../chunk-cache-files.mjs'
 import {createMobileController} from '../controller.mjs'
 import {createSlotCache} from '../cache.mjs'
@@ -6,12 +7,13 @@ import {createPreviewResourceCache} from '../resource-cache.mjs'
 import {createWorkerSnapshot} from '../foundation.mjs'
 import {diagnosticDurationMs, sanitizeDiagnosticInput} from '@nextspace/core/performance-diagnostics.mjs'
 import {WORKER_PROTOCOL,COMMANDS,EFFECTS,USER_ACTION_EFFECTS,validSession,checkedCall,createRpc,wireError} from './protocol.mjs'
-import {createPublisher,isState} from './publication.mjs'
+import {canCoalesceFreshness,createPublisher,isState} from './publication.mjs'
 
 /** Installs the production data engine on a dedicated browser/Node worker port. */
 export function installWorkerRuntime(port,{makeController=createMobileController,timers=globalThis,now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin}={}){
   let session,controller,rpc,disposed=false,inFlight=0,pendingState,timer,diagnosticGeneration=0,recording=false,diagnosticStart=0,diagnosticTimer,diagnosticInFlight=0,diagnosticSequence=0,diagnosticDropped=0,diagnosticQueue=[]
   const publisher=createPublisher()
+  let pendingFull=false
   const send=value=>{if(!disposed)port.postMessage({...value,version:WORKER_PROTOCOL,session})}
   let diagnosticStopping,diagnosticWaiters=[],recordingLimit=diagnosticDurationMs('preview'),lastHealthyPublication=-Infinity
   const finishDiagnosticStop=()=>{
@@ -37,6 +39,9 @@ export function installWorkerRuntime(port,{makeController=createMobileController
   }
   const publish=state=>{
     const start=recording?now():undefined,message=publisher.encode(state)
+    if(pendingFull||(pendingState&&!canCoalesceFreshness(pendingState,state)))message.requiresFullPublication=true
+    pendingFull=false
+    pendingState=undefined
     send(message);inFlight=message.seq
     if(start!==undefined){
       const ended=now(),durationMs=ended-start
@@ -48,13 +53,13 @@ export function installWorkerRuntime(port,{makeController=createMobileController
     return message.seq
   }
   const queueState=state=>{
+    if(pendingState&&!pendingFull&&!canCoalesceFreshness(pendingState,state))pendingFull=true
     pendingState=state
     if(inFlight||timer!==undefined)return
-    timer=timers.setTimeout(()=>{timer=undefined;if(!disposed&&!inFlight&&pendingState){const state=pendingState;pendingState=undefined;publish(state)}},0)
+    timer=timers.setTimeout(()=>{timer=undefined;if(!disposed&&!inFlight&&pendingState)publish(pendingState)},0)
   }
   const wrapResult=value=>{
     if(isState(value)){
-      pendingState=undefined
       // API results and notifications share one sequence, never duplicate bodies.
       const sequence=publish(value)
       return {$nextglanceState:sequence,...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}
@@ -76,6 +81,12 @@ export function installWorkerRuntime(port,{makeController=createMobileController
       launchHints:{read:key=>hint?.accountKey===key?hint.theme:undefined,save(accountKey,theme){hint={accountKey,theme};void effect('hints.save',accountKey,theme).catch(()=>{})},clear(key){if(!key||hint?.accountKey===key)hint=undefined;void effect('hints.clear',key).catch(()=>{})}},
       deferRestoration:()=>new Promise(resolve=>timers.setTimeout(resolve,0)),
       networkStatus:()=>effect('network.status'),openExternal:url=>effect('browser.open',url),exportPlanner:document=>effect('planner.export',document),
+      makePlannerDocumentCache:message.isNative?(account,isActive)=>plannerDocumentCache(async(operation,options)=>{
+        if(!isActive())throw Object.assign(new Error('The selected account changed.'),{code:'CANCELLED'})
+        const result=await effect('native.durableSync',{accountName:account.name,operation,...options})
+        if(!isActive())throw Object.assign(new Error('The selected account changed.'),{code:'CANCELLED'})
+        return result
+      }):undefined,
       makeResourceCache:(account,isActive)=>{
         if(!message.isNative)return createPreviewResourceCache(files,account,isActive)
         const call=async(operation,args={})=>{
@@ -102,7 +113,7 @@ export function installWorkerRuntime(port,{makeController=createMobileController
     if(message?.session!==session||message.version!==WORKER_PROTOCOL)return
     if(rpc.receive(message))return
     if(message.type==='ack'){if(message.seq===inFlight){inFlight=0;if(pendingState)queueState(pendingState)}return}
-    if(message.type==='resnapshot'){const value=await controller.getState();pendingState=undefined;const frame=publisher.encode(value,true);send(frame);inFlight=frame.seq;return}
+    if(message.type==='resnapshot'){const value=await controller.getState();pendingState=undefined;pendingFull=false;const frame=publisher.encode(value,true);send(frame);inFlight=frame.seq;return}
     if(message.type==='diagnostic-ack'){if(message.generation===diagnosticGeneration&&message.seq===diagnosticInFlight){diagnosticInFlight=0;if(diagnosticStopping)flushDiagnostics();else if(diagnosticQueue.length||diagnosticDropped)scheduleDiagnostics();finishDiagnosticStop()}return}
     if(message.type==='diagnostic-control'){
       if(!Number.isSafeInteger(message.generation)||message.generation<=diagnosticGeneration)return

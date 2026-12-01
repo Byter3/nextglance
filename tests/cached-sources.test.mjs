@@ -13,6 +13,8 @@ test('saved data has an access-check label while actual disconnection and reauth
 })
 test('historical success does not suppress staleness after the interval or a clock reversal',()=>{
   assert.equal(sourceSyncStale(saved,{},Date.parse('2026-11-22T10:01:00Z')),false)
-  assert.equal(sourceSyncStale(saved,{},Date.parse('2026-11-22T11:03:00Z')),true)
+  assert.equal(sourceSyncStale(saved,{},Date.parse('2026-11-22T11:03:00Z')),false)
+  assert.equal(sourceSyncStale(saved,{},Date.parse('2026-11-22T16:03:00Z')),true)
+  assert.equal(sourceSyncStale(saved,{caldavMinutes:60},Date.parse('2026-11-22T11:03:00Z')),true)
   assert.equal(sourceSyncStale(saved,{},Date.parse('2026-11-22T09:59:00Z')),true)
 })

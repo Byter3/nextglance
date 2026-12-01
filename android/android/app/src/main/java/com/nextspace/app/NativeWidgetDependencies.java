@@ -58,7 +58,8 @@ final class NativeWidgetDependencies {
                 Math.max(0, NativeWidgetPolicy.number(count, "prerequisites", 0)),
                 Math.max(0, NativeWidgetPolicy.number(count, "dependents", 0))));
         }
-        List<Route> routes = routes(dependencies, rowPositions, canRoute);
+        boolean shareLanes="timeline".equals(NativeWidgetPolicy.text(snapshot,"page",""));
+        List<Route> routes = routes(dependencies, rowPositions, canRoute,shareLanes);
         int[] visiblePrerequisites = new int[rowIds.size()];
         int[] visibleDependents = new int[rowIds.size()];
         for (Route route : routes) {
@@ -76,7 +77,7 @@ final class NativeWidgetDependencies {
     }
 
     private static List<Route> routes(JsonObject dependencies, Map<String, Integer> rowPositions,
-                                      BiPredicate<Integer, Integer> canRoute) {
+                                      BiPredicate<Integer, Integer> canRoute,boolean shareLanes) {
         LinkedHashSet<Endpoints> candidates = new LinkedHashSet<>();
         int examined = 0;
         for (JsonElement value : NativeWidgetPolicy.array(dependencies, "edges")) {
@@ -95,14 +96,15 @@ final class NativeWidgetDependencies {
         List<BitSet> used = List.of(new BitSet(), new BitSet(), new BitSet());
         List<Route> routes = new ArrayList<>();
         for (Endpoints edge : ordered) {
-            for (int lane = 0; lane < LANES; lane++) {
-                BitSet occupied = used.get(lane);
-                int next = occupied.nextSetBit(edge.first());
-                if (next >= 0 && next <= edge.last()) continue;
-                occupied.set(edge.first(), edge.last() + 1);
-                routes.add(new Route(edge.prerequisite, edge.dependent, lane));
-                break;
+            int bestLane=0, leastOverlap=Integer.MAX_VALUE;
+            for (int lane=0;lane<LANES;lane++) {
+                int overlap=used.get(lane).get(edge.first(),edge.last()+1).cardinality();
+                if(overlap<leastOverlap){bestLane=lane;leastOverlap=overlap;}
+                if(overlap==0)break;
             }
+            if(leastOverlap>0 && !shareLanes)continue;
+            used.get(bestLane).set(edge.first(),edge.last()+1);
+            routes.add(new Route(edge.prerequisite,edge.dependent,bestLane));
         }
         return List.copyOf(routes);
     }

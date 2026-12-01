@@ -1,12 +1,17 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
+import {projectNativeIdentities} from '@nextspace/core/identity.mjs'
+import {NextcloudClient} from '@nextspace/nextcloud-client'
+import {DAV_PROJECTION_VERSION,davProjectionWindow} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
 import {createMobileController, cacheKey, launchKey, syncSettingsKey} from '../src/controller.mjs'
 import {launchCheckpoint, checkedLaunchCheckpoint} from '../src/launch-cache.mjs'
 import {publicSnapshot, SOURCES, compactSourceCache, checkedSourceCache} from '../src/foundation.mjs'
 import {createSlotCache} from '../src/cache.mjs'
 import {createMetadataStore} from '../src/metadata.mjs'
-import {appearanceKey, metadataKey} from '../src/account-cache-keys.mjs'
+import {appearanceKey, manualRefreshKey, metadataKey, sourceEditsKey} from '../src/account-cache-keys.mjs'
+import {COMMANDS} from '../src/worker/protocol.mjs'
+import {createPublisher} from '../src/worker/publication.mjs'
 
 const A = {name: 'fixture', serverUrl: 'https://cloud.example.test', username: 'fixture'}
 const clone = value => structuredClone(value)
@@ -24,7 +29,7 @@ test('widget launch carries newly denied source state before its temporary UI se
   assert.equal(result.state.records.some(row=>row.source==='deck'),true)
   assert.equal(f.counts().authReads,0);assert.deepEqual(f.counts().nativeReads,[])
 })
-function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, reconcileRecords, makeMetadataStore, savedLaunch = true, settings, sourceRead, plannerBlocked, plannerLoadBlocked, configureBlocked, deferRestore = tick, launchHints, cacheFactory, nativeClient = {}, networkStatus, widgets} = {}) {
+function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, reconcileRecords, makeMetadataStore, savedLaunch = true, settings, sourceRead, plannerBlocked, plannerLoadBlocked, configureBlocked, deferRestore = tick, launchHints, cacheFactory, nativeClient = {}, networkStatus, widgets, authorizationMethod} = {}) {
   let time = start, selected = A, plannerReads = 0, authReads = 0, configured = 0, nativeReads = []
   let data = {
     records: SOURCES.map(source => ({id: source, source, kind: {tasks: 'task', calendar: 'event', deck: 'card', notes: 'note', collectives: 'page'}[source], title: `${source} saved`, collectionId: source, ...(source === 'tasks' ? {remote: {href: 'task.ics', raw: 'BEGIN:VCALENDAR\nEND:VCALENDAR'}} : {})})),
@@ -39,8 +44,8 @@ function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, rec
   const timers = {setTimeout: (callback, delay) => {callbacks.set(++timerId, {callback, delay}); return timerId}, clearTimeout: id => callbacks.delete(id)}
   const cache = cacheFactory?.(values) || {load: async key => {if (sourceBlocked && key === cacheKey(A)) await sourceBlocked.promise; return clone(values.get(key) ?? null)}, save: async (key, value) => {if (saveBlocked && key === cacheKey(A)) await saveBlocked.promise; values.set(key, clone(value))}, remove: async key => values.delete(key)}
   const native = {
-    getSavedAccount: async () => ({account: selected}),
-    getAccount: async () => {authReads++; if (authBlocked) await authBlocked.promise; return {account: selected, capabilities: {davReadMode: 'report', nativeEdits: 'notes-dates-scheduling'}}},
+    getSavedAccount: async () => ({account: selected,authorizationMethod}),
+    getAccount: async () => {authReads++; if (authBlocked) await authBlocked.promise; return {account: selected,authorizationMethod, capabilities: {davReadMode: 'report', nativeEdits: 'notes-dates-scheduling'}}},
     configureSync: async () => {configured++; if (configureBlocked) await configureBlocked.promise; return {background: {supported: true, scheduled: true}}},
     selectAccount: async () => ({account: selected}), disconnect: async () => {selected = null},
   }
@@ -56,6 +61,261 @@ function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, rec
   })
   return {api, native, cache, values, callbacks, data, counts: () => ({plannerReads, authReads, configured, nativeReads}), advance: ms => {time += ms}, fire: delay => {const pair = [...callbacks].find(([, value]) => value.delay === delay); assert.ok(pair, `Missing timer ${delay}`); callbacks.delete(pair[0]); pair[1].callback()}}
 }
+
+const timelineRange = {from:Date.parse('2026-11-12T00:00:00Z'),to:Date.parse('2026-11-19T00:00:00Z'),collectionIds:['calendar']}
+const olderRange = {from:Date.parse('2026-09-01T00:00:00Z'),to:Date.parse('2026-09-08T00:00:00Z'),collectionIds:['calendar']}
+const quietSettings = {caldavMinutes:0,deckMinutes:0,wifiOnly:false,calendarHistoryDays:14}
+const fixtureCalendar = {id:'calendar',source:'calendar',title:'Calendar'}
+const fixtureEvent = (id, title, date) => ({id,source:'calendar',kind:'event',title,collectionId:'calendar',start:`${date}T08:00:00Z`,end:`${date}T09:00:00Z`})
+const calendarResult = records => ({records,collections:[fixtureCalendar],statuses:[{source:'calendar',state:'connected',count:records.length}]})
+
+test('Android exposes normal refresh and bounded Calendar reads through the controller and worker', t => {
+  const f = fixture(); t.after(() => f.api.dispose())
+  for (const name of ['refresh', 'readCalendarWindow']) {
+    assert.equal(typeof f.api[name], 'function')
+    assert.ok(COMMANDS.includes(name))
+  }
+  for (const name of ['checkTimeline', 'refreshTimeline']) {
+    assert.equal(f.api[name], undefined)
+    assert.ok(!COMMANDS.includes(name))
+  }
+})
+
+test('a Calendar window read keeps other dates and cannot be undone by an earlier broad read', async t => {
+  const broad = deferred(), reading = deferred()
+  const before = fixtureEvent('calendar-in-range','Earlier text','2026-09-03'), outside = fixtureEvent('calendar-older','Keep this date','2026-08-26')
+  const f = fixture({settings:quietSettings,sourceRead:() => {reading.resolve();return broad.promise},nativeClient:{readTimeline:async (scope,options)=>{
+    assert.deepEqual(scope,olderRange); assert.equal(options.isActive(),true)
+    return calendarResult([{...before,title:'Latest text'}])
+  }}})
+  t.after(()=>{broad.resolve(calendarResult([]));f.api.dispose()})
+  const archive = f.values.get(cacheKey(A))
+  archive.records = [...archive.records.filter(row=>row.source!=='calendar'),before,outside]
+  await f.api.getState(); await flush()
+  const full = f.api.refresh(); await reading.promise
+  const scoped = await f.api.readCalendarWindow(olderRange)
+  assert.equal(scoped.records.find(row=>row.source==='calendar'&&row.title==='Latest text')?.title,'Latest text')
+  assert.ok(scoped.records.some(row=>row.title==='Keep this date'))
+  broad.resolve(calendarResult([{...before,title:'Stale broad scan'}]))
+  const state = await full
+  assert.ok(state.records.some(row=>row.title==='Latest text'))
+  assert.ok(state.records.some(row=>row.title==='Keep this date'))
+  assert.equal(state.records.some(row=>row.title==='Stale broad scan'),false)
+})
+
+test('a real denial still clears Calendar rows even when it arrives with an earlier broad read', async t => {
+  const broad = deferred(), reading = deferred()
+  const event = fixtureEvent('calendar-in-range','Shared event','2026-09-03')
+  const revoked = {records:[],collections:[],statuses:[{source:'calendar',state:'error',count:0,revokedCollectionIds:['calendar']}]}
+  const f = fixture({settings:quietSettings,sourceRead:() => {reading.resolve();return broad.promise},nativeClient:{readTimeline:async()=>calendarResult([event])}})
+  t.after(()=>{broad.resolve(revoked);f.api.dispose()})
+  await f.api.getState(); await flush()
+  const full = f.api.refresh(); await reading.promise
+  assert.ok((await f.api.readCalendarWindow(olderRange)).records.some(row=>row.id===event.id))
+  broad.resolve(revoked)
+  const result = await full
+  assert.equal(result.records.some(row=>row.source==='calendar'),false)
+  assert.ok(result.statuses.find(status=>status.source==='calendar').revokedCollectionIds.includes('calendar'))
+})
+
+test('a successful archive read recovers its old Calendar warning during overlapping broad and visible reads',async t=>{
+  const started=deferred(), full=deferred(), row=fixtureEvent('scheduled','Example event','2026-09-03')
+  const f=fixture({settings:quietSettings,sourceRead:()=>{started.resolve();return full.promise},
+    nativeClient:{readTimeline:async()=>calendarResult([row])}})
+  t.after(()=>{full.resolve(calendarResult([]));f.api.dispose()})
+  const archive=f.values.get(cacheKey(A))
+  Object.assign(archive.statuses.find(s=>s.source==='calendar'),{state:'error',errorCode:'TIMEOUT',errorStage:'local-cache',message:'Saved source data is still loading. The saved view remains available.'})
+  Object.assign(archive.statuses.find(s=>s.source==='deck'),{state:'error',errorCode:'CACHE_WRITE_FAILED',errorStage:'local-cache',message:'Device write failed.'})
+  Object.assign(archive.statuses.find(s=>s.source==='notes'),{state:'error',errorCode:'PERMISSION',permissionDenied:true})
+  await f.api.getState();await flush()
+  const checking=f.api.refresh();await started.promise
+  const scoped=await f.api.readCalendarWindow(olderRange)
+  assert.equal(scoped.statuses.find(s=>s.source==='calendar').errorCode,undefined)
+  assert.equal(scoped.statuses.find(s=>s.source==='deck').errorCode,'CACHE_WRITE_FAILED')
+  assert.equal(scoped.statuses.find(s=>s.source==='notes').permissionDenied,true)
+  full.resolve(calendarResult([]))
+  const final=await checking
+  assert.ok(final.records.some(s=>s.id===row.id))
+  assert.equal(final.statuses.find(s=>s.source==='calendar').errorCode,undefined)
+})
+
+test('direct manual refresh resumes unfinished families after widget setup and joins repeated taps',async t=>{
+  const first=deferred(),resumed=deferred(),hold=deferred(),discarded=deferred()
+  let pass=0
+  const f=fixture({settings:quietSettings,authorizationMethod:'direct',sourceRead:async input=>{
+    const subset=selected=>({
+      records:clone(f.data.records.filter(row=>selected.includes(row.source))),
+      collections:clone(f.data.collections.filter(row=>selected.includes(row.source))),
+      statuses:clone(f.data.statuses.filter(row=>selected.includes(row.source)))
+    })
+    if (++pass===1) {
+      assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,SOURCES)
+      input.onSource(subset(['notes']))
+      first.resolve()
+      return discarded.promise
+    }
+    resumed.resolve()
+    await hold.promise
+    return subset(input.sources)
+  }})
+  t.after(()=>{f.api.dispose();hold.resolve();discarded.resolve({records:[],collections:[],statuses:[]})})
+  await f.api.getState();await flush()
+  const initial=f.api.refresh()
+  await first.promise
+  await flush()
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,SOURCES.filter(source=>source!=='notes'),'the unchanged Notes family is already durable while Calendar is active')
+  assert.ok(!(await f.api.getState()).statuses.find(status=>status.source==='notes').cached)
+  await f.api.setAppActive(false);await initial
+  assert.equal(f.values.get(cacheKey(A)).statuses.find(status=>status.source==='notes').state,'connected')
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,SOURCES.filter(source=>source!=='notes'))
+  await f.api.setAppActive(true)
+  const resume=f.api.resumeSync('resume');await resumed.promise
+  const tap=f.api.refresh();await flush()
+  assert.deepEqual(f.counts().nativeReads,[SOURCES,SOURCES.filter(source=>source!=='notes')])
+  hold.resolve()
+  const [,complete]=await Promise.all([resume,tap])
+  assert.ok(complete.statuses.every(status=>status.state==='connected'))
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,[])
+  await f.api.refresh()
+  assert.deepEqual(f.counts().nativeReads.at(-1),SOURCES,'a later explicit refresh starts a new five-family request')
+})
+
+test('warm source publications preserve collection order and canonical Notes and Collective page IDs during Calendar refresh',async t=>{
+  const first=deferred(), finish=deferred()
+  const accountNote='1234567890abcdef:notes:42'
+  const note={id:accountNote,source:'notes',kind:'note',title:'Example note',collectionId:'notes',updatedAt:undefined,
+    body:'Saved body',identity:{source:'notes',key:accountNote,locator:'https://cloud.example.test/notes/42',aliases:[accountNote]},
+    remote:{nativeId:42,category:''},etag:'"verified"'}
+  const workspace=createEmptyState().workspace
+  const canonical=projectNativeIdentities(workspace,[note]).records[0]
+  const pageKey='1234567890abcdef:collectives:2/17'
+  const page={id:pageKey,source:'collectives',kind:'page',title:'Example page',collectionId:'collectives',
+    identity:{source:'collectives',key:pageKey,locator:'https://cloud.example.test/pages/17',aliases:[pageKey]}}
+  const canonicalPage=projectNativeIdentities(workspace,[page]).records[0]
+  assert.notEqual(canonical.id,note.id)
+  let update, repeat
+  const f=fixture({settings:quietSettings,authorizationMethod:'direct',sourceRead:async input=>{
+    const notes={records:[note],collections:f.data.collections.filter(row=>row.source==='notes'),
+      statuses:f.data.statuses.filter(row=>row.source==='notes').map(row=>({...row,lastSyncedAt:new Date(start+5000).toISOString()}))}
+    repeat=()=>{
+      for (const source of ['deck','calendar']) input.onCollections({sources:[source],collections:f.data.collections.filter(row=>row.source===source)})
+      input.onSource(notes)
+      input.onSource({records:[page],collections:f.data.collections.filter(row=>row.source==='collectives'),statuses:f.data.statuses.filter(row=>row.source==='collectives')})
+    }
+    repeat()
+    update=()=>input.onSource({...notes,records:[{...note,title:'Edited on another client'}]})
+    first.resolve();await finish.promise
+    return {...f.data,records:[...f.data.records.filter(row=>!['notes','collectives'].includes(row.source)),{...note,title:'Edited on another client'},page]}
+  }})
+  const archive=f.values.get(cacheKey(A))
+  archive.records=archive.records.map(row=>row.source==='notes'?JSON.parse(JSON.stringify(canonical)):row.source==='collectives'?canonicalPage:row)
+  t.after(()=>{finish.resolve();f.api.dispose()})
+  await f.api.getState();await flush()
+  const messages=[],publisher=createPublisher()
+  publisher.encode(await f.api.getState())
+  const unsubscribe=f.api.subscribe(state=>messages.push(publisher.encode(state)))
+  t.after(unsubscribe)
+  const active=f.api.refresh()
+  await first.promise;await flush()
+  const state=await f.api.getState()
+  assert.ok(!state.statuses.find(row=>row.source==='notes').cached)
+  assert.equal(state.statuses.find(row=>row.source==='calendar').cached,true)
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,SOURCES.filter(source=>!['notes','collectives'].includes(source)))
+  assert.equal(state.records.find(row=>row.source==='notes').id,canonical.id)
+  assert.equal(state.records.find(row=>row.source==='collectives').id,canonicalPage.id)
+  // The initial access check can legitimately change readonly. No record
+  // moves or disappears, even in a publication between the two callbacks.
+  for (const message of messages) {
+    assert.equal(message.records.order,undefined)
+    assert.equal(message.collections.order,undefined)
+    assert.deepEqual(message.records.removed,[])
+    assert.deepEqual(message.collections.removed,[])
+  }
+  messages.length=0
+  repeat()
+  await flush()
+  assert.ok(messages.length>=4)
+  for (const message of messages) {
+    assert.deepEqual(message.records,{upserts:[],removed:[]})
+    assert.deepEqual(message.collections,{upserts:[],removed:[]})
+  }
+  update()
+  const changed=await f.api.getState()
+  assert.equal(changed.records.find(row=>row.id===canonical.id).title,'Edited on another client')
+  finish.resolve();await active
+})
+
+test('a changed family stays pending until the local source commit even when the network read finished',async t=>{
+  const partial=deferred(), finish=deferred()
+  const f=fixture({settings:quietSettings,authorizationMethod:'direct',sourceRead:async input=>{
+    const changed=clone(f.data)
+    changed.records.find(row=>row.source==='notes').title='Changed note'
+    input.onSource(Object.fromEntries(Object.entries(changed).map(([field,rows])=>[field,rows.filter(row=>row.source==='notes')])))
+    partial.resolve();await finish.promise
+    return changed
+  }})
+  t.after(()=>{finish.resolve();f.api.dispose()})
+  await f.api.getState();await flush()
+  const manual=f.api.refresh()
+  await partial.promise;await flush()
+  assert.ok(f.values.get(manualRefreshKey(A)).remaining.includes('notes'))
+  assert.equal((await f.api.getState()).statuses.find(row=>row.source==='notes').cached,true)
+  finish.resolve();await manual
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,[])
+  assert.ok(!(await f.api.getState()).statuses.find(row=>row.source==='notes').cached)
+})
+
+test('a fresh direct controller resumes a durable interrupted request and checks Wi-Fi first',async t=>{
+  let wifi=false
+  const f=fixture({settings:{...quietSettings,wifiOnly:true},authorizationMethod:'direct',networkStatus:async()=>({connected:true,connectionType:wifi?'wifi':'cellular'})})
+  const remaining=['tasks','calendar','deck','collectives']
+  f.values.set(manualRefreshKey(A),{version:1,accountKey:cacheKey(A),history:quietSettings.calendarHistoryDays,remaining})
+  t.after(()=>f.api.dispose())
+  await f.api.getState();await flush()
+  await f.api.resumeSync('open');await flush();assert.deepEqual(f.counts().nativeReads,[])
+  wifi=true;await f.api.resumeSync('online');await flush()
+  assert.deepEqual(f.counts().nativeReads,[remaining])
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,[])
+})
+
+test('foreground diagnostics distinguish an archive replacement from a timestamp-only refresh',async t=>{
+  const f=fixture()
+  t.after(()=>f.api.dispose())
+  await f.api.getState();await flush()
+  f.api.startDiagnostics()
+  f.data.records[0].title='Updated task'
+  await f.api.refresh()
+  f.data.statuses=f.data.statuses.map(s=>({...s,lastSyncedAt:new Date(start+1_000).toISOString()}))
+  await f.api.refresh()
+  const events=JSON.parse(f.api.readDiagnostics()).events.filter(e=>e.kind==='cache'&&e.stage==='cache-write')
+  assert.deepEqual(events.map(e=>[e.success,e.count]),[[true,1],[true,0]])
+})
+
+test('date navigation reads an older Calendar range on demand without broad source refresh', async t => {
+  const oldWindow = {from:Date.parse('2026-09-01T00:00:00Z'),to:Date.parse('2026-09-08T00:00:00Z')}
+  const requests = []
+  const f = fixture({settings:{...quietSettings,calendarHistoryDays:14},nativeClient:{readTimeline:async(scope,{sources})=>{
+    requests.push({scope,sources})
+    return calendarResult([fixtureEvent('calendar-old','Old event','2026-09-02')])
+  }}})
+  t.after(()=>f.api.dispose())
+  await f.api.getState(); await f.api.resumeSync('open'); await flush()
+  await f.api.readCalendarWindow(timelineRange)
+  const result = await f.api.readCalendarWindow(oldWindow)
+  assert.ok(result.records.some(row=>row.title==='Old event'))
+  await f.api.readCalendarWindow(oldWindow)
+  assert.deepEqual(requests,[{scope:{...oldWindow,collectionIds:['calendar']},sources:['calendar']}])
+  assert.deepEqual(f.counts().nativeReads,[])
+})
+
+test('a planner sync tied to a saved checklist reservation rejects another account before any read', async t => {
+  const f = fixture({settings:quietSettings})
+  t.after(()=>f.api.dispose())
+  await f.api.getState(); await flush()
+  await assert.rejects(f.api.syncWorkspace({serverUrl:A.serverUrl,username:'other'}),{code:'CANCELLED'})
+  assert.equal(f.counts().plannerReads,0)
+  assert.equal(f.counts().authReads,0)
+})
 
 test('validated wallpaper publishes and survives a first-source timeout without a completed refresh', async t => {
   const waiting = deferred()
@@ -130,32 +390,95 @@ test('launch checkpoint renders before full source hydration or authorization an
   authBlocked.resolve(); await flush(); assert.equal(f.counts().plannerReads, 1)
 })
 
-test('cold source inventory overlaps archive transfer without granting writes before saved edit recovery',async t=>{
-  const sourceBlocked=deferred(),checks=[]
-  const f=fixture({sourceBlocked,settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false},nativeClient:{
+test('verified ordinary Calendar creation succeeds while planner data and the source archive are still loading',async t=>{
+  const sourceBlocked=deferred(),plannerLoadBlocked=deferred(),checks=[]
+  const href=`${A.serverUrl}/remote.php/dav/calendars/fixture/calendar/`
+  const event={...fixtureEvent('new-calendar-event','Created during restore','2026-11-12'),
+    identity:{source:'calendar',key:'new-calendar-event'},remote:{href:`${href}created.ics`,uid:'created',raw:'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n'}}
+  let created=0
+  const f=fixture({sourceBlocked,plannerLoadBlocked,settings:quietSettings,nativeClient:{
     readSourceAccess:async({sources,onCollections})=>{
       checks.push(sources)
-      const collections=f.data.collections.filter(item=>sources.includes(item.source)).map(item=>({...item,title:`Verified ${item.title}`}))
+      const collections=f.data.collections.filter(item=>sources.includes(item.source)).map(item=>({...item,title:`Verified ${item.title}`,...(item.source==='calendar'?{remote:{href}}:{})}))
       onCollections({sources,collections})
       return {collections,verifiedSources:sources,errors:[]}
     },
+    createEvent:async (_change,collection)=>{assert.equal(collection.remote.href,href);created++;return {record:event}},
+    createdRecord:async (_source,saved)=>saved.record,
   }})
-  t.after(()=>{sourceBlocked.resolve();f.api.dispose()})
+  t.after(()=>{sourceBlocked.resolve();plannerLoadBlocked.resolve();f.api.dispose()})
   f.values.get(cacheKey(A)).records[0].body='Description from the durable source archive'
   await f.api.getState();await f.api.resumeSync('open');await flush()
   const pending=await f.api.getState()
   assert.deepEqual(checks,[['tasks','calendar','deck']])
   assert.equal(pending.deviceSync.restoring,true)
-  assert.deepEqual(pending.nativeWriteSources,[])
-  assert.ok(pending.collections.every(item=>item.readonly))
-  sourceBlocked.resolve();await flush()
+  assert.equal(pending.metadata.ready,false)
+  assert.deepEqual(pending.nativeWriteSources,['calendar'])
+  assert.deepEqual(pending.nativeOperations,['createEvent'])
+  assert.ok(pending.collections.filter(item=>item.source!=='calendar').every(item=>item.readonly))
+  const draft={title:event.title,collectionId:'calendar',start:event.start,end:event.end}
+  await assert.rejects(f.api.createEvent({...draft,collectionId:'unknown'}),{code:'PERMISSION'})
+  await assert.rejects(f.api.createEvent({...draft,repeat:'daily'}),{code:'UNAVAILABLE'})
+  const result=await f.api.createEvent(draft)
+  assert.equal(result.createdRecordId,event.id)
+  assert.equal(created,1)
+  sourceBlocked.resolve();plannerLoadBlocked.resolve();await flush()
   const ready=await f.api.getState()
   assert.equal(ready.deviceSync.restoring,false)
-  assert.deepEqual(ready.nativeWriteSources,['tasks','calendar','deck'])
+  assert.deepEqual(new Set(ready.nativeWriteSources),new Set(['tasks','calendar','deck']))
   assert.equal(ready.records.find(item=>item.id==='tasks').body,'Description from the durable source archive')
   assert.equal(ready.collections.find(item=>item.id==='calendar').title,'Verified calendar')
+  assert.equal(ready.records.filter(item=>item.id===event.id).length,1)
   assert.deepEqual(f.counts().nativeReads,[])
   assert.equal(checks.length,1)
+})
+
+test('a late acknowledged-edit read restores Calendar creation without waiting for the source archive',async t=>{
+  const archive=deferred(),edits=deferred()
+  const f=fixture({settings:quietSettings,cacheFactory:values=>({load:async key=>{
+    if(key===cacheKey(A)) await archive.promise
+    if(key===sourceEditsKey(A)) await edits.promise
+    return clone(values.get(key)??null)
+  },save:async(key,value)=>values.set(key,clone(value)),remove:async key=>values.delete(key)}),nativeClient:{
+    readSourceAccess:async({sources,onCollections})=>{
+      const collections=f.data.collections.filter(item=>sources.includes(item.source))
+      onCollections({sources,collections})
+      return {errors:[]}
+    },
+  }})
+  t.after(()=>{archive.resolve();edits.resolve();f.api.dispose()})
+  await f.api.getState();await f.api.resumeSync('open');await flush()
+  assert.deepEqual((await f.api.getState()).nativeOperations,[])
+  f.fire(10_000);await flush()
+  const waiting=await f.api.getState()
+  assert.equal(waiting.storage.errorCode,'TIMEOUT')
+  assert.match(waiting.storage.message,/still being checked/)
+  assert.deepEqual(waiting.nativeWriteSources,[])
+  edits.resolve();await flush()
+  const recovered=await f.api.getState()
+  assert.equal(recovered.deviceSync.restoring,true)
+  assert.equal(recovered.storage.errorCode,undefined)
+  assert.deepEqual(recovered.nativeOperations,['createEvent'])
+})
+
+test('a transient rejected acknowledged-edit read retries on the next Android foreground entry',async t=>{
+  const archive=deferred();let attempts=0
+  const f=fixture({settings:quietSettings,cacheFactory:values=>({load:async key=>{
+    if(key===cacheKey(A)) await archive.promise
+    if(key===sourceEditsKey(A)&&++attempts===1) throw Object.assign(new Error('Fixture cache timeout'),{code:'TIMEOUT'})
+    return clone(values.get(key)??null)
+  },save:async(key,value)=>values.set(key,clone(value)),remove:async key=>values.delete(key)}),nativeClient:{
+    readSourceAccess:async({sources,onCollections})=>{
+      onCollections({sources,collections:f.data.collections.filter(item=>sources.includes(item.source))})
+      return {errors:[]}
+    },
+  }})
+  t.after(()=>{archive.resolve();f.api.dispose()})
+  await f.api.getState();await flush()
+  assert.equal((await f.api.getState()).storage.errorCode,'TIMEOUT')
+  await f.api.resumeSync('open');await flush()
+  assert.equal(attempts,2)
+  assert.deepEqual((await f.api.getState()).nativeOperations,['createEvent'])
 })
 
 test('a cold permission result cannot reauthorize after definitive account denial',async t=>{
@@ -486,6 +809,26 @@ test('a fresh read cannot clear a durable denial when archive persistence fails'
   assert.match((await f.api.getState()).storage.message,/offline cache could not be saved/)
 })
 
+test('manual freshness is published after source and journal commit while the derived first view is still writing',async t=>{
+  const launch=deferred(),started=deferred();let hold=false
+  const f=fixture({authorizationMethod:'direct',cacheFactory:values=>({
+    load:async key=>clone(values.get(key)??null),remove:async key=>values.delete(key),
+    save:async(key,value)=>{if(hold && key===launchKey(A)){started.resolve();await launch.promise} values.set(key,clone(value))}
+  })})
+  t.after(()=>{launch.resolve();f.api.dispose()})
+  await f.api.getState();await flush()
+  hold=true
+  const later=new Date(start+30000).toISOString()
+  f.data.records.find(row=>row.source==='tasks').title='Changed during refresh'
+  f.data.statuses.forEach(status=>{status.lastSyncedAt=later})
+  const pass=f.api.refresh()
+  await started.promise
+  assert.equal(f.values.get(cacheKey(A)).records.find(row=>row.source==='tasks').title,'Changed during refresh')
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,[])
+  assert.ok((await f.api.getState()).statuses.every(status=>status.lastSyncedAt===later&&!status.cached))
+  launch.resolve();await pass
+})
+
 test('fresh collection discovery permits an independently preflighted edit before bulk source projection completes', async t => {
   const bulk = deferred(), mutation = Object.assign(new Error('Reached the native target preflight'),{code:'FIXTURE_PREFLIGHT'})
   let read, attempted=0
@@ -709,12 +1052,17 @@ test('cold DAV continuation stops retrying when the next timeout made no new pro
 
 for (const source of ['notes', 'deck']) for (const scope of ['source', 'collection']) for (const ending of ['timeout', 'background']) test(`partial ${source} ${scope} revocation purges both saved generations despite ${ending}`, async t => {
   const blockedRead = deferred(), blockedRemoval = deferred(), files = new Map()
-  let captured, removals = 0
+  let captured, redactions = 0
   const storage = {
     size: async path => files.has(path) ? Buffer.byteLength(files.get(path)) : null,
     read: async path => files.get(path) ?? null,
-    write: async (path, text) => { files.set(path, text) },
-    remove: async path => { removals++; await blockedRemoval.promise; files.delete(path) },
+    write: async (path, text) => {
+      if(path.startsWith('cache/'+cacheKey(A)+'.') && !JSON.parse(text).value.records.some(row=>row.source===source)){
+        redactions++; await blockedRemoval.promise
+      }
+      files.set(path, text)
+    },
+    remove: async path => {files.delete(path)},
   }
   const f = fixture({cacheFactory: values => {
     for (const [key, value] of values) for (const slot of [0, 1]) files.set(`cache/${key}.${slot}.json`, JSON.stringify({version: 1, generation: slot + 1, value}))
@@ -727,7 +1075,7 @@ for (const source of ['notes', 'deck']) for (const scope of ['source', 'collecti
   t.after(() => { blockedRemoval.resolve(); blockedRead.resolve({records: [], collections: [], statuses: []}); f.api.dispose() })
   await f.api.getState(); await flush()
   const refreshing = f.api.refresh(); await flush()
-  assert.ok(removals > 0, 'Revocation starts invalidation before unrelated source completion')
+  assert.ok(redactions > 0, 'Revocation starts scoped redaction before unrelated source completion')
   assert.ok(!(await f.api.getState()).records.some(record => record.source === source))
   if (ending === 'timeout') f.fire(120_000)
   else await f.api.setAppActive(false)
@@ -743,6 +1091,7 @@ for (const source of ['notes', 'deck']) for (const scope of ['source', 'collecti
       const value = JSON.parse(slot.text).value
       const records = key === launchKey(A) ? value?.state?.records : value?.records
       assert.ok(!records?.some(record => record.source === source), 'Neither generation may contain revoked data')
+      assert.ok(records?.some(record=>record.source!==source),'Both generations retain accessible work.')
     }
     slots.sort((a, b) => JSON.parse(b.text).generation - JSON.parse(a.text).generation)
     files.set(slots[0].path, '{interrupted')
@@ -973,6 +1322,7 @@ test('a genuine foreground re-entry after cancellation pulls metadata even insid
 
 for (const phase of ['saveBlocked', 'reconcileBlocked']) test(`source deadline ends activity even when ${phase} is stalled after a successful read`, async t => {
   const blocked = deferred(), f = fixture({savedLaunch: false, [phase]: blocked}); t.after(() => f.api.dispose())
+  f.data.records[0].title='Changed fixture requiring archive write'
   await f.api.getState(); const reading = f.api.refresh(); await flush()
   assert.equal((await f.api.getState()).deviceSync.activity.stage, 'local-cache')
   f.fire(120_000); const failed = await reading
@@ -1057,6 +1407,76 @@ test('a late local source transfer cannot replace a newer foreground source refr
   assert.equal(sourceLoads,1,'an explicit refresh does not queue another copy of a stalled local transfer')
 })
 
+test('a late private restore seeds nine bookmarks while visible Calendar reads preserve full history and edit bases',async t=>{
+  const transfer=deferred(),key=cacheKey(A)
+  let started=deferred(),finish=deferred()
+  const records=[],collections=[],bookmarks=[],range=davProjectionWindow(start,{calendarHistoryDays:null})
+  const connector=new NextcloudClient({serverUrl:A.serverUrl,username:A.username},{authentication:'delegated',accountKey:key,fetch:()=>assert.fail('Only saved DAV data is inspected')})
+  for(let i=0;i<9;i++){
+    const source=i<7?'calendar':'tasks',root=A.serverUrl+'/remote.php/dav/calendars/fixture/c'+i+'/',id=source+i
+    const href=root+'doc.ics',item='fixture-row-'+i,component=source==='calendar'?'VEVENT':'VTODO'
+    collections.push({id,source,title:'Example '+i,remote:{href:root},readonly:false})
+    const raw=['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:'+component,'UID:'+item,'END:'+component,'END:VCALENDAR',''].join('\r\n')
+    records.push({id:item,source,kind:i<7?'event':'task',title:'Example row',collectionId:id,identity:{source,key:item,locator:href,aliases:[]},
+      remote:{href,raw},etag:'"v1"',readonly:false,...(i<7?{start:new Date(start+i*86400000).toISOString(),end:new Date(start+i*86400000+300000).toISOString()}:{})})
+    bookmarks.push({href:root,token:{kind:'sync-token',value:'one'},components:[component],readonly:false,...range,
+      resources:[{href,etag:'"v1"',taskKeys:i<7?[]:[item],eventKeys:i<7?[item]:[]}]})
+  }
+  const checkpoint={version:1,projectionVersion:DAV_PROJECTION_VERSION,accountKey:key,collections:bookmarks}
+  const statuses=SOURCES.map(source=>({source,state:'connected',count:records.filter(row=>row.source===source).length,lastSyncedAt:new Date(start).toISOString()}))
+  const source={records,collections,statuses},future={from:Date.UTC(2027,4,1),to:Date.UTC(2027,4,7)}
+  const readWindow={records:[],collections:collections.filter(row=>row.source==='calendar'),statuses:[{source:'calendar',state:'connected',count:0}]}
+  const f=fixture({sourceBlocked:transfer,authorizationMethod:'direct',nativeClient:{davCheckpoint:()=>connector.davCheckpoint(),
+    primeDavState:value=>connector.primeDavState(value),readTimeline:async()=>readWindow},sourceRead:async input=>{
+      started.resolve(connector.davCheckpoint().collections.length);await finish.promise
+      for (const s of input.sources) input.onSource({records:records.filter(r=>r.source===s),collections:collections.filter(r=>r.source===s),statuses:statuses.filter(r=>r.source===s)})
+      return {...source,davCheckpoint:checkpoint}
+    }})
+  t.after(()=>{transfer.resolve();finish.resolve();f.api.dispose()})
+  const saved={version:1,accountKey:key,calendarHistoryDays:null,davCheckpoint:checkpoint,...source}
+  assert.equal(checkedSourceCache(saved,key,A.serverUrl).davCheckpoint.collections.length,9)
+  f.values.set(key,saved);f.values.set(launchKey(A),launchCheckpoint({...createEmptyState(),...source,revision:0,deviceState:{},storage:{syncStatus:'synced'}},key))
+  await f.api.getState();await flush();f.fire(10000);await flush()
+  const reading=f.api.refresh();await flush()
+  assert.equal((await f.api.getState()).records.length,9)
+  await f.api.readCalendarWindow(future)
+  assert.deepEqual(f.counts().nativeReads,[],'the saved view and scoped reads remain usable while broad DAV waits')
+  transfer.resolve()
+  assert.equal(await started.promise,9,'the network reader starts with its verified private generation')
+  await f.api.readCalendarWindow({...future,to:future.to+86400000})
+  finish.resolve();await reading;await flush()
+  const result=checkedSourceCache(f.values.get(key),key,A.serverUrl)
+  assert.equal(result.davCheckpoint.collections.length,9)
+  assert.equal(result.records.filter(row=>row.source==='calendar'&&row.identity?.key&&row.remote?.raw).length,7)
+  assert.equal(result.records.length,9)
+  started=deferred();finish=deferred()
+  const next=f.api.refresh()
+  assert.equal(await started.promise,9)
+  const changed={...records[0],title:'Moved event',etag:'"v2"',start:new Date(future.from).toISOString(),end:new Date(future.from+300000).toISOString()}
+  readWindow.records=[changed]
+  await f.api.readCalendarWindow({...future,to:future.to+2*86400000})
+  finish.resolve();await next
+  const moved=checkedSourceCache(f.values.get(key),key,A.serverUrl)
+  assert.equal(moved.records.find(row=>row.id===changed.id).etag,'"v2"')
+  assert.deepEqual(new Set(moved.davCheckpoint.collections.map(entry=>entry.href)),new Set(bookmarks.slice(1).map(entry=>entry.href)))
+})
+
+for(const transition of ['background','disconnect'])test('a private restore waiting on disk cannot start a cancelled DAV pass after '+transition,async t=>{
+  const transfer=deferred(),calls=[]
+  const f=fixture({sourceBlocked:transfer,authorizationMethod:'direct',nativeClient:{primeDavState:()=>true},
+    sourceRead:async input=>{calls.push(input.sources);return clone(f.data)}})
+  t.after(()=>{transfer.resolve();f.api.dispose()})
+  await f.api.getState();await flush();f.fire(10000);await flush()
+  const refresh=f.api.refresh();await flush()
+  if(transition==='background')await f.api.setAppActive(false)
+  else await f.api.disconnect()
+  await refresh
+  assert.deepEqual(calls,[])
+  transfer.resolve();await flush()
+  assert.deepEqual(calls,[])
+  if(transition==='disconnect')assert.equal((await f.api.getState()).records.length,0)
+})
+
 test('planner sync starts while an unrelated local source transfer is in progress',async t=>{
   const blocked=deferred()
   const f=fixture({sourceBlocked:blocked,settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false}})
@@ -1139,6 +1559,7 @@ test('backgrounding cancels planner wait immediately without turning cancellatio
 
 test('a failed private archive still saves compact readonly launch data and retains its durability warning', async t => {
   const f = fixture({savedLaunch: false}); t.after(() => f.api.dispose())
+  f.data.records[0].title='Updated fixture requiring archive write'
   const save = f.cache.save
   f.cache.save = async (key, value) => {if (key === cacheKey(A)) throw Object.assign(new Error('Full'), {code: 'CACHE_LIMIT'}); return save(key, value)}
   const state = await f.api.refresh()
@@ -1147,6 +1568,9 @@ test('a failed private archive still saves compact readonly launch data and reta
   const launch = checkedLaunchCheckpoint(f.values.get(launchKey(A)), cacheKey(A))
   assert.equal(launch.state.records.length, 5); assert.ok(launch.state.records.every(record => record.readonly))
   assert.ok(launch.state.records.every(record => record.remote === undefined))
+  f.cache.save=save
+  assert.equal((await f.api.refresh()).storage.syncStatus,'synced')
+  assert.equal(f.values.get(cacheKey(A)).records[0].title,'Updated fixture requiring archive write')
 })
 
 for(const history of [null,0,36500])test(`Calendar history ${history} persists independently of cadence and refreshes only Calendar`,async t=>{

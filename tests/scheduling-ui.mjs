@@ -91,6 +91,7 @@ async function selectWork(title){
   await page.getByLabel('Choose calendar date').dispatchEvent('change')
   const row=page.locator('.timeline-row-label').filter({hasText:title}).first()
   await row.click();await details().getByRole('heading',{name:title,exact:true}).waitFor()
+  await details().getByRole('tab',{name:'Schedule',exact:true}).click()
 }
 async function showSchedule(){await details().getByRole('button',{name:'Schedule in calendar',exact:true}).click();await dialog().getByRole('heading',{name:'Schedule in calendar',exact:true}).waitFor()}
 async function fillBooking(title,start,end){

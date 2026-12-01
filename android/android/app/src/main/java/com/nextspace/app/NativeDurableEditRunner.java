@@ -4,6 +4,8 @@ import android.os.SystemClock;
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonArray;
+import java.util.LinkedHashMap;
 import com.google.gson.JsonParser;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
@@ -22,6 +24,7 @@ final class NativeDurableEditRunner implements AutoCloseable {
     private final long deadline;
     private final NativeSourceTransport transport;
     private NativeJavascriptRuntime runtime;
+    private boolean savedPlannerPage;
 
     NativeDurableEditRunner(NativeSyncRuntime.Session session, NativeSyncDatabase database,
                             String accountKey, String drainer, NativeResourceCache.Guard guard, long deadline) {
@@ -43,10 +46,13 @@ final class NativeDurableEditRunner implements AutoCloseable {
     }
 
     JsonObject run(JsonObject row) throws Exception {
+        savedPlannerPage = false;
         remaining();
         var entry = NativeDurableEditPolicy.object(row, "entry");
         boolean mayHaveSent = NativeDurableEditPolicy.bool(row, "mayHaveSent");
         var policy = new NativeDurableEditPolicy(session.account(), entry, mayHaveSent);
+        boolean checklist = policy.checklistCardKey()!=null;
+        int maxEffects = checklist ? 1540 : MAX_EFFECTS;
         if (runtime == null) {
             runtime = new NativeJavascriptRuntime(session.context(), this::remaining, MAX_PACKET);
             runtime.load(script(), this::remaining);
@@ -57,26 +63,104 @@ final class NativeDurableEditRunner implements AutoCloseable {
         start.add("entry", entry);
         start.addProperty("mayHaveSent", mayHaveSent);
         start.addProperty("authorizationMethod", direct ? "direct" : "files");
+        String primary = NativeDurableEditPolicy.editId(entry);
+        var targets = new LinkedHashMap<String, Target>();
+        targets.put(primary, new Target(row, policy));
+        if (checklist && direct) {
+            var stage = database.checklistStage(accountKey, primary, drainer);
+            policy.checklistStage(stage);
+            if (stage != null) start.add("checklistStage", stage);
+            var siblings = new JsonArray();
+            for (var part : database.claimChecklistSiblings(accountKey, primary, drainer, System.currentTimeMillis())) {
+                var claim = part.getAsJsonObject();
+                var child = NativeDurableEditPolicy.object(claim, "entry");
+                String id = NativeDurableEditPolicy.editId(child);
+                boolean attempted = NativeDurableEditPolicy.bool(claim, "mayHaveSent");
+                var childPolicy = new NativeDurableEditPolicy(session.account(), child, attempted);
+                if (!policy.checklistCardKey().equals(childPolicy.checklistCardKey()))
+                    throw NativeSyncPolicy.failure("SECURITY", "Unexpected checklist parent.");
+                var savedStage = database.checklistStage(accountKey, id, drainer);
+                childPolicy.checklistStage(savedStage);
+                targets.put(id, new Target(claim, childPolicy));
+                var input = new JsonObject();
+                input.add("entry", child);
+                input.addProperty("mayHaveSent", attempted);
+                if (savedStage != null) input.add("stage", savedStage);
+                siblings.add(input);
+            }
+            start.add("checklistRows", siblings);
+        }
         start.addProperty("now", System.currentTimeMillis());
         JsonObject message = new JsonObject();
         message.add("start", start);
-        for (int sequence = 1; sequence <= MAX_EFFECTS + 1; sequence++) {
+        for (int sequence = 1; sequence <= maxEffects + 1; sequence++) {
             remaining();
             byte[] input = GSON.toJson(message).getBytes(StandardCharsets.UTF_8);
             if (input.length > MAX_PACKET) throw limit();
             JsonObject reply = JsonParser.parseString(runtime.nativeEditStep(input, this::remaining)).getAsJsonObject();
-            if (reply.has("done")) return outcome(NativeDurableEditPolicy.object(reply, "done"));
-            if (sequence > MAX_EFFECTS) throw limit();
+            if (reply.has("done")) {
+                var finalResult = outcome(NativeDurableEditPolicy.object(reply, "done"));
+                markProgress(finalResult);
+                // A shared folder failure stops the whole group. Preserve the retry
+                // delay for every unfinished sibling before releasing the account lock.
+                if ("confirmed".equals(NativeDurableEditPolicy.text(finalResult, "status"))) {
+                    if (targets.size() != 1) throw NativeSyncPolicy.failure("SECURITY", "Missing checklist outcomes.");
+                } else {
+                    for (var child : targets.entrySet()) {
+                        if (!primary.equals(child.getKey())) NativeDurableEdits.finish(database, accountKey, child.getKey(),
+                                drainer, child.getValue().row(), finalResult, guard);
+                    }
+                }
+                return finalResult;
+            }
+            if (sequence > maxEffects) throw limit();
             JsonObject call = NativeDurableEditPolicy.object(reply, "call");
             if (sequence != NativeDurableEditPolicy.number(call, "id"))
                 throw NativeSyncPolicy.failure("SECURITY", "The edit sync returned an invalid effect order.");
             JsonObject response = new JsonObject();
             response.addProperty("id", sequence);
             try {
+                String rowId = call.has("editId") ? NativeDurableEditPolicy.text(call, "editId") : primary;
+                Target target = targets.get(rowId);
+                if (target == null) throw NativeSyncPolicy.failure("SECURITY", "Unexpected edit target.");
                 JsonObject value = switch (NativeDurableEditPolicy.text(call, "kind")) {
-                    case "request" -> request(policy, entry, call, direct);
+                    case "request" -> request(target.policy(), NativeDurableEditPolicy.object(target.row(), "entry"), call, direct);
+                    case "planner-request" -> {
+                        if (!checklist || !direct) throw NativeSyncPolicy.failure("SECURITY", "Unexpected planner request.");
+                        yield plannerRequest(call);
+                    }
+                    case "readPlannerDocuments", "savePlannerDocuments" -> {
+                        if (!checklist || !direct) throw NativeSyncPolicy.failure("SECURITY", "Unexpected planner cache request.");
+                        boolean write = "savePlannerDocuments".equals(NativeDurableEditPolicy.text(call, "kind"));
+                        var entries = call.getAsJsonArray("entries");
+                        String generation = NativeDurableEditPolicy.text(call, "generation");
+                        var hits = NativePlannerDocumentCache.access(database, accountKey, generation, entries, write, guard);
+                        if (write) {
+                            if (!entries.isEmpty()) savedPlannerPage = true;
+                            yield saved();
+                        }
+                        var result = new JsonObject();
+                        result.add("entries", hits);
+                        yield result;
+                    }
+                    case "checklist-stage" -> {
+                        if (!checklist || !direct) throw NativeSyncPolicy.failure("SECURITY", "Unexpected checklist checkpoint.");
+                        var stage = NativeDurableEditPolicy.object(call, "stage");
+                        database.saveChecklistStage(accountKey, rowId, drainer, stage);
+                        target.policy().checklistStage(stage);
+                        yield saved();
+                    }
+                    case "finish-checklist-row" -> {
+                        if (!checklist || !direct || primary.equals(rowId))
+                            throw NativeSyncPolicy.failure("SECURITY", "Unexpected checklist outcome.");
+                        var result = outcome(NativeDurableEditPolicy.object(call, "result"));
+                        markProgress(result);
+                        NativeDurableEdits.finish(database, accountKey, rowId, drainer, target.row(), result, guard);
+                        targets.remove(rowId);
+                        yield saved();
+                    }
                     case "intent-to-send" -> {
-                        policy.marked();
+                        target.policy().marked();
                         JsonObject accepted = new JsonObject();
                         accepted.addProperty("sent", true);
                         yield accepted;
@@ -99,6 +183,34 @@ final class NativeDurableEditRunner implements AutoCloseable {
             message.add("response", response);
         }
         throw limit();
+    }
+
+    private record Target(JsonObject row, NativeDurableEditPolicy policy) {}
+
+    /** Only a page successfully committed by this native invocation earns a
+     * continuation when the bounded job yields. A stalled request backs off. */
+    void markProgress(JsonObject result) throws Exception {
+        result.remove("continuation");
+        if (savedPlannerPage && "waiting".equals(NativeDurableEditPolicy.text(result, "status"))
+                && result.has("code") && "TIMEOUT".equals(NativeDurableEditPolicy.text(result, "code")))
+            result.addProperty("continuation", true);
+    }
+
+    private static JsonObject saved() {
+        JsonObject value = new JsonObject();
+        value.addProperty("saved", true);
+        return value;
+    }
+
+    private JsonObject plannerRequest(JsonObject call) throws Exception {
+        // Admission already committed the immutable request and intended relation.
+        // Reuse the planner job's directory, verb and conditional-write restrictions.
+        var account=session.account();
+        var request=NativePlannerJobPolicy.request(account.serverUrl(),account.username(),call,true);
+        if (!NativeDurableEdits.eligible(session)) throw NativeSyncPolicy.failure("NETWORK","Waiting for an eligible network.");
+        var reply=transport.request(request.url(),request.method(),request.headers(),request.body(),request.limit(),Math.min(25_000,remaining()));
+        remaining();
+        return response(reply.status(),GSON.toJsonTree(reply.headers()).getAsJsonObject(),new String(reply.body(),StandardCharsets.UTF_8));
     }
 
     private JsonObject request(NativeDurableEditPolicy policy, JsonObject entry, JsonObject call, boolean direct) throws Exception {

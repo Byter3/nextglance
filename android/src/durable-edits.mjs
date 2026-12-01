@@ -36,11 +36,12 @@ export function durableCollection(collection) {
   return collection.source === 'notes' && typeof collection.remote?.category === 'string'
 }
 
-export function durableRecord(record, collection) {
+export function durableRecord(record, collection, serverUrl) {
   if (!validRecord(record) || record.readonly || !durableCollection(collection) || record.source !== collection.source || record.collectionId !== collection.id) return false
   if (record.source === 'deck') return record.kind==='card' && nativeNumber(record.remote?.nativeId) && nativeNumber(record.remote?.stackId) && String(record.remote?.boardId)===String(collection.remote?.nativeId)
   if (record.source === 'notes') return record.kind==='note' && nativeNumber(record.remote?.nativeId) && Boolean(record.etag)
-  return Boolean(record.etag && record.remote?.href && record.remote?.uid && (record.source === 'tasks' ? record.kind === 'task' : isOrdinaryDurableEvent(record)))
+  return Boolean(record.etag && record.remote?.href && record.remote?.uid && (record.source === 'tasks' ? record.kind === 'task' : isOrdinaryDurableEvent(record)) &&
+    (!serverUrl || validResourceLocator({kind:'dav',collection:collection.remote.href,href:record.remote.href},serverUrl)))
 }
 
 /** Existing safeguards still own operations with multi-step, remote-only effects. */
@@ -211,6 +212,9 @@ export function durableEditStatus(row, now) {
     PERMISSION:'Nextcloud denied this edit. Check your access before retrying.',
     AUTH:'Reconnect the original account to send this edit.',
     CONFLICT:'Nextcloud changed the same item. Review your draft and the current item.',
+    PLANNER_RECONCILE:'Waiting for changes from an older planner to finish syncing. Your checklist tasks are saved.',
+    FOLDER_CONFLICT:'The planner folder or one of its linked identities changed. Sync the planner, then review this checklist.',
+    FOLDER_MISSING:'An expected planner file is missing. Restore it in Nextcloud Files before retrying this checklist.',
     UNCERTAIN_CREATE:'Nextcloud may already have created this item. Check the source before creating it again.',
     PARTIAL_CREATE:'Nextcloud created this item, but some details could not be verified. Check the existing item before editing it again.',
     VALIDATION:'This saved change needs review before it can be sent.',
@@ -246,7 +250,9 @@ export async function runDurableEdit({entry, accountKey, mayHaveSent, client, wa
       const isDav = ['tasks','calendar'].includes(source)
       if (isDav && input.requestId!==entry.id) return review('VALIDATION')
       if (!isDav && mayHaveSent) return review('UNCERTAIN_CREATE')
-      const saved = await client[operation](input, collection)
+      const saved = source === 'tasks' && mayHaveSent
+        ? await client.createTask(input,collection,{verifyBeforeWrite:true})
+        : await client[operation](input, collection)
       const created = saved?.record ?? await client.createdRecord(source,saved,collection)
       if (!validRecord(created) || created.source!==source || source!=='notes' && created.collectionId!==collection.id ||
           isDav && (created.remote?.href!==entry.href || created.remote?.uid!==(source==='calendar'?`nextspace-${entry.id}`:entry.id))) return review('VALIDATION')

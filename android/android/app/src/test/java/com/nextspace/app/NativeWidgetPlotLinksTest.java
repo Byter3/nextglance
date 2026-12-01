@@ -18,6 +18,23 @@ public class NativeWidgetPlotLinksTest {
         return new NativeWidgetPlotLinks.Row(id, new NativeWidgetPresentation.Range(offset, length), center);
     }
 
+    @Test public void wrappingTitlesKeepsLinksAlignedWithEachRowsActualCenter(){
+        var snapshot=graph();
+        snapshot.add("timelineAxis",JsonParser.parseString("{\"ticks\":[{},{},{},{},{},{},{},{}]}"));
+        snapshot.add("rows",JsonParser.parseString("""
+            [{"type":"item","kind":"task","recordId":"proof","title":"A long title","timeline":{"offset":10,"length":10}},
+             {"type":"item","kind":"card","recordId":"release","title":"Release","timeline":{"offset":60,"length":20}}]
+            """));
+        var plan=NativeWidgetPresentation.timeline(snapshot,300,1,1_000_000L,true,(title,width)->title.startsWith("A ")?68:14);
+        assertTrue(plan.split());
+        int first=plan.rowHeights().get(0),last=plan.rowHeights().get(1);
+        assertTrue(first>last);
+        assertEquals(first,plan.rowTop(1));
+        var route=plan.dependencies().routes().get(0);
+        assertEquals(first/2f,route.start().y(),0);
+        assertEquals(first+last/2f,route.end().y(),0);
+    }
+
     @Test public void clippedEdgeRangesStillProvideRoomForTheArrowInsideThePlot() {
         int plotWidth = 200;
         var release = row("release", 0, 10, 23);
@@ -63,9 +80,12 @@ public class NativeWidgetPlotLinksTest {
         var proof = row("proof", 0, 8, 17);
         var release = row("release", 20, 2, 54);
         var differentScales = NativeWidgetPlotLinks.plan(graph(), List.of(proof, release), 55, 2);
-        var missingRange = NativeWidgetPlotLinks.plan(graph(), List.of(proof, row("release", 20, 0, 54)), 240, 1);
+        var missingRange = NativeWidgetPlotLinks.plan(graph(), List.of(proof, new NativeWidgetPlotLinks.Row("release",new NativeWidgetPresentation.Range(0,0),54,true)), 240, 1);
         var noVerticalRoom = NativeWidgetPlotLinks.plan(graph(), List.of(proof, row("release", 20, 2, 21)), 240, 1);
-        for (var plan : List.of(differentScales, missingRange, noVerticalRoom)) {
+        assertEquals(1,missingRange.routes().size());
+        assertEquals(6,missingRange.routes().get(0).end().x(),0);
+        assertEquals(0,NativeWidgetPlotLinks.bounds(row("release",20,0,54).range(),240).right(),0);
+        for (var plan : List.of(differentScales, noVerticalRoom)) {
             assertTrue(plan.routes().isEmpty());
             assertEquals("1 waiting", plan.fallback(0));
             assertEquals("1 item waiting for this item", plan.description(0));

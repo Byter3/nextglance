@@ -1,5 +1,5 @@
-export const SYNC_INTERVALS = Object.freeze([0, 15, 30, 60, 240])
-const defaults = Object.freeze({caldavMinutes:60, deckMinutes:60, wifiOnly:false})
+export const SYNC_INTERVALS = Object.freeze([0, 15, 30, 60, 240, 360])
+const defaults = Object.freeze({caldavMinutes:360, deckMinutes:360, wifiOnly:false})
 const groups = Object.freeze({caldav:['tasks','calendar'], deck:['deck'], other:['notes','collectives']})
 const plain = value => value !== null && typeof value === 'object' && !Array.isArray(value)
 

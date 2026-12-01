@@ -1,9 +1,13 @@
 import {restoreSourceStatuses,sourceReadLabel,syncPresentationState} from '@nextspace/core/cached-sources.mjs'
 import {calendarViewportDays,visibleAllDayLayout,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
-import {normalizeWidgetConfig,projectWidget,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
-import {normalizeTaskLabel,pendingManualCardTaskEntries,taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
+import {normalizeWidgetConfig,projectWidget,projectFloatingWindows,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
+import {completeCardTaskReceipt,normalizeTaskLabel,pendingCardTaskPreviews,pendingManualCardTaskEntries,taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
+import {inTimelineWindow,preserveTimelineScroll,timelineManualRefreshAvailable,timelineRevisionChanged} from '@nextspace/core/timeline-refresh.mjs'
 import {linkedNavigation} from '@nextspace/core/linked-navigation.mjs'
 import {dependencyGroups} from '@nextspace/core/dependency-groups.mjs'
+import {timelineSubtasks} from '@nextspace/core/subtasks.mjs'
+import {inspectorTabs} from '@nextspace/core/inspector-navigation.mjs'
+import {canReadCardComments} from '@nextspace/core/card-comments.mjs'
 import {calendarDateWindow,calendarLaneWindow} from '@nextspace/core/calendar-rendering.mjs'
 import {sanitizeDiagnosticInput,createPerformanceDiagnostics} from '@nextspace/core/performance-diagnostics.mjs'
 import {effectiveStatusMapping,setScopeStatusMapping,filterUnifiedStatuses} from '@nextspace/core/status-mapping.mjs'
@@ -42,16 +46,20 @@ import {checkCalendarQuery} from '@nextspace/nextcloud-client/dav-query-policy.m
 import {attachmentRemovalPending,canUseNativeOperation,canWriteNativeSource,completionOperation,eventDeleteOperation,taskDeleteOperation,eventEditOperation,eventRespondOperation,deckAttachmentOperation} from '@nextspace/core/native-operations.mjs'
 import {shiftSchedulePreview} from '@nextspace/core/schedule-preview.mjs'
 import {browserPollCanRetry, connectionEntry, isConnectionAuthorized} from '@nextspace/core/auth-entry.mjs'
-import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
+import {normalizeTheme,widgetAppearance} from '@nextspace/core/theme-cache.mjs'
 import {buildNoteContentUpdate,expandedMarkdownKind} from '@nextspace/core/note-content-edit.mjs'
 import {davDownloadReservation,roundRobinDavJobs} from '@nextspace/nextcloud-client/dav-scan-policy.mjs'
 import {reduceTouchGesture,touchTimelineZoom,touchHourZoom,touchPinchAxes,touchCalendarDateZoom} from '@nextspace/core/touch-gestures.mjs'
 import {createDateCanvas,panDateCanvas,positionDateCanvas,dateCanvasAnchor,touchCoastStep} from '@nextspace/core/date-canvas.mjs'
 import {syncDiagnostic} from '@nextspace/nextcloud-client/sync-diagnostics.mjs'
-import {syncNotice,syncNoticePresentation} from '@nextspace/core/sync-notice.mjs'
+import {pendingUploadSummary,syncNotice,syncNoticePresentation} from '@nextspace/core/sync-notice.mjs'
+import {floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core/floating-windows.mjs'
+import {listDueGroups,visibleListGroups} from '@nextspace/core/list-groups.mjs'
+import {calendarDateContext} from '@nextspace/core/calendar-date-context.mjs'
+import {calendarMoveEdit} from '@nextspace/core/calendar-edit.mjs'
 import {normalizeSyncSettings,validateSyncSettings,dueSyncSources,sourceSyncStale} from '@nextspace/core/sync-policy.mjs'
 import {sourceSelection,checkedResourceEntry} from '@nextspace/nextcloud-client/resource-cache-policy.mjs'
-import {davProjectionWindow,davCheckpointCompatible,davInventoryCompatible} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
+import {davProjectionWindow,davCheckpointCompatible,davInventoryCompatible,reuseTimedDavEvent} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
 import {boardStackLayout,boardStackWindow,boardAnchorAdjustment} from '@nextspace/core/board-window.mjs'
 
 import {emptyViewPreferences,checkedViewPreferences,mergeViewPreferences} from '@nextspace/core/view-preferences.mjs'
@@ -63,12 +71,39 @@ import {isWeekendDateKey,normalizeWeekendMask,setWeekendDay} from '@nextspace/co
 import {workCompletionVisible,normalizeCompletedDays,normalizeCalendarHistoryDays,normalizeCalendarWindow} from '@nextspace/core/history.mjs'
 const output = value => ({output: value})
 const operations = new Map([
+  ['calendar.resize',{fields:['edge','days','minutes'],run:(record,input)=>output(calendarMoveEdit(record,input.days,input.minutes,input.edge))}],
+  ['list.dueGroups',{fields:[],run:state=>{
+    const date=calendarDateContext({now:state.today+'T12:00:00Z',timeZone:state.timeZone})
+    return output(listDueGroups(state.records,date).map(group=>[group.id,group.records.map(record=>record.id)]))
+  }}],
+  ['list.visibleGroups',{fields:[],run:state=>output(visibleListGroups(state.groups,new Set(state.collapsed),state.limit).groups.map(group=>[group.id,group.count,group.records]))}],
+  ['desktop.floatDraft',{fields:[],run:state=>output(normalizeFloatingWindowDraft(state.draft))}],
+  ['desktop.floatConfig',{fields:['fields'],run:(state,input)=>{
+    const config=floatingWindowConfig(state.draft,'fictional-account')
+    return output(Object.fromEntries(input.fields.map(field=>[field,config[field]])))
+  }}],
+  ['desktop.boardRows',{fields:[],run:state=>{
+    const config=floatingWindowConfig({title:'Board',scopeId:'all',page:'board'},'fictional-account')
+    const [view]=projectFloatingWindows(state,[config],{accountKey:config.accountKey,now:'2026-11-23T12:00:00Z'})
+    return output(view.rows.map(row=>({type:row.type,title:row.title,...(row.statusLabel?{status:row.statusLabel}:{})})))
+  }}],
+  ['widget.appearance',{fields:[],run:state=>output(widgetAppearance(state))}],
+  ['inspector.tabs',{fields:[],run:state=>output(inspectorTabs(state.kind))}],
+  ['inspector.canReadComments',{fields:[],run:state=>output(canReadCardComments(state,state.card))}],
+  ['timeline.subtaskParents',{fields:[],run:state=>output(Object.fromEntries(timelineSubtasks(state.groups,state.relations).parentByTask))}],
+  ['identity.repeatDeckRead',{fields:[],run:state=>{
+    const first=projectNativeIdentities(state.workspace,state.records)
+    const [owner,target]=first.records
+    const next=projectNativeIdentities(first.workspace,[{...owner,nativeDependencies:[state.nativeReference]},target])
+    return output({matchesTarget:next.records[0].nativeDependencies[0]===target.id,registered:next.workspace.identities.length})
+  }}],
   ['caldav.normalizeTags',{fields:[],run:state=>output(normalizeCalDavTags(state.tags)??null)}],
   ['deck.descriptionMatches',{fields:[],run:state=>output(deckDescriptionMatches(state.baseDescription,state.current.description))}],
   ['deck.descriptionDraftMatches',{fields:[],run:state=>output(matchesDeckDescriptionDraft(state.baseline,state.current,state.scope))}],
   ['creation.inheritedCalDavTags',{fields:[],run:state=>output(inheritedCalDavTags(state.record))}],
   ['dav.downloadOrder',{fields:['groupSize'],run:(state,input)=>output(roundRobinDavJobs(state.inventories,input.groupSize).map(job=>[job.inventory.id,job.resource]))}],
   ['creation.access',{fields:[],run:state=>output(creationAccess(state))}],
+  ['timeline.windowOverlap',{fields:[],run:state=>output(inTimelineWindow(state.event,state.scope))}],
   ['record.editRetry',{fields:[],run:state=>output(canRetryRecordEdit(state.baseline,state.fresh,state.patches))}],
   ['record.recoverLocalEdit',{fields:[],run:state=>output(recoverLocalEdit(state))}],
   ['identity.nativeCatalog',{fields:['promote'],run:(state,input)=>{const {records,workspace}=(input.promote?promoteNativeIdentities:projectNativeIdentities)(state.workspace,state.records,()=>{throw Error('Portable identities must not allocate a random ID')});return output({ids:records.map(record=>record.id),registered:workspace.identities.map(identity=>identity.id)})}}],
@@ -106,9 +141,15 @@ const operations = new Map([
   ['dependency.groups',{fields:[],run:state=>{const groups=dependencyGroups(state.recordId,state.records,state.relations,state.statusMapping);return output(Object.fromEntries(Object.entries(groups).map(([direction,links])=>[direction,links.map(({id,record,status})=>({id,recordId:record?.id??null,...(status?{status}:{})}))])))}}],
   ['linked.navigation',{fields:[],run:state=>output(linkedNavigation(state))}],
   ['cardTasks.label',{fields:[],run:state=>output(normalizeTaskLabel(state.value))}],
+  ['cardTasks.pendingBatch',{fields:[],run:state=>output([...pendingCardTaskPreviews(state.workspace,state.pendingEdits)])}],
+  ['cardTasks.recoverLink',{fields:[],run:state=>{
+    const {workspace,linked}=completeCardTaskReceipt(state.workspace,state.records,state.cardId,state.entry,state.task)
+    return output({linked,relations:workspace.relations})
+  }}],
   ['cardTasks.options',{fields:[],run:state=>output(taskCreationOptions(state))}],
   ['native.sourceWritable',{fields:[],run:state=>output(canWriteNativeSource(state))}],
   ['dav.inventoryCompatible',{fields:[],run:state=>output(davInventoryCompatible(state.checkpoint,state.calendar,state.selected))}],
+  ['dav.reuseTimedEvent',{fields:[],run:state=>output(reuseTimedDavEvent(state.records,state.window))}],
   ['native.eventEditOperation',{fields:[],run:state=>output(eventEditOperation(state.record,state.collections))}],
   ['native.eventRespondOperation',{fields:[],run:state=>output(eventRespondOperation(state.record,state.collections))}],
   ['event.attendees',{fields:[],run:state=>output(normalizeEventAttendees(state))}],
@@ -145,6 +186,9 @@ const operations = new Map([
   ['organization.membership',{fields:[],run:state=>{const result=organizationMembership(state.workspace,state.records);return output({projects:Object.fromEntries([...result.projects].map(([id,ids])=>[id,[...ids]])),categories:Object.fromEntries([...result.categories].map(([id,ids])=>[id,[...ids]]))})}}],
   ['sync.plannerReady',{fields:[],run:state=>output(plannerSyncReady(state))}],
   ['timeline.spanLabel',{fields:[],run:state=>output(visibleSpanLabel(state))}],
+  ['timeline.revisionChanged',{fields:[],run:state=>output(timelineRevisionChanged(state.baseline,state.observed))}],
+  ['timeline.manualRefreshAvailable',{fields:[],run:state=>output(timelineManualRefreshAvailable(state))}],
+  ['timeline.preserveScroll',{fields:[],run:state=>output(preserveTimelineScroll(state.before,state.after,state.rowHeight,state.scroll))}],
   ['timeline.pointLabel',{fields:[],run:state=>output(timelinePointLabel(state))}],
   ['timeline.collapsedSpans',{fields:['anchor','daysCount'],run:(state,input)=>{const value=collapsedTimelineSpans(state,input.anchor,input.daysCount);return output({spans:value.spans.map(({record,...span})=>({id:record.id,...span})),lanes:value.lanes})}}],
   ['sync.plannerStatus',{fields:[],run:state=>output(plannerSyncStatus(state))}],
@@ -183,6 +227,7 @@ const operations = new Map([
   ['touch.coast', {fields: [], run: state => output(touchCoastStep(state))}],
   ['sync.diagnostic', {fields: ['stage'], run: (state,input) => output(syncDiagnostic(state,input.stage))}],
   ['sync.notice', {fields: [], run: state => output(syncNotice(state))}],
+  ['sync.uploadSummary', {fields: [], run: state => output(pendingUploadSummary(state.edits))}],
   ['sync.noticePresentation', {fields: [], run: state => output(syncNoticePresentation(syncNotice(state)))}],
   ['dav.reserveDownload', {fields: ['resourceBytes'], run: (state,input) => output(davDownloadReservation(state,input.resourceBytes))}],
   ['note.contentUpdate', {fields: ['draft'], run: (state,input) => output(buildNoteContentUpdate(input.draft,state))}],
@@ -190,6 +235,7 @@ const operations = new Map([
   ['view.navigationAvailable',{fields:[],run:state=>output(plannerNavigationAvailable(state))}],
   ['creation.requiresRemote',{fields:[],run:state=>output(creationRequiresRemote(state))}],
   ['creation.pendingManualCardTasks',{fields:[],run:state=>output(pendingManualCardTaskEntries(state.workspace,state.cardId).map(entry=>entry.key))}],
+  ['creation.pendingCardTaskPreviews',{fields:[],run:state=>output([...pendingCardTaskPreviews(state)])}],
   ['theme.normalize', {fields: [], run: state => output(normalizeTheme(state))}],
   ['auth.entry', {fields: [], run: state => output(connectionEntry(state))}],
   ['auth.browserPollRetry', {fields: [], run: state => output(browserPollCanRetry(state))}],

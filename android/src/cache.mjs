@@ -3,10 +3,11 @@ import {jsonValue} from '@nextspace/core/planner-schema.mjs'
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 const encoder = new TextEncoder()
 const failure = (message, code = 'CACHE_UNREADABLE') => Object.assign(new Error(message), {code})
-const safeReadCode = code => code === 'CACHE_TOO_LARGE' ? 'CACHE_LIMIT' : ['CACHE_FORMAT', 'CACHE_LIMIT', 'TIMEOUT', 'CANCELLED', 'SECURITY', 'UNAVAILABLE'].includes(code) ? code : undefined
+const safeReadCode = code => code === 'CACHE_TOO_LARGE' ? 'CACHE_LIMIT' : ['CACHE_FORMAT', 'CACHE_LIMIT', 'TIMEOUT', 'CANCELLED', 'SECURITY', 'UNAVAILABLE', 'CACHE_WRITE'].includes(code) ? code : undefined
 const readFailure = (slots, message) => {
   const codes = [...new Set(slots.map(slot => slot.readCode).filter(Boolean))]
-  return failure(message, codes.length === 1 ? codes[0] : 'CACHE_UNREADABLE')
+  const unknownDamage = slots.some(slot => slot.kind === 'invalid' && !slot.readCode)
+  return failure(message, !unknownDamage && codes.length === 1 ? codes[0] : 'CACHE_UNREADABLE')
 }
 const checkedKey = key => {
   if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) throw failure('Invalid account cache key.', 'CACHE_KEY')
@@ -54,7 +55,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       return {slot, kind: 'valid', generation: envelope.generation, value: envelope.value}
     } catch (error) { return {slot, kind: 'invalid', readCode: safeReadCode(error?.code)} }
   }
-  const current = async (key, validate, hydrate = true) => {
+  const current = async (key, validate, hydrate = true, keepRaw = false) => {
     const before = await revisions(key)
     const known = validatedRevisions.get(key)
     if (!hydrate && known && known.validate === validate && sameRevisions(before, known.revisions)) return known.previous
@@ -70,6 +71,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       let checked = false
       if (latest.kind === 'valid' && latest.generation === order[0].generation) {
         try {
+          if(keepRaw)latest.raw=latest.value
           if (validate && latest.value !== null) {
             if (validate.check) {validate.check(latest.value); if (hydrate) latest.value = typeof validate.hydrate === 'function' ? validate.hydrate(latest.value) : validate(latest.value)}
             else latest.value = validate(latest.value)
@@ -93,6 +95,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
     const valid = []
     for (const entry of candidates) {
       try {
+        if(keepRaw)entry.raw=entry.value
         if (validate && entry.value !== null) {
           if (typeof validate.check === 'function') {
             validate.check(entry.value)
@@ -116,17 +119,19 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
   }
   return {
     validatedLoads: true,
-    load: async (key, validate) => queued(key, async () => {
+    segmentedWrites:files.revisionWrites===true,
+    load: async (key, validate, {receipt=false}={}) => queued(key, async () => {
       if (validate) validators.set(key, validate)
-      const entry = await current(key, validators.get(key))
+      const entry = await current(key, validators.get(key),true,receipt)
       adoptedGenerations.set(key,entry?.generation ?? 0)
-      return entry?.value ?? null
+      const value=entry?.value??null
+      return receipt ? {value,raw:entry?.raw,revision:entry && validatedRevisions.get(key)?.revisions?.[entry.slot]?.revision} : value
     }),
-    loadChanged: async key => queued(key, async () => {
+    loadChanged: async (key,{receipt=false}={}) => queued(key, async () => {
       const known = validatedRevisions.get(key), before = await revisions(key)
       const adopted = adoptedGenerations.get(key)
       if (known && adopted === (known.previous?.generation ?? 0) && sameRevisions(before, known.revisions)) return {changed:false}
-      const loaded = await current(key, validators.get(key))
+      const loaded = await current(key, validators.get(key),true,receipt)
       if (adopted && loaded && loaded.generation <= adopted) return {changed:false}
       const checked = validatedRevisions.get(key)
       // Validation is not adoption: reconciliation/account guards may still
@@ -135,14 +140,14 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       // a newer read, save, removal, or unconfirmed offer for this account.
       const pending = known ? {...known} : {validate:validators.get(key),revisions:null,previous:null}
       validatedRevisions.set(key,pending)
-      return {changed:true,value:loaded?.value ?? null,...(checked ? {confirm:()=>{
+      return {changed:true,value:loaded?.value ?? null,...(receipt&&checked?.revisions&&loaded ? {raw:loaded.raw,revision:checked.revisions[loaded.slot].revision} : {}),...(checked ? {confirm:()=>{
         if (validatedRevisions.get(key) !== pending) return false
         validatedRevisions.set(key,checked)
         adoptedGenerations.set(key,loaded?.generation ?? 0)
         return true
       }} : {})}
     }),
-    save: async (key, value, {isCurrent = () => true, requireAdopted = false} = {}) => queued(key, async () => {
+    save: async (key, value, {isCurrent = () => true, requireAdopted = false, writeParts} = {}) => queued(key, async () => {
       const currentWrite = () => {if (!isCurrent()) throw failure('The cache write was cancelled.', 'CANCELLED')}
       currentWrite()
       const validate = validators.get(key)
@@ -156,17 +161,20 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       try {
         jsonValue(value, 0, 24, 4 * 1024 * 1024)
         if (validate && value !== null) (validate.check || validate)(value)
-        text = JSON.stringify({version: 1, generation, value})
+        if (!writeParts) text = JSON.stringify({version: 1, generation, value})
       }
       catch { throw failure('The account cache cannot be encoded as JSON.', 'CACHE_FORMAT') }
       if (value === undefined) throw failure('The account cache value is missing.', 'CACHE_FORMAT')
-      if (encoder.encode(text).length > maxBytes) throw failure('The account cache exceeds the device size limit.', 'CACHE_LIMIT')
+      if (!writeParts && encoder.encode(text).length > maxBytes) throw failure('The account cache exceeds the device size limit.', 'CACHE_LIMIT')
       currentWrite()
       const target = pathFor(key, previous ? 1 - previous.slot : 0)
       let writtenRevision
       try {
         if (files.revisionWrites && !known?.revisions) throw failure('Saved cache changed before writing.', 'CANCELLED')
-        writtenRevision = await files.write(target, text, files.revisionWrites ? {slots: known.revisions.map(entry=>entry.revision)} : undefined)
+        const slots=known?.revisions?.map(entry=>entry.revision)
+        writtenRevision = writeParts
+          ? await writeParts({slot:previous ? 1-previous.slot : 0,generation,slots,isCurrent})
+          : await files.write(target,text,files.revisionWrites?{slots}:undefined)
         currentWrite()
         const after = await revisions(key), targetSlot = previous ? 1 - previous.slot : 0
         if (known?.revisions && after && after[1-targetSlot].size === known.revisions[1-targetSlot].size && after[1-targetSlot].revision === known.revisions[1-targetSlot].revision) {

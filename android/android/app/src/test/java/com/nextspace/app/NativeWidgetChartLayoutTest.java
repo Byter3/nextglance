@@ -12,11 +12,13 @@ public class NativeWidgetChartLayoutTest {
     @Test public void variantsUseAtMostFourDistinctValidLauncherSizes(){var sizes=NativeWidgetChartLayout.sizes(List.of(new NativeWidgetChartLayout.Size(280,300),new NativeWidgetChartLayout.Size(280,300),new NativeWidgetChartLayout.Size(140,180),new NativeWidgetChartLayout.Size(700,400),new NativeWidgetChartLayout.Size(600,600),new NativeWidgetChartLayout.Size(900,700),new NativeWidgetChartLayout.Size(-1,20)),new NativeWidgetChartLayout.Size(180,210));assertEquals(4,sizes.size());assertEquals(new NativeWidgetChartLayout.Size(140,180),sizes.get(0));}
     @Test public void legacyUsesPortraitAndLandscapeBoundsCorrectly(){assertEquals(new NativeWidgetChartLayout.Size(280,600),NativeWidgetChartLayout.legacySize(false,280,180,700,600));assertEquals(new NativeWidgetChartLayout.Size(700,180),NativeWidgetChartLayout.legacySize(true,280,180,700,600));}
     @Test public void narrowGridHeaderRetainsThreeFullSizedControls(){assertEquals(132,NativeWidgetChartLayout.contentWidth(140));assertTrue(NativeWidgetChartLayout.contentWidth(140)>=3*44);assertEquals(260,NativeWidgetChartLayout.contentWidth(280));}
-    @Test public void phoneWeekShowsScrollableRowsWithAChartOptionWhenTheAxisFits(){
+    @Test public void phoneWeekKeepsChosenChartOnLaunchersWithOrWithoutSizeVariants(){
         var phone=NativeWidgetChartLayout.grid(week(),339,300,false);
         var automatic=NativeWidgetChartLayout.gridPresentation(phone,1,true,false,NativeWidgetChartLayout.GridChoice.AUTOMATIC);
         assertTrue(automatic.switchable());
-        assertFalse(automatic.chart());
+        assertTrue(automatic.chart());
+        assertTrue(NativeWidgetChartLayout.gridPresentation(phone,1,false,false,NativeWidgetChartLayout.GridChoice.AUTOMATIC).chart());
+        assertFalse(NativeWidgetChartLayout.gridPresentation(phone,1,true,false,NativeWidgetChartLayout.GridChoice.ROWS).chart());
         assertTrue(NativeWidgetChartLayout.gridPresentation(phone,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).chart());
     }
     @Test public void wideOverviewDefaultsToChartButKeepsItsScrollableAlternate(){
@@ -27,13 +29,13 @@ public class NativeWidgetChartLayoutTest {
         assertFalse(NativeWidgetChartLayout.gridPresentation(tablet,1,true,true,NativeWidgetChartLayout.GridChoice.ROWS).chart());
         assertFalse(NativeWidgetChartLayout.gridPresentation(tablet,1,false,true,NativeWidgetChartLayout.GridChoice.AUTOMATIC).chart());
     }
-    @Test public void chartChoiceFallsBackToRowsAfterResizeOrIncreasedTextScale(){
+    @Test public void chartSurvivesUsableResizesAndTextScales(){
         var narrow=NativeWidgetChartLayout.grid(week(),175,115,false);
-        assertFalse(NativeWidgetChartLayout.gridPresentation(narrow,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).chart());
+        assertTrue(NativeWidgetChartLayout.gridPresentation(narrow,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).chart());
         var shortGrid=NativeWidgetChartLayout.grid(week(),550,75,false);
         assertFalse(NativeWidgetChartLayout.gridPresentation(shortGrid,1,true,false,NativeWidgetChartLayout.GridChoice.CHART).switchable());
         var largeText=NativeWidgetChartLayout.grid(week(),339,300,false,1.6f);
-        assertFalse(NativeWidgetChartLayout.gridPresentation(largeText,1.6f,true,false,NativeWidgetChartLayout.GridChoice.CHART).switchable());
+        assertTrue(NativeWidgetChartLayout.gridPresentation(largeText,1.6f,true,false,NativeWidgetChartLayout.GridChoice.CHART).switchable());
     }
     @Test public void chartUsesAllContentAtEverySupportedSizeAndKeepsBothOverviewPanes(){
         for(int height:List.of(180,219,220,239,240,299,300,399,400,700)){
@@ -60,16 +62,27 @@ public class NativeWidgetChartLayoutTest {
     @Test public void denseAndShortEventsNeverReceiveAmbiguousEnlargedTargets(){JsonObject source=grid();JsonObject shortEvent=source.getAsJsonArray("timed").get(0).getAsJsonObject();shortEvent.addProperty("endMinute",550);var shortGrid=NativeWidgetChartLayout.grid(source,140,100,false);assertTrue(shortGrid.marks().get(0).rect().height()<44);assertTrue(NativeWidgetChartLayout.actionable(shortGrid).isEmpty());JsonObject second=shortEvent.deepCopy();second.addProperty("recordId","event-b");source.getAsJsonArray("timed").add(second);shortEvent.addProperty("endMinute",800);second.addProperty("endMinute",800);assertTrue(NativeWidgetChartLayout.actionable(NativeWidgetChartLayout.grid(source,360,500,false)).isEmpty());}
     @Test public void suppliedOverlapLanesAreRespectedWithoutNativeRepacking(){JsonObject source=grid();JsonObject first=source.getAsJsonArray("timed").get(0).getAsJsonObject();first.addProperty("laneCount",2);JsonObject second=first.deepCopy();second.addProperty("recordId","event-b");second.addProperty("lane",1);source.getAsJsonArray("timed").add(second);var marks=NativeWidgetChartLayout.grid(source,700,500,false).marks();assertEquals(2,marks.size());assertFalse(marks.get(0).rect().intersects(marks.get(1).rect()));assertEquals(marks.get(0).rect().width(),marks.get(1).rect().width(),.001);}
     @Test public void denseProjectedLanesAreNeverClampedOrRepacked(){JsonObject source=grid();JsonObject item=source.getAsJsonArray("timed").get(0).getAsJsonObject();item.addProperty("laneCount",220);item.addProperty("lane",219);var chart=NativeWidgetChartLayout.grid(source,360,400,false);assertEquals(1,chart.marks().size());var rect=chart.marks().get(0).rect();assertTrue(rect.width()<1);assertTrue(rect.x()>chart.days().get(0).rect().x()+chart.days().get(0).rect().width()*.99);assertTrue(rect.x()+rect.width()<=chart.days().get(1).rect().x());assertTrue(NativeWidgetChartLayout.actionable(chart).isEmpty());}
-    @Test public void allDayUsesExclusiveEndAndOverflowRemainsExplicit(){JsonObject source=grid();source.addProperty("allDayLanes",3);source.add("allDay",JsonParser.parseString("[{\"recordId\":\"all-day\",\"startDay\":0,\"endDay\":1,\"lane\":0},{\"recordId\":\"overflow\",\"startDay\":0,\"endDay\":2,\"lane\":2}]"));var chart=NativeWidgetChartLayout.grid(source,360,400,false);assertEquals(1,chart.hiddenAllDay());assertEquals(chart.days().get(0).rect().width()-2,chart.marks().get(0).rect().width(),.001);assertEquals(2,NativeWidgetChartLayout.grid(source,360,400,true).hiddenAllDay());}
-    @Test public void compactCalendarRetainsTheFirstAllDayLaneWithoutCrowdingTimedEvents(){
+    @Test public void tallCalendarHasNamedMultidayLanesWithExplicitOverflow(){
+        JsonObject source=grid();source.addProperty("allDayLanes",4);
+        source.add("allDay",JsonParser.parseString("[{\"recordId\":\"all-day\",\"title\":\"Preparation\",\"startDay\":0,\"endDay\":1,\"lane\":0},{\"recordId\":\"trip\",\"title\":\"Field visit\",\"startDay\":0,\"endDay\":2,\"lane\":2},{\"recordId\":\"overflow\",\"startDay\":0,\"endDay\":2,\"lane\":3}]"));
+        var chart=NativeWidgetChartLayout.grid(source,360,400,false);
+        assertEquals(1,chart.hiddenAllDay());
+        assertEquals(chart.days().get(0).rect().width()-2,chart.marks().get(0).rect().width(),.001);
+        assertEquals("Field visit",chart.marks().get(1).title());
+        assertTrue(chart.marks().get(1).rect().height()>=44);
+        assertFalse(NativeWidgetChartLayout.labelsReachable(new JsonObject(),chart,0,1,false,(name,rect)->true,(name,width)->true));
+        assertEquals(3,NativeWidgetChartLayout.grid(source,360,400,true).hiddenAllDay());
+    }
+    @Test public void shortCalendarOffersNamedRowsWhenAllDayTitlesCannotFitAlongsideTimedEvents(){
         JsonObject source=grid();source.addProperty("allDayLanes",2);
         source.add("allDay",JsonParser.parseString("[{\"recordId\":\"day-one\",\"startDay\":0,\"endDay\":1,\"lane\":0},{\"recordId\":\"day-two\",\"startDay\":0,\"endDay\":1,\"lane\":1}]"));
         var layout=NativeWidgetChartLayout.grid(source,260,105,false);
-        assertEquals(List.of("day-one","event-a"),layout.marks().stream().map(NativeWidgetChartLayout.Mark::recordId).toList());
-        assertEquals(1,layout.hiddenAllDay());assertTrue(layout.marks().get(1).rect().y()>=layout.timedTop());
+        assertEquals(List.of("event-a"),layout.marks().stream().map(NativeWidgetChartLayout.Mark::recordId).toList());
+        assertEquals(2,layout.hiddenAllDay());assertTrue(layout.marks().get(0).rect().y()>=layout.timedTop());
+        assertFalse(NativeWidgetChartLayout.labelsReachable(new JsonObject(),layout,0,1,false,(name,rect)->true,(name,width)->true));
     }
     @Test public void overviewCarriesProjectedHeadingAncestryWithoutChangingMembership(){JsonObject snapshot=json("{\"overviewRangeIds\":[\"one\"],\"rows\":[{\"type\":\"heading\",\"title\":\"Studio\",\"depth\":0},{\"type\":\"heading\",\"title\":\"Launch\",\"depth\":1},{\"type\":\"item\",\"recordId\":\"one\"},{\"type\":\"item\",\"recordId\":\"two\"}]}");var rows=NativeWidgetChartLayout.overviewRows(snapshot);assertEquals(1,rows.size());assertEquals("Studio / Launch",rows.get(0).get("presentationGroup").getAsString());assertFalse(snapshot.toString().contains("presentationGroup"));}
-    @Test public void settingsKeepExplicitLegacyChoicesAndOfferTheRequestedModes(){var calendar=NativeWidgetPresentation.calendarChoices("calendar","agenda");assertEquals(List.of("agenda","day","week","month"),calendar.ids());assertEquals(List.of("Agenda","Today","Week","Month"),calendar.labels());assertEquals(List.of("day","agenda"),NativeWidgetPresentation.calendarChoices("overview","agenda").ids());assertEquals(List.of("day","month"),NativeWidgetPresentation.calendarChoices("overview","month").ids());assertEquals(List.of("day","week"),NativeWidgetPresentation.calendarChoices("overview","week").ids());}
+    @Test public void settingsKeepExplicitLegacyChoicesAndOfferTheRequestedModes(){var calendar=NativeWidgetPresentation.calendarChoices("calendar","agenda");assertEquals(List.of("agenda","day","week","month"),calendar.ids());assertEquals(List.of("Agenda","Day","Week","Month"),calendar.labels());assertEquals(List.of("day","agenda"),NativeWidgetPresentation.calendarChoices("overview","agenda").ids());assertEquals(List.of("day","month"),NativeWidgetPresentation.calendarChoices("overview","month").ids());assertEquals(List.of("day","week"),NativeWidgetPresentation.calendarChoices("overview","week").ids());}
     @Test public void responsiveVariantsKeepSmallLargeAndOrientationExtremes(){
         var small=new NativeWidgetChartLayout.Size(140,180);var large=new NativeWidgetChartLayout.Size(900,900);var tall=new NativeWidgetChartLayout.Size(140,700);var wide=new NativeWidgetChartLayout.Size(900,180);
         var variants=NativeWidgetChartLayout.sizes(List.of(small,new NativeWidgetChartLayout.Size(280,300),new NativeWidgetChartLayout.Size(400,400),large,tall,wide),small);

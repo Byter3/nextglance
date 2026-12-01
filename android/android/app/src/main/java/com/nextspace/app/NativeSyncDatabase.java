@@ -31,7 +31,7 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     }
 
     NativeSyncDatabase(Context context, File databaseFile) {
-        super(context, databaseFile.getAbsolutePath(), null, 1, database -> {
+        super(context, databaseFile.getAbsolutePath(), null, 5, database -> {
             // Preserve a damaged local queue for investigation. SQLite reports the failure.
         });
         setWriteAheadLoggingEnabled(true);
@@ -49,10 +49,73 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
         database.execSQL("CREATE TABLE outgoing_part (sequence INTEGER NOT NULL REFERENCES outgoing(sequence) ON DELETE CASCADE, kind TEXT NOT NULL, offset INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY(sequence, kind, offset))");
         database.execSQL("CREATE INDEX outgoing_due ON outgoing(account, status, retry_at, sequence)");
         database.execSQL("CREATE INDEX outgoing_target ON outgoing(account, target, sequence)");
+        NativeSourceViewStore.createSchema(database);
+        createDavProjectionTable(database);
+        NativeSourceArchiveStore.createSchema(database);
+        NativeIndexHeaderParts.createSchema(database);
     }
 
     @Override public void onUpgrade(SQLiteDatabase database, int oldVersion, int newVersion) {
-        throw new IllegalStateException("Unsupported local database version.");
+        if (newVersion != 5 || oldVersion < 1 || oldVersion > 4) throw new IllegalStateException("Unsupported local database version.");
+        if (oldVersion == 1) NativeSourceViewStore.createSchema(database);
+        else if (oldVersion == 2) NativeSourceViewStore.addRowKeys(database);
+        if (oldVersion < 4) {
+            createDavProjectionTable(database);
+            NativeSourceArchiveStore.createSchema(database);
+        }
+        NativeIndexHeaderParts.createSchema(database);
+    }
+
+    private static void createDavProjectionTable(SQLiteDatabase database) {
+        database.execSQL("CREATE TABLE dav_projection (account TEXT PRIMARY KEY, local_stamp TEXT NOT NULL, discovery_stamp TEXT NOT NULL)");
+    }
+
+    record DavProjection(String localStamp, String discoveryStamp) {}
+
+    JsonArray segmentedSourceSlots(String account) {
+        JsonArray slots=new JsonArray();
+        for(int slot=0;slot<2;slot++)slots.add(NativeSourceArchiveStore.hasParts(getReadableDatabase(),"cache/"+account+"."+slot+".json"));
+        return slots;
+    }
+
+    /** Publish the source fragments, dependent slots and optional receipt together.
+     * The previous generation remains intact if the worker is interrupted. */
+    void commitReadStore(String account, JsonObject patch, java.util.Map<String,String> expected,
+                         NativeCacheFile.Guard guard, NativeReadGeneration.Commit slots) throws Exception {
+        transaction(database->{
+            guard.check();
+            if(patch!=null){
+                int slot=patch.get("slot").getAsInt();
+                if(slot!=0&&slot!=1)throw invalidSlot();
+                JsonArray revisions=new JsonArray();
+                for(int index=0;index<2;index++)revisions.add(expected.get("cache/"+account+"."+index+".json"));
+                var store=new NativeSourceArchiveStore(database,account,guard);
+                var begin=new JsonObject();begin.addProperty("slot",slot);begin.add("slots",revisions);
+                var stage=store.execute("archiveBegin",begin);
+                var append=new JsonObject();append.add("token",stage.get("token"));append.addProperty("after",0);append.add("parts",patch.getAsJsonArray("parts"));
+                var result=store.execute("archiveAppend",append);
+                var commit=new JsonObject();commit.add("token",stage.get("token"));commit.add("parts",result.get("parts"));
+                store.execute("archiveCommit",commit);
+            }
+            slots.run();
+            guard.check();
+            return null;
+        });
+    }
+
+    DavProjection readDavProjection(String account) {
+        try (Cursor cursor = getReadableDatabase().query("dav_projection", new String[]{"local_stamp", "discovery_stamp"},
+                "account=?", new String[]{account}, null, null, null)) {
+            return cursor.moveToFirst() ? new DavProjection(cursor.getString(0), cursor.getString(1)) : null;
+        }
+    }
+
+    void saveDavProjection(String account, DavProjection verified) {
+        ContentValues values = new ContentValues();
+        values.put("account", account);
+        values.put("local_stamp", verified.localStamp());
+        values.put("discovery_stamp", verified.discoveryStamp());
+        getWritableDatabase().replaceOrThrow("dav_projection", null, values);
     }
 
     @Override public NativeCacheFile.Header header(String path) {
@@ -67,6 +130,9 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             if (header.size() == null || header.size() != expected || !header.revision().equals(revision)) throw invalidSlot();
             return new byte[0];
         }
+        SQLiteDatabase readable=getReadableDatabase();
+        if(NativeSourceArchiveStore.hasParts(readable,path))
+            return NativeSourceArchiveStore.read(readable,path,offset,length,expected,revision);
         long first = offset / NativeCacheFile.CHUNK * NativeCacheFile.CHUNK;
         long last = (offset + length - 1L) / NativeCacheFile.CHUNK * NativeCacheFile.CHUNK;
         String query = "SELECT chunk.offset, chunk.bytes FROM cache_chunk chunk JOIN cache_slot slot ON slot.path=chunk.path WHERE chunk.path=? AND slot.size=? AND slot.revision=? AND chunk.offset BETWEEN ? AND ? ORDER BY chunk.offset";
@@ -90,22 +156,30 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     @Override public void write(String path, File stage, long length, NativeCacheFile.Guard guard) throws Exception {
         transaction(database -> {
             guard.check();
-            database.delete("cache_slot", "path=?", new String[]{path});
+            NativeSourceArchiveStore.discardPath(database,path);
             ContentValues header = new ContentValues();
-            header.put("path", path);
             header.put("size", length);
             header.put("revision", UUID.randomUUID().toString());
-            database.insertOrThrow("cache_slot", null, header);
-            try (RandomAccessFile input = new RandomAccessFile(stage, "r")) {
+            if (database.update("cache_slot", header, "path=?", new String[]{path}) == 0) {
+                header.put("path", path);
+                database.insertOrThrow("cache_slot", null, header);
+            }
+            database.delete("cache_chunk", "path=? AND (offset>=? OR offset<0 OR offset % ? != 0)",
+                    new String[]{path, Long.toString(length), Integer.toString(NativeCacheFile.CHUNK)});
+            // Both slots remain complete. SQLite leaves byte-identical pages in
+            // place, including when a small edit changes only one archive block.
+            String writeChanged = "INSERT OR REPLACE INTO cache_chunk(path,offset,bytes) " +
+                    "SELECT ?1,?2,?3 WHERE NOT EXISTS(SELECT 1 FROM cache_chunk WHERE path=?1 AND offset=?2 AND bytes=?3)";
+            try (RandomAccessFile input = new RandomAccessFile(stage, "r");
+                 var chunk = database.compileStatement(writeChanged)) {
+                chunk.bindString(1, path);
                 for (long offset = 0; offset < length; offset += NativeCacheFile.CHUNK) {
                     guard.check();
                     byte[] bytes = new byte[(int) Math.min(NativeCacheFile.CHUNK, length - offset)];
                     input.readFully(bytes);
-                    ContentValues chunk = new ContentValues();
-                    chunk.put("path", path);
-                    chunk.put("offset", offset);
-                    chunk.put("bytes", bytes);
-                    database.insertOrThrow("cache_chunk", null, chunk);
+                    chunk.bindLong(2, offset);
+                    chunk.bindBlob(3, bytes);
+                    chunk.execute();
                 }
             }
             guard.check();
@@ -113,36 +187,157 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
         });
     }
 
-    @Override public void remove(String path) {
-        getWritableDatabase().delete("cache_slot", "path=?", new String[]{path});
+    @Override public void remove(String path) throws Exception {
+        transaction(database -> {
+            NativeSourceArchiveStore.discardPath(database,path);
+            database.delete("cache_slot", "path=?", new String[]{path});
+            return null;
+        });
     }
 
     /** Persist the intended change and its optimistic projection as one entry. */
     JsonObject enqueue(String account, JsonObject entry) throws Exception {
         requireAccount(account);
+        return transaction(database -> enqueue(database, account, entry));
+    }
+
+    JsonArray enqueueChecklist(String account, JsonArray entries, NativeResourceCache.Guard guard) throws Exception {
+        requireAccount(account);
+        if (entries == null || entries.isEmpty() || entries.size() > 200) throw invalidEntry();
+        return transaction(database -> {
+            JsonArray results = new JsonArray();
+            var group = new JsonArray();
+            for (var element : entries) {
+                var entry = element.getAsJsonObject();
+                var saved = enqueue(database, account, entry);
+                results.add(saved);
+                if (saved.get("attempts").getAsInt() != 0 || !"pending".equals(saved.get("status").getAsString())) continue;
+                group.add(field(entry, "id"));
+                if (group.size() == 8) {
+                    storeChecklistGroup(database, account, group);
+                    group = new JsonArray();
+                }
+            }
+            if (group.size() > 1) storeChecklistGroup(database, account, group);
+            guard.check();
+            return results;
+        });
+    }
+
+    private static void storeChecklistGroup(SQLiteDatabase database, String account, JsonArray ids) throws Exception {
+        try (var cursor = database.rawQuery("SELECT sequence FROM outgoing WHERE account=? AND id=?",
+                new String[]{account, ids.get(0).getAsString()})) {
+            if (!cursor.moveToFirst()) throw staleClaim();
+            long leader = cursor.getLong(0);
+            var batch = new JsonObject();
+            batch.add("ids", ids);
+            database.delete("outgoing_part", "sequence=? AND kind='checklist-batch'", new String[]{Long.toString(leader)});
+            writeParts(database, leader, "checklist-batch", checkedPayload(batch));
+        }
+    }
+
+    private JsonObject enqueue(SQLiteDatabase database, String account, JsonObject entry) throws Exception {
         String id = validId(field(entry, "id"));
         String target = field(entry, "targetKey");
         if (target.length() > 512) throw invalidEntry();
         byte[] payload = checkedPayload(entry);
+        JsonObject previous = find(database, account, id);
+        if (previous != null) {
+            var saved = previous.getAsJsonObject("entry");
+            if (!entry.equals(saved) && !sameChecklistRequest(entry, saved)) throw invalidEntry();
+            return previous;
+        }
+        try (Cursor cursor = database.rawQuery("SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM outgoing WHERE account=?", new String[]{account})) {
+            int capacity = entry.has("checklist") ? Math.max(MAX_PENDING_ENTRIES, 200) : MAX_PENDING_ENTRIES;
+            if (!cursor.moveToFirst() || cursor.getLong(0) >= capacity || cursor.getLong(1) + payload.length > MAX_INTENT_BYTES)
+                throw failure("LIMIT", "Too many edits are waiting to sync. Review or sync saved edits before adding more.");
+        }
+        ContentValues values = new ContentValues();
+        values.put("account", account);
+        values.put("id", id);
+        values.put("target", target);
+        values.put("entry_bytes", payload.length);
+        values.put("status", "pending");
+        long sequence = database.insertOrThrow("outgoing", null, values);
+        writeParts(database, sequence, "entry", payload);
+        return find(database, account, id);
+    }
+
+    private static boolean sameChecklistRequest(JsonObject fresh, JsonObject saved) {
+        // The collection title, colour and optimistic projection can differ after a refresh.
+        // Admission has already verified the account, exact native parent and destination.
+        if (!fresh.has("checklist") || !saved.has("checklist")) return false;
+        var a = fresh.getAsJsonObject("checklist");
+        var b = saved.getAsJsonObject("checklist");
+        return fresh.get("href").equals(saved.get("href")) && fresh.get("input").equals(saved.get("input"))
+                && fresh.get("targetKey").equals(saved.get("targetKey")) && a.get("entry").equals(b.get("entry"))
+                && a.get("card").getAsJsonObject().get("remote").equals(b.get("card").getAsJsonObject().get("remote"))
+                && a.get("card").getAsJsonObject().getAsJsonObject("identity").get("key")
+                    .equals(b.get("card").getAsJsonObject().getAsJsonObject("identity").get("key"))
+                && java.util.Objects.equals(a.get("generation"), b.get("generation"));
+    }
+
+    /** Claim only extant, eligible siblings from the recorded selection. A discarded
+     * row never contributes a reservation, and a claimed row cannot be discarded. */
+    JsonArray claimChecklistSiblings(String account, String id, String drainer, long now) throws Exception {
         return transaction(database -> {
-            JsonObject previous = find(database, account, id);
-            if (previous != null) {
-                if (!entry.equals(previous.getAsJsonObject("entry"))) throw invalidEntry();
-                return previous;
+            JsonArray result = new JsonArray();
+            String sql = "SELECT q.sequence, SUM(length(p.bytes)) FROM outgoing q JOIN outgoing_part p USING(sequence) WHERE q.account=? AND q.id=? AND q.drainer=? AND q.status='sending' AND p.kind='checklist-batch' GROUP BY q.sequence";
+            JsonObject batch;
+            try (var cursor = database.rawQuery(sql, new String[]{account, id, drainer})) {
+                if (!cursor.moveToFirst()) return result;
+                batch = readParts(database, cursor.getLong(0), "checklist-batch", cursor.getInt(1));
             }
-            try (Cursor cursor = database.rawQuery("SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM outgoing WHERE account=?", new String[]{account})) {
-                if (!cursor.moveToFirst() || cursor.getLong(0) >= MAX_PENDING_ENTRIES || cursor.getLong(1) + payload.length > MAX_INTENT_BYTES)
-                    throw failure("LIMIT", "Too many edits are waiting to sync. Review or sync saved edits before adding more.");
+            String claim = "UPDATE outgoing SET status='sending', drainer=?, attempts=attempts+1 "
+                    + "WHERE account=? AND id=? AND status='pending' AND retry_at<=? "
+                    + "AND NOT EXISTS (SELECT 1 FROM outgoing earlier WHERE earlier.account=outgoing.account "
+                    + "AND earlier.target=outgoing.target AND earlier.sequence<outgoing.sequence AND earlier.status<>'confirmed')";
+            try (var update = database.compileStatement(claim)) {
+                for (var hint : batch.getAsJsonArray("ids")) {
+                    String sibling = hint.getAsString();
+                    if (id.equals(sibling)) continue;
+                    update.bindString(1, drainer);
+                    update.bindString(2, account);
+                    update.bindString(3, sibling);
+                    update.bindLong(4, now);
+                    if (update.executeUpdateDelete() == 1) result.add(find(database, account, sibling));
+                }
             }
-            ContentValues values = new ContentValues();
-            values.put("account", account);
-            values.put("id", id);
-            values.put("target", target);
-            values.put("entry_bytes", payload.length);
-            values.put("status", "pending");
-            long sequence = database.insertOrThrow("outgoing", null, values);
-            writeParts(database, sequence, "entry", payload);
-            return find(database, account, id);
+            return result;
+        });
+    }
+
+    JsonObject checklistStage(String account, String id, String drainer) throws Exception {
+        try (Cursor cursor = getReadableDatabase().rawQuery("SELECT p.bytes FROM outgoing q JOIN outgoing_part p USING(sequence) WHERE q.account=? AND q.id=? AND q.drainer=? AND q.status='sending' AND p.kind='checklist' AND p.offset=0", new String[]{account,id,drainer})) {
+            return cursor.moveToFirst() ? JsonParser.parseString(new String(cursor.getBlob(0), StandardCharsets.UTF_8)).getAsJsonObject() : null;
+        }
+    }
+
+    void saveChecklistStage(String account, String id, String drainer, JsonObject stage) throws Exception {
+        String generation=field(stage,"generation"), phase=field(stage,"phase");
+        var phases = java.util.List.of("reserved", "created", "publishing");
+        if (!generation.matches("data-[a-f0-9-]{36}") || !phases.contains(phase)) throw invalidEntry();
+        if ("publishing".equals(phase)) {
+            String graphVersion = field(stage, "graphVersion");
+            if (stage.size()!=3 || graphVersion.length()>2048 || !graphVersion.matches("\"[^\"\r\n]+\"")) throw invalidEntry();
+        } else if (stage.size()!=2) throw invalidEntry();
+        transaction(database -> {
+            long sequence;
+            try (Cursor cursor=database.rawQuery("SELECT sequence FROM outgoing WHERE account=? AND id=? AND drainer=? AND status='sending'",new String[]{account,id,drainer})) {
+                if (!cursor.moveToFirst()) throw staleClaim();
+                sequence=cursor.getLong(0);
+            }
+            var previous=checklistStage(account,id,drainer);
+            if (previous == null) {
+                if (!"reserved".equals(phase)) throw invalidEntry();
+            } else {
+                String before = field(previous, "phase");
+                if (!generation.equals(field(previous,"generation")) || phases.indexOf(phase)<phases.indexOf(before)
+                        || "publishing".equals(before) && !previous.equals(stage)) throw invalidEntry();
+            }
+            database.delete("outgoing_part","sequence=? AND kind='checklist'",new String[]{Long.toString(sequence)});
+            writeParts(database,sequence,"checklist",checkedPayload(stage));
+            return null;
         });
     }
 
@@ -190,6 +385,20 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
                 for (int field = 0; field < fields.length; field++) fingerprint.append('\0').append(cursor.getString(field));
         }
         return NativeLoginFlow.digest(fingerprint.toString());
+    }
+
+    boolean needsChecklistReconciliation(String account) throws Exception {
+        requireAccount(account);
+        String sql = "SELECT p.bytes FROM outgoing q JOIN outgoing_part p USING(sequence) "
+                + "WHERE q.account=? AND q.status IN ('pending','sending') AND q.outcome_bytes BETWEEN 1 AND 200 "
+                + "AND p.kind='outcome' AND p.offset=0";
+        try (var cursor = getReadableDatabase().rawQuery(sql, new String[]{account})) {
+            while (cursor.moveToNext()) {
+                var saved = JsonParser.parseString(new String(cursor.getBlob(0), StandardCharsets.UTF_8)).getAsJsonObject();
+                if (saved.has("code") && "PLANNER_RECONCILE".equals(saved.get("code").getAsString())) return true;
+            }
+            return false;
+        }
     }
 
     boolean hasReadyWork(String account) throws Exception {

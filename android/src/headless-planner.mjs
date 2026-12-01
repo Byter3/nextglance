@@ -1,3 +1,4 @@
+import {plannerDocumentCache} from './planner-document-cache.mjs'
 import {NextcloudClient} from '@nextspace/nextcloud-client'
 import {portableRuntime, sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {createSlotCache} from './cache.mjs'
@@ -13,10 +14,10 @@ const codeOf = error => typeof error?.code === 'string' && /^[A-Z_]{1,64}$/.test
 
 /** The sandbox owns protocol decisions. The host owns validated, durable effects. */
 export function createHeadlessPlannerExchange(input) {
-  return createHeadlessExchange(input, runHeadlessPlanner)
+  return createHeadlessExchange(input, runHeadlessPlanner, MAX_EFFECTS, 'TIMEOUT')
 }
 
-export function createHeadlessExchange(input, run, maxEffects=MAX_EFFECTS) {
+export function createHeadlessExchange(input, run, maxEffects=MAX_EFFECTS, budgetCode='LIMIT') {
   let sequence = 0, pending, receiver, terminal
   const queue = []
   const wake = () => {
@@ -30,7 +31,8 @@ export function createHeadlessExchange(input, run, maxEffects=MAX_EFFECTS) {
     else receiver = resolve
   }
   const effect = (kind, options) => new Promise((resolve, reject) => {
-    if (sequence >= maxEffects || queue.length >= MAX_PENDING) {reject(problem('Background work reached its limit.', 'LIMIT'));return}
+    if (sequence >= maxEffects) {reject(problem('Background work reached the current pass budget.',budgetCode));return}
+    if (queue.length >= MAX_PENDING) {reject(problem('Too many background effects are pending.', 'LIMIT'));return}
     queue.push({call:{id:++sequence,kind,...options},resolve,reject})
     wake()
   })
@@ -87,9 +89,10 @@ export async function runHeadlessPlanner(input, effect) {
     return responseFromEffect(result)
   }
   const client = new NextcloudClient({...account,accountUser:account.username},{authentication:'delegated',includeTheme:false,fetch,now:()=>new Date(input.now),elapsedNow:()=>Date.now(),runtime:{...portableRuntime,randomUUID}})
-  const metadata = createMetadataStore({cache,key,client,now:()=>input.now,makeId:randomUUID})
+  const documentCache=input.plannerDocuments?plannerDocumentCache(effect):undefined
+  const metadata = createMetadataStore({cache,key,client,documentCache,now:()=>input.now,makeId:randomUUID})
   await metadata.load()
-  if (!metadata.hasPendingUpload()) return {status:'idle'}
-  const saved = await metadata.sync()
+  if (!metadata.hasPendingUpload() && !input.checklistReconciliation) return {status:'idle'}
+  const saved = await metadata.sync({checklistReconciliation:input.checklistReconciliation===true})
   return {status:saved.storage.syncStatus,...(saved.storage.errorCode?{code:saved.storage.errorCode}:{})}
 }

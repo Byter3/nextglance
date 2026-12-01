@@ -1,8 +1,195 @@
-# Local release evidence
+# NextGlance releases and package checksums
 
-These are dated records of local builds, not public download links. Artifact paths below exist only on the build machine; packages are excluded from Git. Later source changes do not retroactively change these binaries or their recorded checksums.
+Versioned builds are kept in `win/release/`, `android/release/` and `web/release/`. Checksums identify the packages built from each release. Beginning with 0.6.56, the Windows portable, Android debug APK and Nextcloud app archive are also available as [GitHub release downloads](https://github.com/Byter3/nextglance/releases).
 
-Packages listed here are local development artifacts. Outputs stay in `win/release/`, `android/release/` and `web/release/`, outside source control. The reviewed source is published in [Byter3/nextglance](https://github.com/Byter3/nextglance); source publication does not publish these binary packages. Application/account/storage identities remain unchanged.
+## 0.6.56 — Windows Calendar resizing and inspector tab icons
+
+Built on **2026-12-01**. Windows Calendar lets you drag either end of a dated item. Across all three clients, icons identify each tab in the item side panel. The release includes the Android Calendar sync and startup improvements made since the last GitHub source update. [Release notes and downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+
+| Download | Size | SHA-256 |
+| --- | ---: | --- |
+| `NextGlance-0.6.56-Windows.exe` | 101,356,598 bytes | `8935bce8e6379f38830cdeb43760dc37753900b94a906b5c0f59e36468aba3b8` |
+| `NextGlance-0.6.56-Android-debug.apk` | 13,538,022 bytes | `87328b2afcd4674193be966581253f4e79f4148815236de4c6e30d1ba6ab0980` |
+| `NextGlance-0.6.56-Nextcloud.tar.gz` | 2,260,166 bytes | `5ed75be0c3f00e134b5ca9d1c7ab8cd2ece2200552f3364d6ffcea381599dec7` |
+
+Pointer tests exercised Calendar resizing in Day, Week, Month and Overview. The inspector passed mouse, touch and keyboard tests at 360, 768 and 1440 pixels. The packaged Windows app opened with an isolated disconnected profile. The stable Windows executable matched the versioned download and reported file version 0.6.56.58.
+
+The Android APK has versionCode 58 and the same signing certificate as 0.6.55. All 281 JVM tests passed. The packaged Android and Windows clients each matched their 49 built frontend assets. The Nextcloud archive contained 535 source files matching the verified build inputs. The physical tablet sync measurements below were taken with 0.6.55. Live installation of the Nextcloud app on Server 34 and 35 still needs verification.
+
+## 0.6.55 — Android sync, widget memory and saved views
+
+Built on **2026-12-01** for SYNC-35 and PERF-24. Android preserves Calendar checkpoints when startup and date navigation overlap, stores large saved-view headers in chunks and streams widget data to avoid the allocation that crashed the tablet. The Android foreground can publish status changes while preserving the displayed item IDs and drafts. The release also includes faster widget and floating-window projections, more efficient Calendar dragging and the Web save-queue memory fix.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `win/release/NextGlance-0.6.55-Windows.exe` | 101,355,543 bytes | `9b7aa3928165cc711e51d717eed5689f369123a84c51662a0ee93a261d4745a3` |
+| `android/release/NextGlance-0.6.55-Android-debug.apk` | 13,991,880 bytes | `5482fb703f8b451e046a3ab5ae45c54ebbf56071ceb6f9e330262c3aa0d6be13` |
+| `web/release/NextGlance-0.6.55-Nextcloud.tar.gz` | 2,253,902 bytes | `ac43cd1423b4cd317429b3f44fe01b05e71ccd03f6cc666d97dad30aebb3a365` |
+
+The Android update installed over the existing app with its signing identity and data intact. Ten unchanged foreground refreshes on the tablet took 8.08–12.35 seconds, with a median of 8.93 seconds. The first manual check after upgrade took 41.7 seconds. An unchanged background Calendar and Tasks check took 1.46 seconds and read zero event bodies. A tagged task edit survived a confirmed process exit and appeared once on Nextcloud. A separate remote event change updated the device by processing one changed document. The five individual refresh measurements for each series and the remaining cold-start costs are recorded in `specs/FEATURE_PARITY.md`.
+
+The Android build passed 281 JVM tests. Five isolated storage tests passed on the tablet. All 49 packaged Android frontend assets, the headless worker, 49 Windows assets and 532 embedded Nextcloud source files matched the verification inputs. The stable Windows executable matched the versioned file. The 944-file source freeze and all 115 prior packages were verified after packaging. The Nextcloud server package was built locally.
+
+## 0.6.54 — List groups, Calendar widgets and Windows item pop-outs
+
+Built on **2026-12-01** for VIEW-25, WIDGET-13 and DESKTOP-03. All three clients offer collapsible due-date groups on the List page. The Windows floating and Android widget Timelines show directed links to undated rows and support folding a card’s explicit subtasks. Android Calendar widgets keep the chosen agenda, day, week or month layout at ordinary widget sizes. Windows can pop out a task, Deck card, event, note or Collective page and restore open item windows on the next launch.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `win/release/NextGlance-0.6.54-Windows.exe` | 101,350,876 bytes | `a9de39bf144164b5a69f141f27a4603a8056cf9d6f72e7a7ee0b56c5519b2ec2` |
+| `android/release/NextGlance-0.6.54-Android-debug.apk` | 13,489,718 bytes | `cbd8d57092460935f522552c2b88de25475b7c0fcdb94e833c7a5e7c1e3f8bb3` |
+| `web/release/NextGlance-0.6.54-Nextcloud.tar.gz` | 2,236,748 bytes | `616cc5ff26ca4f2d536a1919ef189f51f9e2ecc5db2cc134124cd3ddb2af8957` |
+
+The Windows portable launched in an isolated profile. Its packaged app restored open items after normal restart and forced fixture process exit and retained the folded List group. All 59 checked Windows files matched. The stable executable matched the versioned file at 0.6.54.56. Android versionCode 56 passed 263 JVM tests and matched the previous signing certificate. All 49 packaged frontend assets and the headless worker matched the local outputs. A session fixture exercised the packaged Nextcloud List against a fictional server and verified session expiry. All 530 embedded source files matched the freeze. All 922 frozen source files and 111 prior packages matched after packaging. Physical Android launcher rendering and a live Nextcloud deployment remain unverified.
+
+## 0.6.53 — Windows floating planner views
+
+Built on **2026-12-01** for DESKTOP-02. Floating Calendar includes events, tasks and Deck cards by default. Timeline shows work ranges, due points, explicit subtasks, dependencies and linked sessions. Board follows the selected Space’s status setup. Existing windows can change their sources, filters, layout, appearance and creation defaults in place.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `win/release/NextGlance-0.6.53-Windows.exe` | 101,344,434 bytes | `bf1d1195233367fa719f8e01b996aee609385b2c479f734a526b21da2f4d45c1` |
+
+The packaged app opened and edited a saved 0.6.52 Calendar, exercised all five views, and restored the floating window’s pin and bounds across restart. In the native Windows test, changing a solid color behind the floating Calendar changed the color visible through its surface. The portable wrapper started successfully in an isolated profile. Its stable shortcut target matched at file version 0.6.53.55. All 49 checked packaged assets and modules, 906 frozen source files and 35 prior Windows executables matched their verification inputs.
+
+## 0.6.52 — Android change checks and widgets, Windows tray and floating windows
+
+Built on **2026-11-30** for SYNC-34, WIDGET-12 and DESKTOP-01. Android preserves verified Calendar and Tasks checkpoints across unrelated source updates and resumes unfinished manual refreshes. Widgets can use saved data after reconfiguration. Timeline shows eligible undated work, explicit subtasks and dependencies. Calendar provides named rows when multiday titles cannot fit. Windows offers saved floating views from the main menu and notification area. The installed Nextcloud app stays at 0.6.51.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.52-Android-debug.apk` | 13,472,954 bytes | `86e72e76d0ec3d7219ec3e8d43a4667ffb2d7867e0a3a4a6c7b6350ec4b9f912` |
+| `win/release/NextGlance-0.6.52-Windows.exe` | 101,332,744 bytes | `36ab6883ca5aaa2f18edd144f0a9f2e2607f57a930262fd58bc022d5f711006f` |
+
+Android versionCode 54 passed 261 JVM tests. Its signer matched 0.6.51 and all 49 packaged frontend assets and the headless worker matched the local build outputs. The packaged Windows app exercised all five floating views, item navigation, pinning and restore across restart. The versioned portable launched in an isolated profile, and `NextGlance-Latest.exe` matched it at file version 0.6.52.54. All 900 frozen files and all 50 prior Android and 34 prior Windows packages matched after packaging. Live Nextcloud and tablet launcher timings remain unmeasured.
+
+## 0.6.51 — Editing during Android startup and the pending upload count
+
+Built on **2026-11-30** for SYNC-33 and PRESENT-27. Android can queue edits to an eligible saved task, Deck card or ordinary event while Calendar history is loading. Opening the cloud button reveals locally pending edits and their review actions. The icon shows the outstanding count until the queue clears.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.51-Android-debug.apk` | 13,459,295 bytes | `924066e82db574a2789d605828201e735e62712a23674088c926af52bb88f48f` |
+| `win/release/NextGlance-0.6.51-Windows.exe` | 101,322,684 bytes | `3a3a7bfb6d9f415a9c72b5c50ecb8bb921ac026ee9bc830a4cad0753cbf021db` |
+| `web/release/NextGlance-0.6.51-Nextcloud.tar.gz` | 2,208,055 bytes | `2d62866830a13bb8d58df994de60e5999baf0a82ca697185bcb80200ede316e3` |
+
+Android versionCode 53 passed 257 JVM tests and retained the previous signer. The packaged UI assets and background worker matched the build outputs. The Windows executable and stable shortcut target matched at file version 0.6.51.53. The portable passed an isolated launch and navigation check. The Nextcloud archive matched its checksum and its packaged UI passed a browser check with an isolated session fixture. All 882 frozen source files matched after packaging. Physical tablet timing and live-server verification remain open.
+
+## 0.6.50 — Unscheduled work on Overview and Calendar cache reuse
+
+Built on **2026-11-30** for VIEW-24 and SYNC-32. Overview and Timeline both honor the unscheduled-row checkbox in My overview and named Spaces. Calendar can reuse verified local event documents after reopening or changing dates. Android retains the full Calendar checkpoint across an early visible-date read and clears a previous archive-read warning after a successful read.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.50-Android-debug.apk` | 13,455,955 bytes | `94c567f7dc63d03e4625dc5d8eb8e452bac9be983d0b7908dd838b6935ed5336` |
+| `win/release/NextGlance-0.6.50-Windows.exe` | 101,322,682 bytes | `ebbb3fa02e0d7ca2ef07aaee87c33ece8a0990d271f9eb32bf909a236804c6f8` |
+| `web/release/NextGlance-0.6.50-Nextcloud.tar.gz` | 2,202,576 bytes | `d8a0b07e5edf397e761c09f21b6063ab0ef59e91dc211450d49eb42034fba864` |
+
+Android versionCode 52 passed 256 JVM tests, retained the 0.6.49 signer and shipped the verified foreground and background assets. The Windows portable and its stable shortcut target matched at file version 0.6.50.52. The Nextcloud archive matched its checksum. The packaged Windows and Web interfaces showed, hid and restored an undated native task with the checkbox in isolated sessions. All 881 frozen source files matched after packaging. Physical tablet timings and live Nextcloud acceptance remain open.
+
+## 0.6.49 — Deck comments on Android, Windows and Nextcloud
+
+Built on **2026-11-30** for VIEW-23. Open a Deck card's Comments tab to read its native discussion, including on read-only boards. All three packages include the correction that keeps dependencies and subtasks independent. Android versionCode is **51** and the Windows file version is **0.6.49.51**.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.49-Android-debug.apk` | 13,453,431 bytes | `80b7ad77fab11a06281269d3248a70b55c2327595b43ffd9cf7cf0757756e9a2` |
+| `win/release/NextGlance-0.6.49-Windows.exe` | 101,320,417 bytes | `94dac77cb18358da0c1ac4502be2d099ccdd994786d27b7aeb61410d94da7f3b` |
+| `web/release/NextGlance-0.6.49-Nextcloud.tar.gz` | 2,196,727 bytes | `323cc0b7eafb01108fd17aea1738588b5c82f809e774a3c81b3c497b0f7ec77a` |
+
+The Windows portable launched with an isolated profile, and its stable shortcut target matched the versioned executable. Packaged Windows and Web interfaces loaded read-only card comments on demand in isolated test sessions. The Web fixture also exercised pagination and session expiry. The Android build reported 256 passing JVM tests. Its signer matched 0.6.48, and the packaged foreground and headless assets matched the build outputs. All 881 source files matched the freeze after packaging. Physical-device and live Nextcloud acceptance are pending.
+
+## 0.6.48 — Android widgets
+
+Built on **2026-11-30** for WIDGET-11 and the VIEW-22 relationship correction. Android versionCode is **50**.
+
+- Each of the five widget pages honors the sources selected for its Space. Updating the app regenerates older filtered views from saved data. Setup follows the app theme and offers a single source picker for calendars, task lists and Deck boards.
+- Crowded Calendar and Overview charts offer scrollable names. Timeline rows wrap long titles, and Month shows a selected-day itinerary. Timed charts support tap-to-zoom and draw the local time in red.
+- A dependency can run between a task and a Deck card in either direction. Timeline nesting uses the separate parent relationship.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.48-Android-debug.apk` | 13,449,903 bytes | `3b9dabdc515ab051acb75326ba787e2d0b2fdf1ed447e683b73f3581f4a3c11e` |
+
+All 256 Android JVM tests passed. The signer matches 0.6.47, and the packaged foreground and headless assets matched the build outputs. The 46 earlier APKs retained their hashes. Package verification also confirmed the native widget settings, zoom controls and clock, and all 875 source files matched the freeze after packaging. Physical tablet launcher acceptance is pending.
+
+## 0.6.47 — Android, Windows and Nextcloud
+
+Built on **2026-11-30** for VIEW-22 and EDIT-28. Android versionCode is **49** and the Windows file version is **0.6.47.49**.
+
+- Deck dependency confirmation resolves both local identities for the same server card. A protocol fixture exercised two attempts each to add and remove a directed dependency and confirmed one server change per operation.
+- Checklist tasks have a Deck parent in Timeline and Overview. The narrow work list shows a unified-status accent. The item inspector includes Details, Schedule, Links and Attachments where applicable. Windows and Android display changes as the ordinary source refresh completes.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.47-Android-debug.apk` | 13,428,680 bytes | `3a56b9d4185b6319624dc7e6aceb46bea2d27f22242e26f6cb42c8a79d77bf3f` |
+| `win/release/NextGlance-0.6.47-Windows.exe` | 101,317,973 bytes | `5185f4deb01ad248d9e31753213c3c927f6492a5f0b9c466096fb449157321d9` |
+| `web/release/NextGlance-0.6.47-Nextcloud.tar.gz` | 2,180,543 bytes | `20ed53fb9621cb3823a2775ad8e6eeb55146d7ce8a19b2b759a163dd6005c658` |
+
+All 247 Android JVM tests passed. The APK signer matches 0.6.46. Package checks verified the Android foreground and background assets, launched the Windows portable executable with an isolated profile, and matched its hash to the stable shortcut target. The packaged Web client passed the browser session fixture for tab navigation, draft retention, conditional Deck save and scoped refresh. The application source matched its freeze after packaging. Physical-tablet and live-server checks are pending.
+
+## 0.6.46 — Android, Windows and Nextcloud
+
+Built on **2026-11-30** for SYNC-31. Android versionCode is **48** and the Windows file version is **0.6.46.48**.
+
+- Android direct connections save a new Deck checklist selection and its intended links locally in one transaction. A background worker resumes after process exit. In the three-task fixture, losing a server response still produced exactly three tasks and three links. An initial match to an existing external task uses the foreground workflow.
+- The Android foreground and background readers share verified planner documents. In a workspace with 1,550 unrelated property files, a warm three-task run downloaded zero unrelated bodies. An empty cache made durable progress across interrupted workers. The normal warm test used 38 planner requests and seven native requests, including the three task creates.
+- In a 10,000-record fixture, reopening a saved Space loaded the relevant work and Calendar rows. The first unchanged index publication after restart rewrote zero source rows. An index populated by 0.6.45 gains the extra revision and detail fields on its next full publication.
+- All three clients ship the shared checklist form. Windows passed both portable and unpacked startup checks. The packaged Web assets passed the browser session, conditional save and scoped refresh fixture.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.46-Android-debug.apk` | 13,949,352 bytes | `f1a3e3839112f80fed937ba2d18d2985ffb712c4c4ab90fca5ce0cd68b0b3c1a` |
+| `win/release/NextGlance-0.6.46-Windows.exe` | 101,308,536 bytes | `fca7bd2aa0d7961f6bba7667fdef802ca486c1ecf3ce22c2f9ba75684bd49023` |
+| `web/release/NextGlance-0.6.46-Nextcloud.tar.gz` | 2,161,749 bytes | `625e30d8b0710ed941ff69d06a20a7bba44378fcb1fed1cd70d3bed252efd8ea` |
+
+The APK signer matches 0.6.45. Package checks covered the foreground worker, headless bundle, native bridge, 246 JVM tests, Windows shortcut target and embedded Web source. All 44 prior APKs, 50 prior Windows executables and 38 prior Nextcloud package and checksum files retained their hashes. Physical Android scheduling and live Nextcloud timings still need a device run.
+
+## 0.6.45 — Android, Windows and Nextcloud
+
+Built on **2026-11-30** for SYNC-30. Android versionCode is **47** and the Windows file version is **0.6.45.47**.
+
+- Android opens saved dates from an indexed view after source sync populates it. The durable task queue publishes a locally saved task during history loading and verifies an uncertain create before retrying. A newer changed background publication can use its guarded saved view until the index is refreshed.
+- Calendar reads reuse verified event bodies. The Web session fixture showed zero event-body downloads for an unchanged range and one after a collaborator edited an event. Planner sync checks its inventory and legacy files concurrently and retains full inventory when folder markers are unverified.
+- Windows avoids redundant archive copying on create acknowledgement. In the 10,000-record fixture, median confirmation fell from about 510 ms to 331 ms. The permanent shortcut matches the versioned EXE.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.45-Android-debug.apk` | 13,638,115 bytes | `c4e55d528ff2d998db7baa8bc5ee2b3e4f207bc90c5c9c5197e950a34b55c2b3` |
+| `win/release/NextGlance-0.6.45-Windows.exe` | 101,305,280 bytes | `35393ecfa53d7c12086809c7e90c055c3a41dbdaaa3bde8c4fbab290c8d90d2e` |
+| `web/release/NextGlance-0.6.45-Nextcloud.tar.gz` | 2,151,990 bytes | `118e7f4ddf6753949f51bab4efec70f77c7eb783b1cf00471ced4ff37d957429` |
+
+The Android signing certificate, packaged assets and 244 JVM tests passed verification. Both Windows startup fixtures and the packaged Nextcloud session fixture passed. All 43 prior APKs, 49 prior Windows executables and 36 prior Nextcloud files retained their hashes. Physical-device and live Nextcloud measurements remain open.
+
+## 0.6.44 — Android
+
+Built on **2026-11-29** for SYNC-29 with Android versionCode **46**.
+
+- Android Overview and Timeline use standard source sync. Date navigation still loads older calendar data as needed and keeps the saved row order.
+- Calendar range reads preserve open drafts and show one retry action for a failed current request.
+- Temporary local edit recovery failures can clear when their read finishes or is retried. Ordinary event creation can proceed in a verified writable calendar while the historical archive and unrelated planner data load.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.44-Android-debug.apk` | 13,370,560 bytes | `15105813c2ca03846169041497bb1d65211c229d3e22dddbdb40cc39ff4b2dbc` |
+
+All 1,006 shared tests and 1,018 Android tests passed. Package verification confirmed the prior signing certificate, the packaged Worker commands and unchanged hashes for all 42 previous APKs. Testing on the tablet and on a live Nextcloud instance remains open.
+
+## 0.6.43 — Windows, Android and Nextcloud
+
+Built on **2026-11-29** for VIEW-21 and SYNC-28. Windows file version is **0.6.43.45** and Android versionCode is **45**. The 0.6.42 baseline was published before implementation. [Baseline commit](https://github.com/Byter3/nextglance/commit/0f7028aaf5f8901d301187843e1ad5ab796e4bf2)
+
+- Checklist conversion looks up known tasks and dependencies through shared indexes. Windows and Android show pending linked tasks underneath the card after the local request commits.
+- Timeline and Overview can signal source updates and refresh the active Space and date scope. The packaged browser fixture verified a collaborator's native Deck edit while keeping manually reordered rows in place. NextGlance-only Space metadata remains owned by each account.
+- Android defaults to a six-hour periodic Calendar/Tasks and Deck check and keeps saved intervals. All three clients use theme colors and bottom-left placement for save notifications.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `win/release/NextGlance-0.6.43-Windows.exe` | 101,301,314 bytes | `910f39acdd3842f29f430d60854334f4ed414d1c7ed8938bec9d8fff8f1d5c21` |
+| `android/release/NextGlance-0.6.43-Android-debug.apk` | 13,368,800 bytes | `11d56e983c7aa384488eaa67d188a38b6454a982ff1b640d3457b672a19ffdb9` |
+| `web/release/NextGlance-0.6.43-Nextcloud.tar.gz` | 2,136,818 bytes | `d29b3daf6c2373208ddb3d57e171b00a9a42b7c1bfa8b22e24e9dd6c91d9ab35` |
+
+The stable Windows shortcut matches the versioned EXE. Both Windows startup checks, 244 Android JVM tests, and the packaged browser session checks passed. The APK retains the prior signing certificate. All 854 frozen inputs, 48 prior Windows EXEs, 41 prior APKs and 34 prior Nextcloud archives and checksum files matched their saved hashes. Physical-device timings and collaboration on a live server remain open.
 
 ## 0.6.42 — Windows, Android and Nextcloud
 

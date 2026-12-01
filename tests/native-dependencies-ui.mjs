@@ -73,6 +73,7 @@ async function openRecord(title){
   await page.getByRole('tab',{name:'List',exact:true}).click()
   await page.locator('.list-table-row').filter({hasText:title}).first().click()
   await details().getByRole('heading',{name:title,exact:true}).waitFor()
+  await details().getByRole('tab',{name:'Links',exact:true}).click()
 }
 async function pick(title,direction='incoming'){
   await details().getByRole('button',{name:'Add dependency',exact:true}).click()
@@ -89,10 +90,8 @@ async function assertInspectorDirections(title,waitsFor,neededBy){
   assert.deepEqual(await outgoing.locator('.dependency-open strong').allTextContents(),neededBy,`${title}: outgoing column must contain only work waiting for it`)
   const boxes=await Promise.all([incoming.boundingBox(),outgoing.boundingBox()])
   assert.ok(boxes[0]&&boxes[1]&&Math.abs(boxes[0].y-boxes[1].y)<2&&boxes[1].x>=boxes[0].x+boxes[0].width-2,'Incoming and outgoing columns appear side by side')
-  assert.equal(await section.evaluate(element=>{
-    const description=[...element.parentElement.querySelectorAll('h3')].find(heading=>heading.textContent==='Description')
-    return Boolean(description&&(element.compareDocumentPosition(description)&Node.DOCUMENT_POSITION_FOLLOWING))
-  }),true,'Dependencies must appear before Description')
+  assert.equal(await details().getByRole('tab',{name:'Links',exact:true}).getAttribute('aria-selected'),'true')
+  assert.equal(await details().locator('.description-section').isVisible(),false)
 }
 function assertNoLocalCards(state){assert.equal(state.workspace.relations.filter(edge=>edge.type==='depends_on'&&state.records.find(record=>record.id===edge.fromId)?.source==='deck'&&state.records.find(record=>record.id===edge.toId)?.source==='deck').length,0,'Card dependencies must not be saved only in planner metadata')}
 try{
@@ -111,7 +110,7 @@ try{
   await assertInspectorDirections('Project move n update',['Publish release notes'],['Rebuid ProjectBlueprints'])
   await assertInspectorDirections('Rebuid ProjectBlueprints',['Project move n update'],['Render project preview'])
   await page.screenshot({path:'artifacts/native-dependencies-user-chain.png'})
-  checks.push('The synthetic Project dependency chain has separate incoming and outgoing columns before Description')
+  checks.push('The synthetic Project dependency chain has separate incoming and outgoing columns in Links')
   await openRecord('Edit opening sequence')
   assert.equal(await details().getByRole('region',{name:'Linked in Deck',exact:true}).count(),0)
   const assets=details().locator('.dependencies-section .inspector-linked-row').filter({hasText:'Collect assets'})

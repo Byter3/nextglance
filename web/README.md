@@ -2,9 +2,9 @@
 
 NextGlance is an app in Nextcloud's own navigation, using the account already signed in. It shares the Windows/Android planner views, rules and metadata. It is **online-only**, with no second login, offline content store or pending-write queue.
 
-**Using the planner:** start with the [short illustrated user guide](../docs/GETTING-STARTED.md), including Spaces, source groups, projects and platform differences.
+The illustrated guide covers Spaces, source groups, pages and platform differences. [Getting started](../docs/GETTING-STARTED.md)
 
-**To test on your server:** follow the [manual installation, update and rollback guide](DEPLOYMENT.md). Implementation is underway under WEB-01; target versions are Nextcloud 34.x (including 34.0.5) and 35.x. Real-server acceptance is still required on both majors. No deployment or App Store publication has taken place.
+Download the Nextcloud app archive from the 0.6.56 release and follow the installation guide for a first install or an update. Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending on both versions. [Release downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Installation, update and rollback](DEPLOYMENT.md)
 
 ## Architecture
 
@@ -19,7 +19,13 @@ You can add incoming and outgoing dependencies when creating a Task or Deck card
 
 Calendar supports Busy and Free availability and daily, weekly, monthly and yearly repeat presets. An editable series opens with its original start and end dates, even when you select a later occurrence.
 
+The item side panel uses labeled icons for **Details**, **Schedule**, **Links** and **Attachments** when available. Open a Deck card’s **Comments** tab to read its discussion, including on read-only boards. **Load older comments** shows the next page. **Refresh** checks for new comments.
+
+On Timeline, a task created from a card checklist appears under its parent. Use **Links** to manage subtasks and dependencies independently. For example, an external approval can block the card and keep its own row. The List page groups work by due date. Select a group heading to fold or expand it.
+
 Calendar starts with the recent period. Navigating to older or later dates loads that period on demand, including the edges of a month grid. These requests read Calendar only; they do not reload Tasks or Deck or download the intervening years. The page retains its recent data and one additional date range in memory. A failed or incomplete read remains retryable. Refresh and session expiry invalidate that extra coverage.
+
+The page opens after Nextcloud verifies the session. Timeline sources can appear while separate planner settings, Notes and Collectives finish loading. When Timeline or Overview detects a source change, **Refresh Timeline** reloads the current Space and date range. The full source refresh is still available from Settings. This works for native calendars, lists and boards shared through Nextcloud.
 
 Board and Timeline filters can hide completed Tasks and Deck cards after a chosen number of days. Both default to 14 days and remember their settings independently in the browser. Choose All to retain completed work or 0 to hide it.
 
@@ -53,8 +59,8 @@ The UI test uses a fictional Nextcloud host fixture, not a live account. Install
 
 Do not run full asset builds during iterations; the [deployment guide](DEPLOYMENT.md) gives the one-time milestone build/package commands.
 
-## License and future publication
+## License and distribution
 
 Project-owned code is [AGPL-3.0-or-later](../LICENSE); dependencies retain their own [license obligations](../NOTICE.md). The manual package includes matching source and a **Source code** settings link. Source and server app are intended to be free of charge; store clients may be paid.
 
-A real public repository/support URL, dependency notice inventory, signing, tested compatibility and explicit publication approval are still needed for an App Store release. No URL or public repository has been invented. See [Nextcloud's publishing requirements](https://docs.nextcloud.com/server/stable/developer_manual/app_publishing_maintenance/publishing.html).
+GitHub provides the unsigned server archive for manual installation. A Nextcloud App Store listing would require separate signing, compatibility testing and submission. [Nextcloud publishing requirements](https://docs.nextcloud.com/server/stable/developer_manual/app_publishing_maintenance/publishing.html)

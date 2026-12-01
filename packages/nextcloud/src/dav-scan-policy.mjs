@@ -35,6 +35,11 @@ export class DavResourceCache {
   }
   get size() { return this.#entries.size; }
   get bytes() { return this.#bytes; }
+  /** Restored bodies are optional hints. Keep room and precedence for live reads. */
+  seed(collection, href, entry) {
+    if (this.#entries.has(keyFor(collection, href)) || this.size >= this.maxEntries || this.bytes + entry.bytes > this.maxBytes) return;
+    this.set(collection, href, entry);
+  }
   get(collection, href, etag) {
     const key = keyFor(collection, href), entry = this.#entries.get(key);
     if (!strong(etag) || !entry || entry.etag !== etag) {

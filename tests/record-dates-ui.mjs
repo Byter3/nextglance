@@ -28,7 +28,7 @@ const editor=()=>dialog().locator('.record-dates-editor')
 const backend=()=>page.evaluate(()=>window.workspaceApi.getState())
 const writes=()=>page.evaluate(()=>window.__dateWrites)
 const readDays=()=>editor().locator('.dates-day-grid>div').evaluateAll(nodes=>nodes.map(node=>node.dataset.date))
-async function open(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByLabel('Search this view',{exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()}
+async function open(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByLabel('Search this view',{exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor();await inspector().getByRole('tab',{name:'Schedule',exact:true}).click()}
 async function edit(){await inspector().getByRole('button',{name:/^(Set|Edit) dates$/}).click();await dialog().waitFor()}
 async function select(first,last,escape=false){const box=await editor().locator('.dates-edit-lane').boundingBox();await page.mouse.move(box.x+box.width/14*(first+.5),box.y+box.height*.5);await page.mouse.down();await page.mouse.move(box.x+box.width/14*(last+.5),box.y+box.height*.5,{steps:10});if(escape)await page.keyboard.press('Escape');await page.mouse.up()}
 async function save(){await dialog().getByRole('button',{name:'Save dates',exact:true}).click();await dialog().waitFor({state:'hidden'});await page.waitForTimeout(120)}

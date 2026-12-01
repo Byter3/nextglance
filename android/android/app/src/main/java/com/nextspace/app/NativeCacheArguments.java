@@ -11,9 +11,10 @@ record NativeCacheArguments(long ownerEpoch, long offset, int length, long size)
         long ownerEpoch = number(call.getData().opt("ownerEpoch"), MAX_SAFE_INTEGER);
         long offset = 0, size = 0;
         int length = 0;
-        if (operation.equals("read") || operation.equals("append")) offset = number(call.getData().opt("offset"), NativeCacheFile.MAX);
+        if (operation.equals("read") || operation.equals("append") || operation.equals("appendGzip")) offset = number(call.getData().opt("offset"), NativeCacheFile.MAX);
         if (operation.equals("read") || operation.equals("beginWrite")) size = number(call.getData().opt("size"), NativeCacheFile.MAX);
         if (operation.equals("read")) length = (int) number(call.getData().opt("length"), NativeCacheFile.CHUNK);
+        if (operation.equals("appendGzip")) length = (int) number(call.getData().opt("length"), NativeCacheFile.MAX_GZIP_BLOCK);
         return new NativeCacheArguments(ownerEpoch, offset, length, size);
     }
 

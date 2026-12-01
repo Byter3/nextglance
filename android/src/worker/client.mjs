@@ -1,13 +1,13 @@
 import {createPerformanceDiagnostics, diagnosticDurationMs} from '@nextspace/core/performance-diagnostics.mjs'
-import {createPublicState} from './publication.mjs'
+import {createPublicState,isFreshnessFrame,sameSyncControls} from './publication.mjs'
 import {createDiagnosticCheckpoint} from '../diagnostic-checkpoint.mjs'
 import {COMMANDS,EFFECTS,USER_ACTION_COMMANDS,WORKER_PROTOCOL,checkedCall,checkedFileEffect,checkedExternalUrl,createRpc,fail,wireError} from './protocol.mjs'
 
 /** UI adapter: bounded platform effects, public state and a diagnostic mirror. */
 export function createWorkerApi({createWorker,effects,isNative,hostAvailable=true,appVersion='Development',hint,timeZone='UTC',locale='en',saveDiagnostics,copyDiagnostics,diagnosticStorage,onDiagnosticsChange=()=>{},now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin,wallNow=Date.now,timers=globalThis,sessionId=()=>crypto.randomUUID()}){
   let ownerEpoch=Date.now(),worker,rpc,session,failed,disposed=false,startPending,readyControl,diagnosticGeneration=0,recordingOrigin=0
-  let states=createPublicState(),fallback,sync,publishTimer,pendingPublish,durationTimer
-  const listeners=new Set(),syncListeners=new Set(),fileQueues=new Map()
+  let states=createPublicState(),fallback,sync,publishTimer,pendingFull=false,needsResnapshot=false,durationTimer
+  const listeners=new Map(),syncListeners=new Set(),fileQueues=new Map()
   const platform=isNative?'android':'preview'
   const diagnostics=createPerformanceDiagnostics({now,wallNow,platform,appVersion,canSaveFile:typeof saveDiagnostics==='function'})
   const storage=isNative?diagnosticStorage:undefined
@@ -67,10 +67,27 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     }catch{ /* A damaged optional checkpoint must not delay planner startup. */ }
     finally{loadingDiagnostic=false;earlyMilestones.length=0}
   }
-  function publish(){
-    pendingPublish=true
+  function publish(freshnessOnly=false){
+    if(!freshnessOnly)pendingFull=true
     if(publishTimer!==undefined)return
-    publishTimer=timers.setTimeout(()=>{publishTimer=undefined;if(!disposed&&pendingPublish){pendingPublish=false;for(const listener of listeners){try{listener(snapshot())}catch{}}}},0)
+    publishTimer=timers.setTimeout(()=>{
+      publishTimer=undefined
+      if(disposed)return
+      const state=states.peek(),canUseFreshness=!pendingFull&&!failed&&!needsResnapshot&&state
+      pendingFull=false
+      for(const [listener,subscription] of listeners){
+        if(canUseFreshness&&subscription.session===session&&subscription.onFreshness&&sameSyncControls(subscription.sync,sync)){
+          const {serverUrl,username}=state.connection
+          const update={connection:{serverUrl,username},revision:state.revision,statuses:state.statuses,...(sync?{deviceSync:sync}:{})}
+          try{if(subscription.onFreshness(structuredClone(update))===true){subscription.sync=sync;continue}}catch{}
+        }
+        subscription.session=undefined
+        try{
+          listener(snapshot())
+          if(state&&!failed&&!needsResnapshot){subscription.session=session;subscription.sync=sync}
+        }catch{}
+      }
+    },0)
   }
   function snapshot(){
     const value=states.read()||(fallback?structuredClone(fallback):undefined)
@@ -112,7 +129,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
   function start(){
     if(disposed)return Promise.reject(fail('The app has closed.'))
     if(startPending)return startPending
-    fallback=snapshot();failed=undefined;session=sessionId();ownerEpoch=Math.max(Date.now(),ownerEpoch+1);states=createPublicState();sync=undefined
+    fallback=snapshot();failed=undefined;session=sessionId();ownerEpoch=Math.max(Date.now(),ownerEpoch+1);states=createPublicState();sync=undefined;needsResnapshot=false
     let resolveReady,rejectReady
     const ready=readyControl=new Promise((resolve,reject)=>{resolveReady=resolve;rejectReady=reject})
     const activeSession=session,workerStarted=now()
@@ -128,9 +145,22 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       if(message.type==='ready'){timers.clearTimeout(timeout);bootMilestone({kind:'restore',stage:'worker-ready',durationMs:now()-workerStarted,success:true});resolveReady();diagnosticControl();return}
       if(message.type==='fatal'){rejectReady(fail(message.error?.message||'Background service failed.'));crash(message.error);return}
       if(message.type==='state'){
-        try{if(states.apply(message)){fallback=undefined;sync=states.peek()?.deviceSync;publish()}send({type:'ack',seq:message.seq})}catch{send({type:'resnapshot'})}return
+        try{
+          const before=states.peek()
+          if(states.apply(message)){
+            const after=states.peek()
+            if(message.full)needsResnapshot=false
+            fallback=undefined;sync=after.deviceSync
+            publish(isFreshnessFrame(message,before,after))
+          }
+          send({type:'ack',seq:message.seq})
+        }catch{needsResnapshot=true;pendingFull=true;send({type:'resnapshot'})}
+        return
       }
-      if(message.type==='sync'){sync=message.value;for(const listener of syncListeners){try{listener(structuredClone(sync))}catch{}}return}
+      if(message.type==='sync'){
+        if(publishTimer!==undefined&&!sameSyncControls(sync,message.value))pendingFull=true
+        sync=message.value;for(const listener of syncListeners){try{listener(structuredClone(sync))}catch{}}return
+      }
       if(message.type==='diagnostic-batch'){
         if(message.generation===diagnosticGeneration&&diagnostics.summary().recording&&Array.isArray(message.events)&&message.events.length<=64){
           for(const entry of message.events)if(entry&&Number.isFinite(entry.at))recordDiagnostic(entry.event,entry.at)
@@ -152,7 +182,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
           if(typeof operation!=='function')throw fail('This platform operation is unavailable.','UNAVAILABLE')
           queueEvidence=isNative&&message.method==='native.request'&&diagnostics.summary().recording
           requestGeneration=diagnosticGeneration
-          const value=message.method==='native.cacheFile'?await operation({...message.args[0],owner:activeSession,ownerEpoch}):message.method.startsWith('files.')?await fileEffect(message,activeSession):queueEvidence?await operation({...message.args[0],diagnostic:true}):await operation(...message.args)
+          const value=['native.cacheFile','native.sourceView'].includes(message.method)?await operation({...message.args[0],owner:activeSession,ownerEpoch}):message.method.startsWith('files.')?await fileEffect(message,activeSession):queueEvidence?await operation({...message.args[0],diagnostic:true}):await operation(...message.args)
           if(queueEvidence&&!disposed&&!failed&&activeSession===session&&requestGeneration===diagnosticGeneration&&Number.isFinite(value?.queueDurationMs))recordDiagnostic({kind:'request',stage:'request-queue',method:message.args[0]?.method,durationMs:value.queueDurationMs,success:true})
           if(session===activeSession&&!disposed&&!failed)send({type:'result',id:message.id,value})
         }catch(error){
@@ -181,7 +211,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       return picked.cancelled?picked:call('finishDeckAttachment',input)
     },
     getState:async()=>{if(failed&&snapshot())return snapshot();await start();return snapshot()},
-    subscribe(listener){listeners.add(listener);return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
+    subscribe(listener,onFreshness){listeners.set(listener,{onFreshness});return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
     startDiagnostics(){++diagnosticIntent;recordingOrigin=timeOrigin()+now();const result=diagnostics.start();armDuration(0);checkpoint?.save();diagnosticControl();diagnosticChange();return result},
     stopDiagnostics:()=>stopDiagnostics(),clearDiagnostics,getDiagnostics:()=>diagnostics.summary(),readDiagnostics:()=>diagnostics.read(),getDiagnosticHistory:()=>diagnostics.recentFailures(),recordDiagnostic,
     saveDiagnostics:async()=>saveDiagnostics?saveDiagnostics(diagnostics.read()):{saved:false},copyDiagnostics:async()=>copyDiagnostics?copyDiagnostics(diagnostics.read()):{copied:false},

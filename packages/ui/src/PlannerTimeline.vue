@@ -25,8 +25,10 @@ import {touchTimelineZoom} from '@nextspace/core/touch-gestures.mjs'
 import {usePlannerTouch} from './usePlannerTouch'
 import {useDateCanvas} from './useDateCanvas'
 import {orderTimelineRecords,orderTimelineGroups,reorderIds} from '@nextspace/core/planning-order.mjs'
+import {preserveTimelineScroll} from '@nextspace/core/timeline-refresh.mjs'
 import {useListReorder,type ListReorderIntent} from './useListReorder'
-import {collapsedTimelineSpans,timelineBandRuns,type CollapsedTimelineSpan} from '@nextspace/core/timeline-context.mjs'
+import {collapsedTimelineSpans,groupTimelineSubtaskRows,timelineBandRuns,type CollapsedTimelineSpan} from '@nextspace/core/timeline-context.mjs'
+import {timelineSubtasks} from '@nextspace/core/subtasks.mjs'
 import {usePinnedItemLabels} from './usePinnedItemLabels'
 import {useDateLabels} from './useDateLabels'
 
@@ -35,16 +37,16 @@ const props = withDefaults(defineProps<{
   preferenceKey?:string;persistPresentation?:boolean;contextRecordIds?:string[];records:WorkspaceRecord[]; relations:Relation[]; plans:PlanSession[]; anchor:Date
   selectedId?:string|null; hoveredId?:string|null; highlightedIds?:string[]; colorFor:(record:WorkspaceRecord)=>string; sourceColorFor?:(record:WorkspaceRecord)=>string; tagsFor?:(record:WorkspaceRecord)=>RecordTag[]
   spaces?:Space[]; categories?:Category[]; projects?:Project[]; collections?:Collection[]; scopeId?:string; daysCount?:number; focused?:boolean; taskOnly?:boolean
-  axis?:OverviewAxis; activeDay?:string; canCreateEvent?:boolean;minimumDayWidth?:number
+  axis?:OverviewAxis; unscheduledWork?:WorkspaceRecord[]; hideUnscheduledRows?:boolean; activeDay?:string; canCreateEvent?:boolean;minimumDayWidth?:number
   allCalendarBands?:boolean;floatingEvents?:boolean;compactControls?:boolean
   arrangement?:ScopeArrangement;canReorder?:boolean;listCollapsed?:boolean;statusMapping?:StatusMapping
   canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;canLink?:boolean;canLinkRecords?:(fromId:string,toId:string)=>boolean;saving?:boolean
 }>(), {spaces:()=>[],categories:()=>[],projects:()=>[],collections:()=>[],highlightedIds:()=>[],scopeId:'all',daysCount:14,focused:true,taskOnly:false,canCreateEvent:false,canEditPlans:false,canLink:false,saving:false,minimumDayWidth:12,allCalendarBands:undefined,floatingEvents:false,compactControls:false})
 const unscheduledTray=ref<InstanceType<typeof UnscheduledTray>>()
 const inlineUnscheduled=ref(true)
-const unscheduledItems=computed(()=>unscheduledRecords(props.records,props.plans,props.relations))
+const unscheduledItems=computed(()=>props.unscheduledWork??unscheduledRecords(props.records,props.plans,props.relations))
 const unscheduledIds=computed(()=>new Set(unscheduledItems.value.map(record=>record.id)))
-const rowRecords=computed(()=>timelineRowRecords(props.records,unscheduledIds.value,!props.axis&&!inlineUnscheduled.value))
+const rowRecords=computed(()=>timelineRowRecords(props.records,unscheduledIds.value,props.axis?props.hideUnscheduledRows:!inlineUnscheduled.value))
 const contextIds=computed(()=>new Set(props.contextRecordIds||[]))
 const sourceTint=(record:WorkspaceRecord)=>props.sourceColorFor?.(record)||sourceColor(record,props.collections,props.colorFor(record))
 function recordProjection<T>(project:(record:WorkspaceRecord)=>T){
@@ -68,6 +70,15 @@ const viewportWidth=ref(1200),ownLabelWidth=ref(470)
 const coarsePointer=ref(false)
 const denseRows=computed(()=>props.compactControls||coarsePointer.value||viewportWidth.value<=1100)
 const rowHeight=computed(()=>denseRows.value?40:44)
+const rowViewport=shallowRef({top:0,height:480})
+function rowViewportTop(){
+  const viewport=scroller.value,chart=plot.value
+  return viewport&&chart?Math.max(0,viewport.getBoundingClientRect().top-chart.getBoundingClientRect().top):0
+}
+function measureRowViewport(){
+  const top=rowViewportTop(),height=scroller.value?.clientHeight||480
+  if(top!==rowViewport.value.top||height!==rowViewport.value.height)rowViewport.value={top,height}
+}
 const rowCenter=computed(()=>rowHeight.value/2)
 const surfaceStyle=computed(()=>({'--row-height':`${rowHeight.value}px`,'--row-center':`${rowCenter.value}px`,'--header-height':`${rowHeight.value+4}px`,...(props.listCollapsed?{'--list-width':'40px'}:props.axis?{'--list-width':`${props.axis.labelWidth}px`}:{})}))
 const labelWidth=computed(()=>props.listCollapsed?40:props.axis?.labelWidth||ownLabelWidth.value)
@@ -119,7 +130,7 @@ function syncHorizontalScroll(){
   const left=Math.max(0,Math.min(props.axis?.scrollLeft??canvas.scrollLeft.value,scroller.value.scrollWidth-scroller.value.clientWidth))
   if(Math.abs(scroller.value.scrollLeft-left)>.5)scroller.value.scrollLeft=left
 }
-function horizontalScroll(){pinnedLabels.update();cancelCreation();if(!scroller.value)return;if(props.axis)emit('horizontalScroll',scroller.value.scrollLeft);else if(Math.abs(scroller.value.scrollLeft-canvas.scrollLeft.value)>.75)canvas.setScroll(scroller.value.scrollLeft)}
+function horizontalScroll(){pinnedLabels.update();cancelCreation();measureRowViewport();if(!scroller.value)return;if(props.axis)emit('horizontalScroll',scroller.value.scrollLeft);else if(Math.abs(scroller.value.scrollLeft-canvas.scrollLeft.value)>.75)canvas.setScroll(scroller.value.scrollLeft)}
 function horizontalWheel(event:WheelEvent){
   touch.stopCoast();cancelCreation()
   if(event.ctrlKey){if(!props.axis)void zoomTimeline(event);return}
@@ -135,12 +146,12 @@ onMounted(()=>{
   dayTimer=setInterval(()=>{todayKey.value=dayKey(new Date());timeZone.value=Intl.DateTimeFormat().resolvedOptions().timeZone},60000)
   observer=new ResizeObserver(entries=>{
     for(const entry of entries)if(entry.target===plot.value)plotWidth.value=entry.contentRect.width||840
-    measureListWidth()
+    measureListWidth();measureRowViewport()
     reportScrollbarWidth();syncHorizontalScroll();pinnedLabels.invalidate()
   })
   if(plot.value)observer.observe(plot.value)
   if(scroller.value)observer.observe(scroller.value)
-  reportScrollbarWidth();syncHorizontalScroll()
+  reportScrollbarWidth();syncHorizontalScroll();measureRowViewport()
 })
 onBeforeUnmount(()=>{observer?.disconnect();pointerQuery?.removeEventListener('change',pointerDensity);clearInterval(dayTimer);cancelDrag();cancelCreation();document.removeEventListener('keydown',dragKeydown)})
 watch(()=>[props.axis?.scrollLeft,props.axis?.labelWidth,props.axis?.dayWidth,props.daysCount],()=>{syncHorizontalScroll();reportScrollbarWidth()},{flush:'post'})
@@ -188,7 +199,9 @@ const eventCount=computed(()=>props.records.filter(record=>record.kind==='event'
 const outsideEventCount = computed(()=>eventCount.value-visibleEvents.value.length)
 const groupingOptions = computed(()=>({spaces:props.spaces,categories:props.categories,projects:props.projects,collections:props.collections,scopeId:props.scopeId}))
 const itemGrouping=recordProjection(record=>recordGrouping(record,groupingOptions.value))
-const groups = computed(()=>orderTimelineGroups(timelineGroups(rowRecords.value,groupingOptions.value),props.arrangement?.timelineGroups))
+const sourceGroups = computed(()=>orderTimelineGroups(timelineGroups(rowRecords.value,groupingOptions.value),props.arrangement?.timelineGroups))
+const hierarchy = computed(()=>timelineSubtasks(sourceGroups.value,props.relations,props.arrangement?.timelineRows))
+const groups = computed(()=>groupTimelineSubtaskRows(sourceGroups.value,hierarchy.value))
 const eventById = computed(()=>new Map(visibleEvents.value.map(event=>[event.record.id,event])))
 const linkedSessions = computed(()=>{
   const map=new Map<string,TimelineEvent[]>()
@@ -205,7 +218,8 @@ const linkedSessions = computed(()=>{
 const sortedGroupRecords=computed(()=>{
   const ordered=new WeakMap<WorkspaceRecord[],WorkspaceRecord[]>()
   const visit=(group:TimelineGroup)=>{
-    ordered.set(group.records,orderTimelineRecords(group.records,props.relations,props.arrangement?.timelineRows))
+    const roots=group.records.filter(record=>!hierarchy.value.parentByTask.has(record.id))
+    ordered.set(group.records,orderTimelineRecords(roots,props.relations,props.arrangement?.timelineRows))
     group.children.forEach(visit)
   }
   groups.value.forEach(visit)
@@ -214,7 +228,7 @@ const sortedGroupRecords=computed(()=>{
 const datedEventIds=computed(()=>new Set(props.records.filter(record=>record.kind==='event'&&record.start).map(record=>record.id)))
 const datedLinkedWork = computed(()=>new Set(props.relations.filter(relation=>relation.type==='scheduled_during'&&datedEventIds.value.has(relation.toId)).map(relation=>relation.fromId)))
 function unscheduled(record:WorkspaceRecord){return unscheduledIds.value.has(record.id)}
-type Row = {id:string;depth:number;group:TimelineGroup;record?:WorkspaceRecord;siblings:string}
+type Row = {id:string;depth:number;group:TimelineGroup;record?:WorkspaceRecord;siblings:string;parentId?:string;subtaskCount?:number}
 const allRows = computed(()=>{
   const result:Row[]=[]
   const add=(group:TimelineGroup,depthOffset=0,parent='root')=>{
@@ -224,17 +238,37 @@ const allRows = computed(()=>{
     for(const child of group.children)add(child,depthOffset,group.id)
     const records=sortedGroupRecords.value.get(group.records)||group.records
     const depth=Math.max(0,group.depth+1+depthOffset)
-    for(const record of records)result.push({id:`item:${record.id}`,depth,group,record,siblings:`rows:${group.id}`})
+    for(const record of records){
+      const subtasks=hierarchy.value.childrenByCard.get(record.id)
+      result.push({id:`item:${record.id}`,depth,group,record,siblings:`rows:${group.id}`,subtaskCount:subtasks?.length})
+      if(subtasks&&!collapsed.value.has(`item:${record.id}`)){
+        for(const task of subtasks)result.push({id:`item:${task.id}`,depth:depth+1,group,record:task,siblings:`rows:subtasks:${record.id}`,parentId:record.id})
+      }
+    }
   }
   for(const group of groups.value)add(group)
   return result
 })
 const rows = computed(()=>allRows.value.slice(0,limit.value))
+const rowWindow=computed(()=>{
+  const count=rows.value.length,height=rowHeight.value
+  const first=Math.max(0,Math.min(count,Math.floor(rowViewport.value.top/height)-8))
+  const last=Math.min(count,Math.ceil((rowViewport.value.top+rowViewport.value.height)/height)+8)
+  return {rows:rows.value.slice(first,last),before:first*height,after:(count-last)*height}
+})
+watch(rows,async(next,previous)=>{
+  const viewport=scroller.value,position=rowViewportTop()
+  if(!viewport||!position||next.every((row,index)=>row.id===previous[index]?.id)&&next.length===previous.length)return
+  const original=viewport.scrollTop
+  const desired=preserveTimelineScroll(previous.map(row=>row.id),next.map(row=>row.id),rowHeight.value,position)
+  await nextTick()
+  if(scroller.value===viewport&&viewport.scrollTop===original){viewport.scrollTop+=desired-position;measureRowViewport()}
+})
 const bandRuns=computed(()=>timelineBandRuns(rows.value.map(row=>row.group)))
-const closedGroupSpans=computed(()=>new Map(rows.value.filter(row=>!row.record&&collapsed.value.has(row.id)).map(row=>[row.id,collapsedTimelineSpans(row.group,days.value[0]!,dayCount.value)])))
+const closedGroupSpans=computed(()=>new Map(rowWindow.value.rows.filter(row=>!row.record&&collapsed.value.has(row.id)).map(row=>[row.id,collapsedTimelineSpans(row.group,days.value[0]!,dayCount.value)])))
 function groupSpanStyle(span:CollapsedTimelineSpan,groupId:string){
   const lanes=closedGroupSpans.value.get(groupId)?.lanes||1,step=(rowHeight.value-12)/lanes
-  return {left:`${span.start/dayCount.value*100}%`,width:span.point?'18px':`max(18px, ${(span.end-span.start)/dayCount.value*100}%)`,top:`${Math.min(rowHeight.value-18,3+span.lane*step)}px`,height:'18px','--span-visible-width':span.point?'4px':`${(span.end-span.start)/dayCount.value*plotWidth.value}px`,'--record-color':props.colorFor(span.record),'--source-color':sourceTint(span.record)}
+  return {left:`${span.start/dayCount.value*100}%`,width:span.point?'18px':`max(18px, ${(span.end-span.start)/dayCount.value*100}%)`,top:`${Math.min(rowHeight.value-18,3+span.lane*step)}px`,height:'18px','--span-visible-width':span.point?'4px':`${(span.end-span.start)/dayCount.value*plotWidth.value}px`,'--record-color':props.colorFor(span.record),'--source-color':sourceTint(span.record),...(props.listCollapsed?compactStatusStyle(span.record):{})}
 }
 watch(()=>[props.listCollapsed,rows.value,plotWidth.value,props.axis?.dayWidth,ownDayWidth.value,renderAnchor.value],()=>nextTick(pinnedLabels.invalidate),{flush:'post'})
 watch(()=>props.listCollapsed,()=>{touch.cancel();cancelDrag();cancelCreation();void nextTick(()=>{measureListWidth();syncHorizontalScroll();pinnedLabels.invalidate()})})
@@ -242,6 +276,7 @@ const orderId=(row:Row)=>row.record?.id||row.group.id
 const reorder=useListReorder(scroller,{
   canReorder:()=>Boolean(props.canReorder&&!props.saving),
   items:()=>Array.from(scroller.value?.querySelectorAll<HTMLElement>('.timeline-list-entry')||[]).map(element=>({id:element.dataset.orderId!,group:element.dataset.orderGroup!,element})),
+  keyboardIds:group=>allRows.value.filter(row=>row.siblings===group).map(orderId),
   onStart:()=>{touch.cancel();cancelDrag();cancelCreation()},
   pan:(dx,dy)=>{if(!scroller.value)return;scroller.value.scrollTop+=dy;if(props.axis)emit('datePan',dx);else canvas.pan(dx)},
   commit:(intent:ListReorderIntent)=>{
@@ -259,7 +294,7 @@ const visibleWorkCount = computed(()=>rows.value.filter(row=>row.record).length)
 const allGroupIds = computed(()=>{const ids:string[]=[];const visit=(group:TimelineGroup)=>{ids.push(group.id);group.children.forEach(visit)};groups.value.forEach(visit);return ids})
 function toggleGroup(id:string){const next=new Set(collapsed.value);next.has(id)?next.delete(id):next.add(id);collapsed.value=next}
 function expandAll(){collapsed.value=new Set();limit.value=180}
-function collapseAll(){collapsed.value=new Set(allGroupIds.value)}
+function collapseAll(){collapsed.value=new Set([...allGroupIds.value,...Array.from(hierarchy.value.childrenByCard.keys(),id=>'item:'+id)])}
 async function revealRecord(id:string){
   touch.stopCoast()
   if(!props.axis&&!inlineUnscheduled.value&&await unscheduledTray.value?.revealRecord(id))return true
@@ -282,12 +317,19 @@ async function revealRecord(id:string){
   if(!path)return false
   const nextCollapsed=new Set(collapsed.value)
   for(const group of path)nextCollapsed.delete(group.id)
+  const parent=hierarchy.value.parentByTask.get(id)
+  if(parent)nextCollapsed.delete('item:'+parent)
   collapsed.value=nextCollapsed
   const index=allRows.value.findIndex(row=>row.record?.id===id)
   if(index<0)return false
   limit.value=Math.max(limit.value,index+1)
   await nextTick()
   const container=scroller.value
+  if(container&&plot.value&&!rowWindow.value.rows.some(row=>row.record?.id===id)){
+    container.scrollTop+=plot.value.getBoundingClientRect().top-container.getBoundingClientRect().top+index*rowHeight.value-rowHeight.value*2
+    measureRowViewport()
+    await nextTick()
+  }
   const element=Array.from(container?.querySelectorAll<HTMLElement>('.timeline-row-label')||[]).find(row=>row.dataset.recordId===id)
   if(!container||!element)return false
   const bounds=container.getBoundingClientRect(),rowBounds=element.getBoundingClientRect()
@@ -530,8 +572,11 @@ function connectorStyle(record:WorkspaceRecord){return {left:`${connectorOffset(
 const todayOffset = computed(()=>timelineOffset(todayKey.value,days.value[0]!))
 function groupIcon(group:TimelineGroup){return group.kind==='collection'?(group.source==='deck'?FolderKanban:Circle):Folder}
 function recordIcon(record:WorkspaceRecord){return record.kind==='card'?FolderKanban:record.completed?CheckCircle2:Circle}
-function status(record:WorkspaceRecord){return props.statusMapping?unifiedStatus(record,props.statusMapping)?.title||timelineStatus(record,props.collections):timelineStatus(record,props.collections)}
-function statusStyle(record:WorkspaceRecord){const color=props.statusMapping&&unifiedStatus(record,props.statusMapping)?.color;return color?{color,background:`color-mix(in srgb,${color} 16%,var(--surface))`}:undefined}
+const mappedStatus=recordProjection(record=>props.statusMapping?unifiedStatus(record,props.statusMapping):null)
+function status(record:WorkspaceRecord){return mappedStatus(record)?.title||timelineStatus(record,props.collections)}
+function compactStatusStyle(record:WorkspaceRecord){return {'--work-status-color':mappedStatus(record)?.color||'var(--muted)'}}
+function statusSuffix(record:WorkspaceRecord){return props.listCollapsed?' · '+status(record):''}
+function statusStyle(record:WorkspaceRecord){const color=mappedStatus(record)?.color;return color?{color,background:`color-mix(in srgb,${color} 16%,var(--surface))`}:undefined}
 function statusClass(record:WorkspaceRecord){return record.completed?'done':record.kind==='task'&&record.status==='CANCELLED'?'cancelled':status(record).toLowerCase()==='in progress'?'progress':'neutral'}
 function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.source]} · ${record.collectionTitle||props.collections.find(collection=>collection.id===record.collectionId)?.title||''}`}
 </script>
@@ -568,14 +613,17 @@ function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.sourc
           <div v-if="!allBands" class="calendar-day-summaries"><button v-for="day in days" :key="dayKey(day)" class="calendar-day-summary" :class="{empty:!eventsForDay(day).length,selected:agendaDay===dayKey(day)}" :aria-label="`Calendar for ${dayKey(day)}: ${eventsForDay(day).length} events`" :title="eventsForDay(day).map(event=>eventTitle(event.record)).join('\n')||'No calendar events'" @click="openAgenda(day)"><span><CalendarDays :size="12"/><strong>{{eventsForDay(day).length?firstTime(day):'No events'}}</strong><small v-if="eventsForDay(day).length>1">+{{eventsForDay(day).length-1}}</small></span><small v-if="eventsForDay(day).length" class="calendar-day-title">{{eventsForDay(day)[0]?.record.title}}</small></button></div>
         </div>
         <div class="timeline-labels" :style="{minHeight:`${plotHeight}px`}">
-          <div v-for="row in rows" :key="row.id" class="timeline-list-entry" :class="[dropMarker(row),{reorderable:canReorder}]" :data-order-id="orderId(row)" :data-order-group="row.siblings" :style="{'--depth':row.depth}">
+          <div v-if="rowWindow.before" :style="{height:`${rowWindow.before}px`}" aria-hidden="true"></div>
+          <div v-for="row in rowWindow.rows" :key="row.id" class="timeline-list-entry" :class="[dropMarker(row),{reorderable:canReorder,'has-subtasks':row.subtaskCount,'is-subtask':row.parentId}]" :data-order-id="orderId(row)" :data-order-group="row.siblings" :style="{'--depth':row.depth}">
             <button v-if="!row.record" class="timeline-group-label" :data-group-id="row.group.id" :data-group-kind="row.group.kind" :style="{'--depth':row.depth,'--group-color':row.group.color||'var(--primary)'}" :aria-expanded="!collapsed.has(row.id)" :aria-label="`${collapsed.has(row.id)?'Expand':'Collapse'} ${row.group.name}`" :title="canReorder?'Drag to reorder · touch and hold · Alt+↑/↓':undefined" @pointerdown="beginRowOrder($event,row)" @keydown="reorder.keydown($event,orderId(row),row.siblings)" @click="toggleGroup(row.id)"><component :is="collapsed.has(row.id)?ChevronRight:ChevronDown" :size="16"/><span v-if="row.group.kind==='space'||row.group.kind==='category'" class="timeline-group-swatch" aria-hidden="true"></span><component v-else :is="groupIcon(row.group)" :size="16"/><strong>{{row.group.name}}</strong><span>{{row.group.count}}</span></button>
-            <button v-else class="timeline-row-label" :class="{selected:row.record.id===selectedId,connected:connectedIds.has(row.record.id),completed:row.record.completed,'hover-linked':hoverLinked(row.record.id),'link-drop-target':drag?.kind==='link'&&drag.valid&&drag.targetId===row.record.id}" :style="{'--depth':row.depth}" :data-record-id="row.record.id" :data-category-id="row.group.categoryId" :aria-pressed="row.record.id===selectedId" :aria-label="row.record.title" :title="sourceLabel(row.record)+tagDescription(row.record)+(dependencyLinks.has(row.record.id)?` · ${dependencySummary(row.record)}`:'')+(canReorder?' · Drag to reorder · Alt+↑/↓':'')" v-on="hoverBindings(row.record.id)" @pointerdown="beginRowOrder($event,row)" @keydown="reorder.keydown($event,orderId(row),row.siblings)" @click="openRecord(row.record)">
-              <span class="timeline-item-text"><component :is="recordIcon(row.record)" :size="19" :style="{color:sourceTint(row.record)}"/><span class="timeline-record-copy"><strong>{{row.record.title}}</strong><RecordTagMarkers class="timeline-row-tags" :tags="itemTags(row.record)" :compact="false" :limit="2"/></span><span v-if="dependencyLinks.has(row.record.id)" class="deck-link-badge dependency-badge" role="img" :aria-label="dependencySummary(row.record)" :title="dependencySummary(row.record)"><ArrowRight :size="12"/><span>{{dependencyLinks.get(row.record.id)?.size}}</span></span></span>
+            <button v-else class="timeline-row-label" :class="{selected:row.record.id===selectedId,connected:connectedIds.has(row.record.id),completed:row.record.completed,'hover-linked':hoverLinked(row.record.id),'link-drop-target':drag?.kind==='link'&&drag.valid&&drag.targetId===row.record.id}" :style="{'--depth':row.depth}" :data-record-id="row.record.id" :data-category-id="row.group.categoryId" :aria-pressed="row.record.id===selectedId" :aria-label="row.record.title+statusSuffix(row.record)" :title="sourceLabel(row.record)+statusSuffix(row.record)+tagDescription(row.record)+(dependencyLinks.has(row.record.id)?` · ${dependencySummary(row.record)}`:'')+(canReorder?' · Drag to reorder · Alt+↑/↓':'')" v-on="hoverBindings(row.record.id)" @pointerdown="beginRowOrder($event,row)" @keydown="reorder.keydown($event,orderId(row),row.siblings)" @click="openRecord(row.record)">
+              <span class="timeline-item-text" :style="listCollapsed?compactStatusStyle(row.record):undefined"><component :is="recordIcon(row.record)" :size="19" :style="{color:sourceTint(row.record)}"/><span class="timeline-record-copy"><strong>{{row.record.title}}</strong><RecordTagMarkers class="timeline-row-tags" :tags="itemTags(row.record)" :compact="false" :limit="2"/></span><span v-if="dependencyLinks.has(row.record.id)" class="deck-link-badge dependency-badge" role="img" :aria-label="dependencySummary(row.record)" :title="dependencySummary(row.record)"><ArrowRight :size="12"/><span>{{dependencyLinks.get(row.record.id)?.size}}</span></span></span>
               <span class="timeline-status-cell"><span class="timeline-status" :class="statusClass(row.record)" :style="statusStyle(row.record)" :title="status(row.record)">{{status(row.record)}}</span></span>
               <time class="timeline-row-date" :class="{overdue:overdue(row.record)}" :datetime="row.record.due">{{row.record.due?dateLabel(row.record.due):'—'}}</time>
             </button>
+            <button v-if="row.record&&row.subtaskCount&&!listCollapsed" class="timeline-subtask-toggle" :aria-expanded="!collapsed.has(row.id)" :aria-label="(collapsed.has(row.id)?'Expand ':'Collapse ')+row.subtaskCount+(row.subtaskCount===1?' subtask of ':' subtasks of ')+row.record.title" @pointerdown.stop @click.stop="toggleGroup(row.id)"><component :is="collapsed.has(row.id)?ChevronRight:ChevronDown" :size="15"/></button>
           </div>
+          <div v-if="rowWindow.after" :style="{height:`${rowWindow.after}px`}" aria-hidden="true"></div>
           <div v-if="!rows.length" class="timeline-empty-work"><FolderKanban :size="24"/><strong>No tasks or cards in this view</strong><span>Calendar events remain available {{taskOnly?'below':'above'}}.</span></div>
         </div>
         <div ref="plot" class="timeline-plot" :style="{height:`${plotHeight}px`}" @pointerdown="beginCreation($event,'plot')"><div v-if="newRange?.area==='plot'" class="timeline-new-range" :style="creationStyle" aria-hidden="true"></div>
@@ -583,12 +631,13 @@ function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.sourc
           <div v-for="segment in eventSegments" :key="segment.key" class="timeline-event-band" :class="{linked:eventHighlighted(segment.event.record.id),selected:segment.event.record.id===selectedId}" :style="segmentStyle(segment)" :data-event-id="segment.event.record.id" :title="eventTitle(segment.event.record)" aria-hidden="true"></div>
           <div v-for="event in hoverEvents" :key="`hover:${event.record.id}`" class="timeline-event-band timeline-event-hover-band hover-band" :style="bandStyle(event)" :data-event-id="event.record.id" aria-hidden="true"></div>
           <div v-if="todayOffset>=0&&todayOffset<dayCount" class="today-line" :style="{left:`${(todayOffset+.5)/dayCount*100}%`}" title="Today"></div>
-          <div v-for="row in rows" :key="row.id" class="timeline-chart-row" :class="{group:!row.record,selected:row.record?.id===selectedId,connected:row.record&&connectedIds.has(row.record.id),'hover-linked':row.record&&hoverLinked(row.record.id),'link-drop-target':drag?.kind==='link'&&drag.valid&&drag.targetId===row.record?.id}" :data-record-id="row.record?.id">
-            <template v-if="!row.record&&collapsed.has(row.id)"><button v-for="span in closedGroupSpans.get(row.id)?.spans||[]" :key="span.record.id" class="timeline-group-span timeline-bar" :class="{point:span.point,selected:span.record.id===selectedId,'hover-linked':hoverLinked(span.record.id)}" :style="groupSpanStyle(span,row.id)" :data-summary-record-id="span.record.id" :title="span.record.title" :aria-label="`Open ${span.record.title}`" v-on="hoverBindings(span.record.id)" @click="openRecord(span.record)"></button></template>
+          <div v-if="rowWindow.before" :style="{height:`${rowWindow.before}px`}" aria-hidden="true"></div>
+          <div v-for="row in rowWindow.rows" :key="row.id" class="timeline-chart-row" :class="{group:!row.record,selected:row.record?.id===selectedId,connected:row.record&&connectedIds.has(row.record.id),'hover-linked':row.record&&hoverLinked(row.record.id),'link-drop-target':drag?.kind==='link'&&drag.valid&&drag.targetId===row.record?.id}" :data-record-id="row.record?.id" :style="listCollapsed&&row.record?compactStatusStyle(row.record):undefined">
+            <template v-if="!row.record&&collapsed.has(row.id)"><button v-for="span in closedGroupSpans.get(row.id)?.spans||[]" :key="span.record.id" class="timeline-group-span timeline-bar" :class="{point:span.point,selected:span.record.id===selectedId,'hover-linked':hoverLinked(span.record.id)}" :style="groupSpanStyle(span,row.id)" :data-summary-record-id="span.record.id" :title="span.record.title+statusSuffix(span.record)" :aria-label="`Open ${span.record.title}${statusSuffix(span.record)}`" v-on="hoverBindings(span.record.id)" @click="openRecord(span.record)"></button></template>
             <template v-if="row.record">
-              <button v-if="geometry(row.record).bar" class="timeline-bar" :class="{selected:row.record.id===selectedId,completed:row.record.completed,clippedStart:geometry(row.record).bar?.clippedStart,clippedEnd:geometry(row.record).bar?.clippedEnd,'hover-linked':hoverLinked(row.record.id),'can-drag':editable(row.record)}" :style="{...barStyle(geometry(row.record).bar),'--record-color':colorFor(row.record),'--source-color':sourceTint(row.record)}" :title="`${row.record.title} · Work range · ${dateLabel(row.record.start)} – ${dateLabel(row.record.due)}${tagDescription(row.record)}`" :aria-label="`Work range: ${row.record.title}, ${dateLabel(row.record.start)} to ${dateLabel(row.record.due)}`" v-on="hoverBindings(row.record.id)" @pointerdown="recordDrag($event,row.record)" @click="openRecord(row.record)"><span v-if="listCollapsed" class="timeline-bar-title">{{row.record.title}}</span><template v-if="editable(row.record)"><span v-if="!geometry(row.record).bar?.clippedStart" class="timeline-resize-handle start" :title="`Resize start of ${row.record.title}`" @pointerdown.stop="recordDrag($event,row.record,'start')"></span><span v-if="!geometry(row.record).bar?.clippedEnd" class="timeline-resize-handle end" :title="`Resize end of ${row.record.title}`" @pointerdown.stop="recordDrag($event,row.record,'end')"></span></template></button>
+              <button v-if="geometry(row.record).bar" class="timeline-bar" :class="{selected:row.record.id===selectedId,completed:row.record.completed,clippedStart:geometry(row.record).bar?.clippedStart,clippedEnd:geometry(row.record).bar?.clippedEnd,'hover-linked':hoverLinked(row.record.id),'can-drag':editable(row.record)}" :style="{...barStyle(geometry(row.record).bar),'--record-color':colorFor(row.record),'--source-color':sourceTint(row.record)}" :title="`${row.record.title} · Work range · ${dateLabel(row.record.start)} – ${dateLabel(row.record.due)}${statusSuffix(row.record)}${tagDescription(row.record)}`" :aria-label="`Work range: ${row.record.title}, ${dateLabel(row.record.start)} to ${dateLabel(row.record.due)}${statusSuffix(row.record)}`" v-on="hoverBindings(row.record.id)" @pointerdown="recordDrag($event,row.record)" @click="openRecord(row.record)"><span v-if="listCollapsed" class="timeline-bar-title">{{row.record.title}}</span><template v-if="editable(row.record)"><span v-if="!geometry(row.record).bar?.clippedStart" class="timeline-resize-handle start" :title="`Resize start of ${row.record.title}`" @pointerdown.stop="recordDrag($event,row.record,'start')"></span><span v-if="!geometry(row.record).bar?.clippedEnd" class="timeline-resize-handle end" :title="`Resize end of ${row.record.title}`" @pointerdown.stop="recordDrag($event,row.record,'end')"></span></template></button>
               <template v-for="plan in sessions.get(row.record.id)||[]" :key="plan.id"><button v-if="sessionRange(plan)" class="timeline-bar planned" :class="{'hover-linked':hoverLinked(row.record.id),'can-drag':canEditPlans&&!saving}" :data-plan-id="plan.id" :style="{...barStyle(sessionRange(plan)),'--record-color':colorFor(row.record),'--source-color':sourceTint(row.record)}" :title="`Work session: ${row.record.title}`" :aria-label="`Work session: ${row.record.title}`" v-on="hoverBindings(row.record.id)" @pointerdown="planDrag($event,row.record,plan)" @click="openRecord(row.record)"><template v-if="canEditPlans&&!saving"><span class="timeline-resize-handle start" title="Resize work session start" @pointerdown.stop="planDrag($event,row.record,plan,'start')"></span><span class="timeline-resize-handle end" title="Resize work session end" @pointerdown.stop="planDrag($event,row.record,plan,'end')"></span></template></button></template>
-              <button v-if="geometry(row.record).point" class="timeline-deadline" :class="{start:geometry(row.record).point?.kind==='start','hover-linked':hoverLinked(row.record.id),'can-drag':editable(row.record)}" :style="pointStyle(row.record)" :title="`${row.record.title} · ${geometry(row.record).point?.kind==='due'?'Due':'Starts'} ${dateLabel(row.record.due||row.record.start)}`" :aria-label="`${row.record.title} ${geometry(row.record).point?.kind==='due'?'due':'starts'} ${dateLabel(row.record.due||row.record.start)}`" v-on="hoverBindings(row.record.id)" @pointerdown="recordDrag($event,row.record)" @click="openRecord(row.record)"><Diamond :size="16"/><span v-if="listCollapsed&&!geometry(row.record).bar" class="timeline-point-title">{{row.record.title}}</span></button>
+              <button v-if="geometry(row.record).point" class="timeline-deadline" :class="{start:geometry(row.record).point?.kind==='start','hover-linked':hoverLinked(row.record.id),'can-drag':editable(row.record)}" :style="pointStyle(row.record)" :title="`${row.record.title} · ${geometry(row.record).point?.kind==='due'?'Due':'Starts'} ${dateLabel(row.record.due||row.record.start)}${statusSuffix(row.record)}`" :aria-label="`${row.record.title} ${geometry(row.record).point?.kind==='due'?'due':'starts'} ${dateLabel(row.record.due||row.record.start)}${statusSuffix(row.record)}`" v-on="hoverBindings(row.record.id)" @pointerdown="recordDrag($event,row.record)" @click="openRecord(row.record)"><Diamond :size="16"/><span v-if="listCollapsed&&!geometry(row.record).bar" class="timeline-point-title">{{row.record.title}}</span></button>
               <button v-if="geometry(row.record).point&&editable(row.record)&&row.record.due&&!row.record.start" class="timeline-point-handle start" :style="pointStyle(row.record)" :aria-label="`Add start to ${row.record.title}`" title="Drag left to add a start date" @pointerdown="recordDrag($event,row.record,'start')" @click="openRecord(row.record)"></button>
               <button v-if="geometry(row.record).point&&editable(row.record)&&row.record.start&&!row.record.due" class="timeline-point-handle end" :style="pointStyle(row.record)" :aria-label="`Add due date to ${row.record.title}`" title="Drag right to add a due date" @pointerdown="recordDrag($event,row.record,'end')" @click="openRecord(row.record)"></button>
               <template v-for="event in linkedSessions.get(row.record.id)||[]" :key="event.record.id"><button class="timeline-session-link" :class="{selected:markerVisible(row.record,event),'hover-linked':hoverLinked(row.record.id)||hoverLinked(event.record.id),'can-drag':editable(event.record)}" :data-event-id="event.record.id" :style="markerStyle(event)" :title="`Reserved time: ${eventTitle(event.record)}`" :aria-label="`Open linked work session: ${event.record.title}`" v-on="hoverBindings(event.record.id)" @pointerdown="recordDrag($event,event.record,'move',row.record.id)" @click="openEvent(event.record)"><Link2 :size="12"/><span v-if="focused&&sessionLabel(row.record,event)" class="session-time-label" :class="{before:event.range.end>dayCount-.7}">{{sessionLabel(row.record,event)}}</span><template v-if="editable(event.record)"><span class="timeline-resize-handle start" title="Resize linked event start" @pointerdown.stop="recordDrag($event,event.record,'start',row.record.id)"></span><span class="timeline-resize-handle end" title="Resize linked event end" @pointerdown.stop="recordDrag($event,event.record,'end',row.record.id)"></span></template></button></template>
@@ -598,6 +647,7 @@ function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.sourc
               <button v-if="canLink&&!saving" class="timeline-connector" :style="connectorStyle(row.record)" :aria-label="`Create dependency from ${row.record.title}`" title="Drag to a task or card that follows this one" @pointerdown="linkDrag($event,row.record)" @click.stop.prevent></button>
             </template>
           </div>
+          <div v-if="rowWindow.after" :style="{height:`${rowWindow.after}px`}" aria-hidden="true"></div>
           <svg class="dependency-lines" :viewBox="`0 0 ${plotWidth} ${plotHeight}`" preserveAspectRatio="none" aria-hidden="true"><defs><marker id="grouped-dependency-arrow" markerWidth="7" markerHeight="7" refX="7" refY="3.5" orient="auto"><path d="M 0 0 L 7 3.5 L 0 7 z" fill="currentColor"/></marker></defs><path v-for="path in paths" :key="path.id" class="dependency-path" :data-relation-id="path.id" :data-native="path.native" :d="path.d" fill="none" stroke="currentColor" stroke-width="1.7" marker-end="url(#grouped-dependency-arrow)"><title>{{path.title}}</title></path><path v-if="dragConnectorPath" class="proposed-dependency-path" :d="dragConnectorPath" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="4 3"/></svg>
           <div v-if="dragRange&&drag?.rowId" class="timeline-edit-ghost" :style="dragGhostStyle" aria-hidden="true"></div>
         </div>
@@ -620,7 +670,7 @@ function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.sourc
 .timeline-creation-tooltip{position:fixed;z-index:100;pointer-events:none;max-width:310px;background:var(--surface);border:1px solid var(--primary);box-shadow:0 4px 18px #0002;border-radius:7px;padding:8px 11px;font-size:12px;color:var(--text)}.timeline-creation-tooltip small{display:block;font-size:10px;color:var(--muted);margin-top:3px}
 
 .grouped-timeline{--list-width:var(--timeline-list-width,clamp(420px,34vw,560px));--status-width:108px;--due-width:78px;border:1px solid var(--border);border-radius:12px;background:var(--surface);overflow:hidden;min-width:0}
-.timeline-scroll{overflow:auto;max-height:max(320px,var(--timeline-viewport-height,calc(100dvh - 260px)));min-height:300px;border:0;border-radius:0;isolation:isolate;scrollbar-gutter:stable}
+.timeline-scroll{overflow:auto;overflow-anchor:none;max-height:max(320px,var(--timeline-viewport-height,calc(100dvh - 260px)));min-height:300px;border:0;border-radius:0;isolation:isolate;scrollbar-gutter:stable}
 .timeline-grid{display:grid;grid-template-columns:var(--list-width) minmax(var(--chart-min),1fr);min-width:calc(var(--list-width) + var(--chart-min));width:100%;gap:0;align-items:start}
 .timeline-head-name{position:sticky;top:0;left:0;z-index:12;height:var(--header-height);display:grid;grid-template-columns:minmax(0,1fr) var(--status-width) var(--due-width);background:var(--surface);border-bottom:1px solid var(--border);border-right:1px solid var(--border);padding:0;color:var(--text);font-size:13px;font-weight:500}
 .timeline-head-name>span{display:flex;align-items:center;padding:0 9px;border-right:1px solid var(--border);font-size:14px;letter-spacing:0;height:100%}.timeline-head-name>span:last-child{border-right:0}.timeline-title{justify-content:space-between;gap:5px}.timeline-title>strong{font-size:15px;font-weight:650;white-space:nowrap}.timeline-collapse-controls{display:flex;align-items:center;gap:0}.timeline-collapse-controls button{display:grid;place-items:center;width:25px;height:28px;padding:0;border:0;border-radius:6px;color:var(--muted);background:transparent}.timeline-collapse-controls button:hover{background:var(--hover);color:var(--text)}
@@ -722,4 +772,13 @@ function sourceLabel(record:WorkspaceRecord){return `${sourceLabels[record.sourc
 
 <style scoped>
 .timeline-days,.timeline-plot,.timeline-row-label,.timeline-group-label,.timeline-calendar-header{user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.timeline-list-entry.has-subtasks .timeline-item-text{padding-inline-start:calc(28px + var(--depth)*14px)}
+.timeline-subtask-toggle{position:absolute;inset-block:0;inset-inline-start:calc(var(--depth)*14px + 2px);width:24px;display:grid;place-items:center;padding:0;background:transparent;color:var(--muted);border:0}
+.timeline-subtask-toggle:hover,.timeline-subtask-toggle:focus-visible{color:var(--text);background:var(--hover)}
+.is-subtask .timeline-item-text>svg{border-inline-start:1px solid var(--border);box-sizing:content-box;padding-inline-start:5px}
+.list-collapsed .is-subtask .timeline-item-text>svg{border:0;padding:0}
+.list-collapsed .timeline-group-span::after{content:'';position:absolute;left:1px;top:6px;width:6px;height:6px;border-radius:50%;background:var(--work-status-color);pointer-events:none}
+.list-collapsed .timeline-item-text{position:relative}
+.list-collapsed .timeline-item-text::before{content:'';position:absolute;inset-inline-start:4px;top:25%;height:50%;width:3px;border-radius:2px;background:var(--work-status-color);pointer-events:none}
+.list-collapsed :is(.timeline-bar-title,.timeline-point-title,.timeline-unscheduled)::before{content:'';display:inline-block;vertical-align:1px;width:7px;height:7px;margin-inline-end:4px;border-radius:50%;background:var(--work-status-color);pointer-events:none}
 </style>

@@ -4,10 +4,10 @@ import {parseScopePreferences} from '@nextspace/core/scope-preferences.mjs'
 import {normalizeServerUrl} from '@nextspace/nextcloud-client'
 import {checkedDavCheckpoint} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
 import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
-import {publicTaskIdentity} from '@nextspace/core/identity.mjs'
+import {projectNativeIdentities,publicTaskIdentity} from '@nextspace/core/identity.mjs'
 import {validEventDetails, validCalendarScheduling} from '@nextspace/core/source-refresh.mjs'
 export {validRecord, validCollection, mergeSourceRefresh} from '@nextspace/core/source-refresh.mjs'
-import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
+import {jsonEqual,sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 
 export const SOURCES = Object.freeze(['tasks', 'calendar', 'deck', 'notes', 'collectives'])
 export const REFRESH_INTERVAL_MS = 60_000
@@ -76,8 +76,16 @@ export function createWorkerSnapshot() {
     const sameRecords = sameCollections && previous.privateRecords === state.records
     const records = sameRecords ? previous.records : clone(projectRecords(state.records, state.collections, access))
     const collections = sameCollections ? previous.collections : clone(projectCollections(state.collections, access))
-    previous = {access, serverUrl, username, privateRecords:state.records, privateCollections:state.collections, records, collections}
-    return {...clone(snapshotFields(state)), records, collections}
+    // Both maps are immutable controller publications. A status tick should
+    // not clone the full account identity registry before sending its delta.
+    const {workspace,recordIdAliases,...rest}=snapshotFields(state)
+    const sameAccount=previous && previous.serverUrl===serverUrl && previous.username===username
+    const detachedWorkspace=sameAccount && previous.workspace===workspace ? previous.detachedWorkspace : clone(workspace)
+    const detachedAliases=sameAccount && previous.recordIdAliases===recordIdAliases ? previous.detachedAliases : clone(recordIdAliases)
+    previous = {access, serverUrl, username, privateRecords:state.records, privateCollections:state.collections, records, collections,
+      workspace,recordIdAliases,detachedWorkspace,detachedAliases}
+    return {...clone(rest), ...(workspace!==undefined?{workspace:detachedWorkspace}:{}),
+      ...(recordIdAliases!==undefined?{recordIdAliases:detachedAliases}:{}), records, collections}
   }
 }
 
@@ -145,6 +153,136 @@ export function sourceCacheFingerprint(value) {
   const prepared = {...value, acknowledgedSequence:value.acknowledgedSequence || 0}
   const compact = value.version === 2 ? prepared : compactSourceCache(prepared)
   return sha256(JSON.stringify({...compact,statuses:compact.statuses.map(({lastSyncedAt,...status})=>status)}))
+}
+
+// The on-disk JSON omits optional undefined object fields and stores an
+// undefined array element as null, just like compactCopy.
+export function diskEqual(a,b) {
+  if (Object.is(a,b)) return true
+  if (!a || !b || typeof a!=='object' || typeof b!=='object') return false
+  if (Array.isArray(a) || Array.isArray(b))
+    return Array.isArray(a) && Array.isArray(b) && a.length===b.length && a.every((v,i)=>diskEqual(v??null,b[i]??null))
+  const keys=Object.keys(a).filter(k=>a[k]!==undefined)
+  return keys.length===Object.keys(b).filter(k=>b[k]!==undefined).length && keys.every(k=>Object.hasOwn(b,k)&&diskEqual(a[k],b[k]))
+}
+
+// Foreground publications replace native rows. Compare the last durable
+// values directly before allocating and hashing the compact archive again.
+// The small launch header records the latest successful refresh timestamps.
+export function sameSourceArchive(previous, next) {
+  if (!previous || !next || previous.accountKey !== next.accountKey ||
+      (previous.acknowledgedSequence || 0) !== (next.acknowledgedSequence || 0) ||
+      previous.calendarHistoryDays !== next.calendarHistoryDays) return false
+  const statuses = value => value.statuses.map(({lastSyncedAt,...status}) => status)
+  return diskEqual(previous.theme,next.theme) && diskEqual(statuses(previous),statuses(next)) &&
+    diskEqual(previous.davCheckpoint,next.davCheckpoint) && diskEqual(previous.collections,next.collections) &&
+    diskEqual(previous.records,next.records)
+}
+
+function projectIndependentRows(state, source, records) {
+  if (!state.metadata?.ready || !state.workspace?.identities || records.some(row =>
+    row.identity?.source!==source || !row.identity.key || row.nativeDependencies?.length || row.nativeDependents?.length || row.nativeRelatedIds?.length)) return
+  // Cross-family links and new legacy identities require the full registry pass.
+  try {
+    const identities=state.workspace.identities.filter(row=>row.source===source)
+    return projectNativeIdentities({identities},records,()=>{throw problem('New source identity.','UNAVAILABLE')}).records
+  } catch {return undefined}
+}
+
+// Keep the planner IDs of Notes and Collective pages while other sources are
+// still loading. Edits, deletions and permission changes use the merged data.
+export function projectContentPublication(previous, merged, selected) {
+  if (!selected.every(source=>source==='notes'||source==='collectives')) return merged
+  const rows=new Map()
+  for (const source of selected) {
+    const incoming=merged.records.filter(row=>row.source===source)
+    const projected=projectIndependentRows(previous,source,incoming)
+    if (projected?.length===incoming.length) incoming.forEach((row,index)=>rows.set(row,projected[index]))
+  }
+  const records=merged.records.map(row=>rows.get(row)??row)
+  return {...merged,records:diskEqual(previous.records,records)?previous.records:records,
+    collections:diskEqual(previous.collections,merged.collections)?previous.collections:merged.collections}
+}
+
+export function sameStoredFamily(previous, next, source) {
+  const rows = entries => entries.filter(item=>item.source===source)
+  const status = archive => rows(archive.statuses).map(({lastSyncedAt,cached,...values})=>values)
+  if(!diskEqual(status(previous),status(next)) || !diskEqual(rows(previous.collections),rows(next.collections)))return false
+  const saved=rows(previous.records),incoming=rows(next.records)
+  if(diskEqual(saved,incoming))return true
+  if(saved.length!==incoming.length)return false
+  // The connector returns native IDs; committed rows have passed through the
+  // planner's identity registry. Project only this family's isolated rows.
+  // A new identity or a link needing another family waits for the full commit.
+  return diskEqual(saved,projectIndependentRows(next,source,incoming))
+}
+
+// A Deck, planner or interrupted read does not own every DAV collection.
+// Retain the last certified membership only with exactly the same private
+// rows and collection authority that were stored alongside it.
+export function retainedArchiveCheckpoint(previous, next) {
+  const prior = previous?.davCheckpoint, live = next.davCheckpoint
+  if (!prior?.collections?.length || previous.accountKey !== next.accountKey || prior.accountKey !== next.accountKey ||
+      previous.calendarHistoryDays !== next.calendarHistoryDays ||
+      live && (live.accountKey !== prior.accountKey || live.projectionVersion !== prior.projectionVersion)) return live
+  const fresh = new Set(live?.collections.map(entry=>entry.href))
+  const missing = prior.collections.filter(entry=>!fresh.has(entry.href))
+  if (!missing.length) return live
+  const candidates = new Set(missing.map(entry=>entry.href))
+  const byCollection = archive => {
+    const groups = new Map(), owners = new Map()
+    for (const collection of archive.collections) {
+      const href = collection.remote?.href
+      if (!candidates.has(href) || !['tasks','calendar'].includes(collection.source)) continue
+      if (archive.statuses.some(status => status.source === collection.source &&
+          (status.permissionDenied || status.revokedCollectionIds?.includes(collection.id) || status.errorCode === 'AUTH' ||
+           status.errorCode === 'PERMISSION' && !Array.isArray(status.revokedCollectionIds)))) {
+        candidates.delete(href)
+        continue
+      }
+      if (!groups.has(href)) groups.set(href,{collections:new Map(),records:new Map()})
+      const group = groups.get(href)
+      group.collections.set(collection.id,collection)
+      owners.set(collection.id,group)
+    }
+    for (const row of archive.records) owners.get(row.collectionId)?.records.set(row.id,row)
+    return groups
+  }
+  const before = byCollection(previous), after = byCollection(next)
+  const same = (left,right) => left.size === right.size && [...left].every(([id,value])=>right.has(id)&&jsonEqual(value,right.get(id)))
+  let count=0, resources=0, tasks=0, events=0
+  const reserve = members => {
+    const additionalTasks=members.reduce((sum,row)=>sum+row.taskKeys.length,0)
+    const additionalEvents=members.reduce((sum,row)=>sum+row.eventKeys.length,0)
+    if (count>=64 || resources+members.length>50_000 || tasks+additionalTasks>10_000 || events+additionalEvents>10_000) return false
+    ++count;resources+=members.length;tasks+=additionalTasks;events+=additionalEvents
+    return true
+  }
+  for (const entry of live?.collections || []) if (!reserve(entry.resources)) return live
+  const retained = missing.filter(({href,resources:members})=>{
+    const a=before.get(href), b=after.get(href)
+    if (!candidates.has(href) || !a || !b || !same(a.collections,b.collections) || !same(a.records,b.records)) return false
+    return reserve(members)
+  })
+  return retained.length ? {...(live || prior),collections:[...(live?.collections || []),...retained]} : live
+}
+
+const restoreMessages = {
+  TIMEOUT:'Saved source data is still loading. The saved view remains available.',
+  CACHE_UNREADABLE:'Saved source data could not be read. Refresh to retry.',
+}
+export function sourceRestoreFailure(status, code) {
+  if (status.permissionDenied || status.revokedCollectionIds?.length || status.state==='error' && afterSourceArchiveRead(status)===status) return status
+  return {...status,state:status.state==='connected'?'connected':'error',errorCode:code,errorStage:'local-cache',message:restoreMessages[code]}
+}
+export function afterSourceArchiveRead(status) {
+  // An older archive or launch header can contain a transient *read* error.
+  // A successful read proves recovery of that operation only. Preserve a
+  // previous write failure, network failure or denial until its own retry.
+  if (status.errorStage!=='local-cache' || !Object.hasOwn(restoreMessages,status.errorCode) ||
+      status.message!==restoreMessages[status.errorCode] || status.permissionDenied || status.revokedCollectionIds?.length) return status
+  const {errorStage,errorCode,message,...rest} = status
+  return {...rest,state:Number.isFinite(Date.parse(status.lastSyncedAt))?'connected':'unavailable'}
 }
 
 export const compactCopy = (value, depth = 0) => {

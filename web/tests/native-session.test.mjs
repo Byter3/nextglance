@@ -17,7 +17,7 @@ const xml=rows=>new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:pa
 const json=(body,status=200,headers={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json',...headers}})
 const ocs=data=>json({ocs:{meta:{status:'ok',statuscode:100},data}})
 
-function httpFixture({withDeck=false,withAttachment=false}={}){
+function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,cardDiscussion}={}){
   const requests=[],unexpected=[],files=new Map();let version=1
   const workspace=createPlannerWorkspace();workspace.name='Example planning'
   const documents=splitWorkspace(workspace)
@@ -28,7 +28,7 @@ function httpFixture({withDeck=false,withAttachment=false}={}){
   let note={id:12,title:'Project brief',content:'Initial notes',category:'Projects',etag:'note-1',modified:1794640800,favorite:false,readonly:false}
   let card={id:7,stackId:3,title:'Review proposal',description:'Initial brief',type:'plain',owner:user,order:2,done:null,startdate:null,duedate:null,color:null,lastModified:10,labels:[],assignedUsers:[],dependentCards:[],permissions:{PERMISSION_EDIT:true}}
   let attachments=withAttachment?[{id:6,type:'file',cardId:7,data:'Fictional brief',extendedData:{fileid:40}}]:[]
-  const board={id:2,title:'Projects',color:'0082c9',permissions:{PERMISSION_EDIT:true},archived:false,deletedAt:0}
+  const board={id:2,title:'Projects',color:'0082c9',permissions:{PERMISSION_EDIT:!readonlyBoard},archived:false,deletedAt:0}
   let token='request-token-1'
   const fetch=async(url,options={})=>{
     const parsed=new URL(url),path=parsed.pathname,method=options.method||'GET',headers=new Headers(options.headers)
@@ -44,7 +44,17 @@ function httpFixture({withDeck=false,withAttachment=false}={}){
     if(path===`${base}/remote.php/dav/calendars/${user}/`&&method==='PROPFIND')return xml(row(path,'<d:resourcetype><d:collection/></d:resourcetype>'))
     const deckBase=`${base}/index.php/apps/deck/api/v1.0/boards`
     if(path===deckBase)return json(withDeck?[board]:[])
-    if(withDeck&&path===`${deckBase}/2`)return json(board)
+    if(cardDiscussion && path===`${base}/ocs/v2.php/apps/deck/api/v1.0/cards/7/comments` && method==='GET'){
+      assert.equal(headers.get('OCS-APIRequest'),'true')
+      assert.equal(parsed.searchParams.get('limit'),'20')
+      const offset=Number(parsed.searchParams.get('offset'))
+      return ocs(cardDiscussion.slice(offset,offset+20))
+    }
+    if(withDeck&&path===`${deckBase}/2`){
+      const etag=`"board-${card.lastModified}"`
+      if(headers.get('If-None-Match')===etag)return new Response(null,{status:304,headers:{ETag:etag}})
+      return json(board,200,{ETag:etag})
+    }
     if(withDeck&&path===`${deckBase}/2/stacks`)return json([{id:3,title:'Ready'},{id:4,title:'Doing'}].map(stack=>({...stack,cards:stack.id===card.stackId?[card]:[]})))
     const combinedCard=`${base}/index.php/apps/deck/api/v1.1/boards/2/stacks/3/cards/7`
     if(withAttachment&&path===combinedCard&&method==='GET')return json({...card,attachmentCount:attachments.length,attachments},200,{ETag:`"card-${card.lastModified}"`})
@@ -103,6 +113,31 @@ function httpFixture({withDeck=false,withAttachment=false}={}){
   }
   return {fetch,requests,unexpected,files,requestToken:()=>token,rotateToken(){token='request-token-2'},get note(){return note},changeNote(content){note={...note,content,etag:`note-${version++}`}},get card(){return card},changeCard(fields){card={...card,...fields,lastModified:card.lastModified+1}}}
 }
+
+test('installed session reads native card comments on demand through its installation, with pagination',async t=>{
+  const cardDiscussion=Array.from({length:21},(_,index)=>({id:21-index,objectId:7,message:`Discussion entry ${21-index}`,actorDisplayName:'Review team',creationDateTime:'2026-11-18T09:30:00Z'}))
+  const fixture=httpFixture({withDeck:true,readonlyBoard:true,cardDiscussion})
+  const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const state=await api.refresh()
+  const id=state.records.find(record=>record.kind==='card').id
+  assert.equal(state.records.find(record=>record.id===id).readonly,true)
+  const commentsCalls=()=>fixture.requests.filter(request=>request.path.endsWith('/comments'))
+  assert.equal(commentsCalls().length,0)
+  const before=fixture.requests.length
+  const first=await api.readDeckComments({id})
+  const second=await api.readDeckComments({id,offset:first.nextOffset})
+  assert.equal(first.comments.length,20)
+  assert.equal(first.nextOffset,20)
+  assert.equal(second.comments.length,1)
+  assert.equal(second.comments[0].message,'Discussion entry 1')
+  assert.equal(second.nextOffset,null)
+  assert.equal(commentsCalls().length,2)
+  assert.ok(fixture.requests.slice(before).every(request=>request.method==='GET'))
+  assert.doesNotMatch(JSON.stringify(await api.getState()),/Discussion entry/)
+  assert.deepEqual(fixture.unexpected,[])
+})
 
 const pageFilters={assignment:'all',includeUnassigned:false,unassignedBoardIds:[],hiddenCollectionIds:[],showCompleted:false,query:'',attention:'all',listKind:'all',statusIds:[]}
 const preferencePage=(base,scope,page,changes)=>{
@@ -174,6 +209,28 @@ test('real Web session move adopts destination and native revision before the ne
   fixture.changeCard({description:'Someone else edited this'})
   await assert.rejects(api.moveCard({id:card.id,stackId:'4'}),{code:'CONFLICT'})
   assert.equal(writes().length,3);assert.equal(fixture.card.description,'Someone else edited this')
+  assert.deepEqual(fixture.unexpected,[])
+})
+
+test('real Web Timeline follows changed Deck validators and refreshes only the requested board',async t=>{
+  const fixture=httpFixture({withDeck:true,withAttachment:true}),api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState();const loaded=await api.refresh(),card=loaded.records.find(item=>item.source==='deck')
+  const scope={from:Date.parse('2026-11-20T00:00:00Z'),to:Date.parse('2026-11-27T00:00:00Z'),collectionIds:[card.collectionId]}
+  const before=fixture.requests.length
+  const first=await api.checkTimeline(scope)
+  assert.match(first,/^[a-f0-9]{64}$/)
+  assert.equal(await api.checkTimeline(scope),first)
+  fixture.changeCard({title:'Edited in the shared board',attachmentCount:1})
+  assert.notEqual(await api.checkTimeline(scope),first)
+  assert.equal((await api.getState()).records.find(item=>item.id===card.id).title,card.title)
+  const latest=await api.refreshTimeline(scope)
+  assert.equal(latest.records.find(item=>item.id===card.id).title,'Edited in the shared board')
+  assert.equal(latest.records.find(item=>item.source==='notes').title,'Project brief')
+  const refreshRequests=fixture.requests.slice(before)
+  assert.ok(refreshRequests.some(({path,headers})=>path.endsWith('/boards/2')&&headers.get('If-None-Match')==='"board-10"'))
+  assert.ok(refreshRequests.some(({path})=>path.endsWith('/boards/2/stacks')))
+  assert.ok(refreshRequests.every(({method,path})=>method==='GET'&&!path.includes('/attachments')&&!path.includes('/remote.php/dav')&&!path.includes('/notes/api/')))
   assert.deepEqual(fixture.unexpected,[])
 })
 

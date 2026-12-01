@@ -3,6 +3,38 @@ import {hexColor} from './planner-schema.mjs'
 const MAX_THEME_IMAGE_BYTES = 2 * 1024 * 1024
 const THEME_PALETTE_KEYS = ['surfaceColor', 'textColor', 'mutedColor', 'hoverColor', 'borderColor', 'primaryColor', 'primaryTextColor', 'primaryLightColor', 'primaryLightTextColor']
 
+function paletteColors(palette, normalize) {
+  if (!palette || typeof palette !== 'object' || Array.isArray(palette)) return undefined
+  const colors = {}
+  for (const key of THEME_PALETTE_KEYS) {
+    const color = normalize(palette[key])
+    if (color) colors[key] = color
+  }
+  return Object.keys(colors).length ? colors : undefined
+}
+
+function opaqueRgb(value) {
+  if (!hexColor(value)) return undefined
+  let hex = value.slice(1).toLowerCase()
+  if (hex.length <= 4) hex = Array.from(hex, digit => digit + digit).join('')
+  if (hex.length === 8 && !hex.endsWith('ff')) return undefined
+  return '#' + hex.slice(0, 6)
+}
+
+/** Widget configuration needs the same mode precedence as the app and only color tokens. */
+export function widgetAppearance(state) {
+  const theme = state?.theme
+  const modes = [state?.workspace?.appearance?.mode, theme?.mode]
+  const appearance = {mode: modes.find(mode => mode === 'light' || mode === 'dark') ?? 'system'}
+  const accent = opaqueRgb(theme?.color)
+  if (accent) appearance.color = accent
+  for (const key of ['light', 'darkPalette']) {
+    const colors = paletteColors(theme?.[key], opaqueRgb)
+    if (colors) appearance[key] = colors
+  }
+  return appearance
+}
+
 function safeBackgroundDataUrl(value) {
   // Check the encoded limit before allocating decoded data. Only canonical
   // base64 raster images can cross the cache/renderer boundary; SVG is excluded.
@@ -37,11 +69,8 @@ export function normalizeTheme(theme) {
   const backgroundDataUrl = safeBackgroundDataUrl(theme.backgroundDataUrl)
   if (backgroundDataUrl) normalized.backgroundDataUrl = backgroundDataUrl
   for (const key of ['light', 'darkPalette']) {
-    const palette = theme[key]
-    if (!palette || typeof palette !== 'object' || Array.isArray(palette)) continue
-    const safePalette = {}
-    for (const field of THEME_PALETTE_KEYS) if (hexColor(palette[field])) safePalette[field] = palette[field].toLowerCase()
-    if (Object.keys(safePalette).length) normalized[key] = safePalette
+    const colors = paletteColors(theme[key], value => hexColor(value) ? value.toLowerCase() : undefined)
+    if (colors) normalized[key] = colors
   }
   for (const key of ['logoUrl', 'backgroundUrl']) {
     if (typeof theme[key] !== 'string' || theme[key].length > 4096) continue

@@ -42,6 +42,19 @@ export function timelineBandRuns(groups) {
 }
 
 /** Groups receive only the filtered hierarchy; never query hidden/source records. */
+/** Keep group counts and collapsed summaries aligned with the visible hierarchy. */
+export function groupTimelineSubtaskRows(groups, {parentByTask, childrenByCard}) {
+  if (!parentByTask.size) return groups
+  function place(group) {
+    const children = group.children.map(place).filter(child => child.count > 0)
+    const records = group.records.filter(record => !parentByTask.has(record.id))
+      .flatMap(record => [record, ...(childrenByCard.get(record.id) || [])])
+    const count = records.length + children.reduce((total, child) => total + child.count, 0)
+    return {...group, records, children, count}
+  }
+  return groups.map(place).filter(group => group.count > 0)
+}
+
 export function collapsedTimelineSpans(group,anchor,daysCount) {
   const records=new Map(),visit=node=>{for(const record of node.records||[])if(['task','card'].includes(record.kind))records.set(record.id,record);for(const child of node.children||[])visit(child)}
   visit(group)

@@ -1,4 +1,5 @@
 const CHUNK = 256 * 1024, MAX = 50 * 1024 * 1024
+const COMPRESS_BLOCK = 4 * CHUNK
 const fail = (message, code='CACHE_FORMAT') => Object.assign(new Error(message),{code})
 const checkPath = path => {if(typeof path!=='string'||!/^cache\/[a-f0-9]{64}\.[01]\.json$/.test(path))throw fail('Invalid private cache path.','SECURITY')}
 const encode = bytes => {
@@ -56,9 +57,29 @@ export function createChunkCacheFiles(call){
     async write(path,text,expected){
       if(typeof text!=='string')throw fail('Invalid private cache data.')
       const bytes=new TextEncoder().encode(text);if(bytes.length>MAX)throw fail('The saved cache exceeds its limit.','CACHE_TOO_LARGE')
-      const {token}=await operation('beginWrite',path,{size:bytes.length})
+      const {token,gzip}=await operation('beginWrite',path,{size:bytes.length})
       try{
-        for(let offset=0;offset<bytes.length;offset+=CHUNK)await operation('append',path,{token,offset,chunk:encode(bytes.subarray(offset,offset+CHUNK))})
+        const compress=gzip===true&&typeof CompressionStream!=='undefined'&&typeof Blob!=='undefined'&&typeof Response!=='undefined'&&bytes.length>=COMPRESS_BLOCK
+        for(let offset=0;offset<bytes.length;){
+          const block=bytes.subarray(offset,offset+(compress?COMPRESS_BLOCK:CHUNK))
+          if(compress&&block.length>CHUNK){
+            // Compress only the transfer. The on-disk generations retain the
+            // existing byte format for headless reads and version-checked CAS.
+            let compressed
+            try{
+              const stream=new Blob([block]).stream().pipeThrough(new CompressionStream('gzip'))
+              compressed=new Uint8Array(await new Response(stream).arrayBuffer())
+            }catch{/* An unavailable encoder falls back to the original bounded transfer. */}
+            if(compressed && compressed.length<=CHUNK){
+              await operation('appendGzip',path,{token,offset,length:block.length,chunk:encode(compressed)})
+              offset+=block.length
+              continue
+            }
+          }
+          for(let index=0;index<block.length;index+=CHUNK)
+            await operation('append',path,{token,offset:offset+index,chunk:encode(block.subarray(index,index+CHUNK))})
+          offset+=block.length
+        }
         const result=await operation('commit',path,{token,...(expected?{slots:expected.slots}:{})})
         return result?.revision
       }

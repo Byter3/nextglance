@@ -1,11 +1,15 @@
 /** Device-local sidebar presentation. The existing inline bit controls rows only. */
-export function restoreUnscheduledPresentation(saved,{allowInline=false,defaultInline=false}={}){
+export function restoreUnscheduledPresentation(saved,{allowInline=false,defaultInline=false,inlinePreferenceKey='inline'}={}){
   const state={open:true,width:260,inline:allowInline&&defaultInline}
   if(!saved||typeof saved!=='object'||Array.isArray(saved))return state
   if(typeof saved.open==='boolean')state.open=saved.open
   if(Number.isFinite(saved.width)&&saved.width>=120&&saved.width<=520)state.width=saved.width
-  if(allowInline&&typeof saved.inline==='boolean')state.inline=saved.inline
+  if(allowInline&&typeof saved[inlinePreferenceKey]==='boolean')state.inline=saved[inlinePreferenceKey]
   return state
+}
+
+export function savedUnscheduledPresentation({open,width,inline},inlinePreferenceKey='inline'){
+  return {open,width,[inlinePreferenceKey]:inline}
 }
 
 /** Showing the sidebar and filtering chart rows are independent intents. */

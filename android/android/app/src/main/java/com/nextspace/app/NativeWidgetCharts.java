@@ -12,6 +12,22 @@ final class NativeWidgetCharts {
     private static final LruCache<String,Bitmap> CACHE = new LruCache<>(4 * 1024 * 1024) {
         @Override protected int sizeOf(String key, Bitmap value) { return value.getAllocationByteCount(); }
     };
+    static boolean chartLabelsFit(JsonObject snapshot, NativeWidgetChartLayout.Grid grid, int workHeight, float fontScale, boolean requireTap) {
+        TextPaint paint=paint();
+        paint.setTypeface(MEDIUM);
+        return NativeWidgetChartLayout.labelsReachable(snapshot,grid,workHeight,fontScale,requireTap,(name,rect)->{
+            if (rect.width()<32) return false;
+            paint.setTextSize((rect.width()>120?12:11)*fontScale);
+            int availableLines=(int)((rect.height()-2)/Math.max(1,paint.descent()-paint.ascent()));
+            if (availableLines<1) return false;
+            var label=StaticLayout.Builder.obtain(name,0,name.length(),paint,(int)rect.width()-8)
+                .setIncludePad(false).build();
+            return label.getLineCount()<=Math.min(3,availableLines) && label.getHeight()<=rect.height()-2;
+        },(name,width)->{
+            paint.setTextSize(11*fontScale);
+            return !name.contains("\n") && paint.measureText(name)<=width;
+        });
+    }
     /** Overview uses one raster and one transform for both regions, including their common day axis. */
     static synchronized Bitmap calendar(JsonObject snapshot, NativeWidgetChartLayout.Grid grid, int workHeight, NativeWidgetChartLayout.Raster size, boolean dark, float fontScale, int weekendMask) {
         int height = grid.height() + workHeight;
@@ -25,6 +41,12 @@ final class NativeWidgetCharts {
             split = work.workColumns().split();
             if (split) paintSplitRanges(canvas, paint, snapshot, grid, work, workHeight, dark, fontScale, weekendMask);
             else paintRanges(canvas, paint, snapshot, grid, work, workHeight, dark, fontScale, weekendMask);
+            var axis = NativeWidgetPolicy.object(snapshot,"timelineAxis");
+            if (axis.has("nowFraction")) {
+                float x = (float)(grid.gutter() + (grid.width()-grid.gutter())*axis.get("nowFraction").getAsDouble());
+                paint.setColor(NativeWidgetViewport.NOW_RED); paint.setStrokeWidth(1.5f);
+                canvas.drawLine(x,work.header(),x,workHeight,paint);
+            }
             canvas.translate(0, workHeight);
         }
         int bookings = NativeWidgetPolicy.number(NativeWidgetPolicy.object(snapshot, "overview"), "bookings", 0);
@@ -102,6 +124,12 @@ final class NativeWidgetCharts {
         if (!grid.marks().isEmpty() && grid.hiddenAllDay() > 0 && grid.height() >= 68) {
             paint.setColor(muted); paint.setTextSize(9 * fontScale);
             text(canvas, paint, "+" + grid.hiddenAllDay() + " all-day · " + open, (float) grid.gutter() + 3, grid.height() - 4, grid.width() - (float) grid.gutter() - 6);
+        }
+        var now = grid.nowLine();
+        if (now != null) {
+            paint.setColor(NativeWidgetViewport.NOW_RED); paint.setStrokeWidth(1.5f);
+            canvas.drawLine((float)now.x()+1,(float)now.y(),(float)(now.x()+now.width())-1,(float)now.y(),paint);
+            canvas.drawCircle((float)now.x()+2,(float)now.y(),2,paint);
         }
         canvas.restore();
     }
@@ -214,9 +242,6 @@ final class NativeWidgetCharts {
             if (day.today()) {
                 paint.setColor((blue & 0xffffff) | 0x12000000);
                 canvas.drawRect(left, 0, right, height, paint);
-                paint.setColor((blue & 0xffffff) | 0x58000000);
-                paint.setStrokeWidth(1);
-                canvas.drawLine((left + right) / 2, plan.header(), (left + right) / 2, height, paint);
             }
             paint.setColor(lineColor); paint.setStrokeWidth(.65f);
             canvas.drawLine(left, 0, left, height, paint);

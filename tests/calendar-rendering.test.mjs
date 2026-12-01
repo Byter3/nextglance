@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {calendarTimedLayout,calendarDateWindow,calendarLaneWindow} from '../packages/core/src/calendar-rendering.mjs'
+import {calendarDragLayout,calendarTimedLayout,calendarDateWindow,calendarLaneWindow} from '../packages/core/src/calendar-rendering.mjs'
 
 const date=(day,hour=0,minute=0)=>new Date(2026,10,day,hour,minute)
 const item=(id,start,end)=>({id,start:+start,end:+end,record:{id,title:id},allDay:false,point:+start===+end,label:'Event',planned:false})
@@ -57,4 +57,30 @@ test('date indexing does not rescan every item for every buffered day',()=>{
   const layout=calendarTimedLayout(items,days)
   assert.equal([...layout.values()].reduce((sum,rows)=>sum+rows.length,0),1000)
   assert.ok(startReads<20000,`Indexed one-day items should avoid 270,000 full date scans; observed ${startReads} start reads`)
+})
+
+test('drag preview matches committed layout for ties, midnight, and a previously hidden plan', () => {
+  const days = [date(12), date(13), date(14), date(15)]
+  const event = (id, start, end) => ({id, title:id, kind:'event', start:start.toISOString(), end:end.toISOString()})
+  const records = [
+    event('first', date(13, 23), date(14)),
+    event('moving', date(12, 8), date(12, 9)),
+    event('last', date(13, 23), date(14)),
+    event('unrelated', date(15, 8), date(15, 10)),
+  ]
+  const plan = {id:'plan', recordId:'moving', start:records[1].start, end:records[1].end}
+  const initial = calendarDragLayout(records, [plan], days, 27.5)
+  const edit = {id:'moving', start:records[0].start, end:records[0].end}
+  const preview = initial.preview('moving', edit)
+  const committed = calendarDragLayout(records.map(row => row.id === edit.id ? {...row, ...edit} : row), [plan], days, 27.5)
+  assert.deepEqual(preview, committed.base)
+  assert.deepEqual(preview.timed.get(+days[0]).map(block => block.id), ['plan'])
+  assert.deepEqual(preview.timed.get(+days[1]).map(block => block.id), ['first', 'moving', 'last'])
+  for (const day of days.slice(2)) assert.equal(preview.timed.get(+day), initial.base.timed.get(+day))
+  assert.equal(preview.allDay, initial.base.allDay)
+  assert.deepEqual(initial.base.timed.get(+days[0]).map(block => block.id), ['moving'])
+
+  const planEdit = {...plan, start:edit.start, end:edit.end}
+  const movedPlan = initial.preview('moving', null, planEdit)
+  assert.deepEqual(movedPlan, calendarDragLayout(records, [planEdit], days, 27.5).base)
 })

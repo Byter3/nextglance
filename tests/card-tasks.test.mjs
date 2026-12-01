@@ -2,7 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
-import {checklistTaskCandidates,prepareCardTask,createCardTasks,readCardTaskEntry,pendingManualCardTaskEntries,taskCreationOptions,validateCardTaskReceipts} from '@nextspace/core/card-tasks.mjs'
+import {setSubtaskParent,subtaskRelations} from '@nextspace/core/subtasks.mjs'
+import {canQueueCardChecklist,checklistTaskCandidates,completeCardTaskReceipt,outstandingChecklistCreates,prepareCardTask,prepareCardTaskBatch,createCardTasks,readCardTaskEntry,pendingCardTaskPreviews,pendingManualCardTaskEntries,taskCreationOptions,validateCardTaskReceipts} from '@nextspace/core/card-tasks.mjs'
 const copy=value=>structuredClone(value)
 function fixture(){
   const workspace=createPlannerWorkspace(),card={id:'card',source:'deck',kind:'card',title:'Launch film',body:'- [ ] **Collect** footage\n- [x] Record sound',collectionId:'board'}
@@ -158,15 +159,16 @@ test('empty rendered checklist labels cannot create placeholder tasks',async()=>
   for(const candidate of rows)await assert.rejects(prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate}))
   assert.equal(f.creates,0)
 })
-test('cloud-confirmed reservation creates checked native task, links incoming, and does not recreate after unlink',async()=>{
+test('cloud-confirmed checklist creates a checked native subtask and does not recreate after unlink',async()=>{
   const f=fixture(),candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[1]
   const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate})
   assert.match(entry.receipt.requestId,/^[a-f0-9-]{14}8/)
   await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
   assert.equal(f.creates,1);assert.equal(f.state.records[1].completed,true)
-  assert.equal(f.state.workspace.relations[0].fromId,'card');assert.equal(f.state.workspace.relations[0].toId,'task-1')
-  f.state.workspace.relations=[]
-  await createCardTasks({api:f.api,cardId:'card',entries:[entry]});assert.equal(f.creates,1);assert.equal(f.state.workspace.relations.length,0)
+  assert.deepEqual(subtaskRelations(f.state.workspace,f.state.records).map(e=>[e.fromId,e.toId]),[['task-1','card']])
+  assert.equal(f.state.workspace.relations.length,0)
+  f.state.workspace=setSubtaskParent(f.state.workspace,f.state.records,'task-1',null)
+  await createCardTasks({api:f.api,cardId:'card',entries:[entry]});assert.equal(f.creates,1);assert.deepEqual(subtaskRelations(f.state.workspace),[])
 })
 test('uncertain native response retries same request; metadata failure retains recoverable reservation',async()=>{
   const f=fixture(),entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',title:'Write brief'})
@@ -193,11 +195,45 @@ test('account switch fences creation and receipt survives canonical card ID rema
 test('a single linked task is reused without changing completion; missing receipts never recreate',async()=>{
   const f=fixture();f.state.records.push({id:'t',kind:'task',source:'tasks',title:'Collect footage',completed:true});f.state.workspace.identities.push({id:'t',source:'tasks',key:'tasks:t'});f.state.workspace.relations.push({id:'r',type:'depends_on',fromId:'card',toId:'t'})
   let candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0];assert.equal(candidate.state,'existing')
+  assert.match(candidate.message,/add this existing task as a subtask and keep its dependency/)
   const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate,tags:['Do not assign']});await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
   assert.ok(!f.state.workspace.properties.card.cardTaskCategories)
   assert.equal(f.creates,0);assert.equal(f.state.records[1].completed,true)
+  assert.deepEqual(subtaskRelations(f.state.workspace,f.state.records).map(r=>[r.fromId,r.toId]),[['t','card']])
+  assert.deepEqual(f.state.workspace.relations.map(r=>[r.fromId,r.toId]),[['card','t']])
+  f.state.workspace=setSubtaskParent(f.state.workspace,f.state.records,'t',null)
+  candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0]
+  assert.match(candidate.message,/preserves its current links/)
+  await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
+  assert.deepEqual(subtaskRelations(f.state.workspace,f.state.records),[])
   f.state.records.pop();candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0];assert.equal(candidate.state,'unavailable')
   await assert.rejects(prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate}),/not loaded/)
+})
+test('first-time checklist reuse respects a parent assigned or detached after selection',async()=>{
+  const f=fixture(),{workspace,records}=f.state
+  records.push({id:'match',kind:'task',source:'tasks',title:'Collect footage',identity:{source:'tasks',key:'tasks:match'}},
+    {id:'other',kind:'card',source:'deck',title:'Delivery',identity:{source:'deck',key:'deck:other'}})
+  workspace.relations.push({id:'follow-up',type:'depends_on',fromId:'match',toId:'card'})
+  const [candidate]=await checklistTaskCandidates({...f.state,card:f.card})
+  const entry=await prepareCardTask({card:f.card,workspace,collectionId:'tasks',candidate})
+  for(const parent of ['other',null]){
+    f.state.workspace=setSubtaskParent(workspace,records,'match',parent)
+    const [current]=await checklistTaskCandidates({...f.state,card:f.card})
+    assert.equal(current.state,'unavailable')
+    await assert.rejects(createCardTasks({api:f.api,cardId:'card',entries:[entry]}),/parent changed/)
+    assert.equal(f.state.workspace.properties.card,undefined)
+    assert.deepEqual(f.state.workspace.relations,workspace.relations)
+  }
+  f.state.workspace=workspace
+  const otherCard=records.find(record=>record.id==='other')
+  otherCard.body='- [ ] Collect footage'
+  const [otherRow]=await checklistTaskCandidates({...f.state,card:otherCard})
+  const otherEntry=await prepareCardTask({card:otherCard,workspace,collectionId:'tasks',candidate:otherRow})
+  workspace.properties.other={checklistSubtasks:{[otherEntry.key]:true},cardTasks:{[otherEntry.key]:{...otherEntry.receipt,taskIdentityKey:'tasks:match'}}}
+  const [current]=await checklistTaskCandidates({...f.state,card:f.card})
+  assert.equal(current.state,'unavailable')
+  await assert.rejects(createCardTasks({api:f.api,cardId:'card',entries:[entry]}),/parent changed/)
+  assert.deepEqual(subtaskRelations(workspace,records).map(r=>r.toId),['other'])
 })
 test('receipt and native creation option validation rejects malformed inputs',()=>{
   assert.throws(()=>taskCreationOptions({completed:1}),/true or false/);assert.throws(()=>taskCreationOptions({requestId:'arbitrary'}),/valid task/)
@@ -205,6 +241,58 @@ test('receipt and native creation option validation rejects malformed inputs',()
 })
 test('server JSON property ordering does not change a reserved checklist request',async()=>{
   const f=fixture(),candidate=(await checklistTaskCandidates({...f.state,card:f.card}))[0],entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate})
-  f.state.workspace.properties.card={cardTasks:{[entry.key]:{...entry.receipt,checklist:{occurrence:1,text:candidate.text}}}}
+  f.state.workspace.properties.card={checklistSubtasks:{[entry.key]:true},cardTasks:{[entry.key]:{...entry.receipt,checklist:{occurrence:1,text:candidate.text}}}}
   await createCardTasks({api:f.api,cardId:'card',entries:[entry]});assert.equal(f.creates,1)
+})
+
+test('preparing a queued checklist freezes the whole selection and rejects a conflicting row or owner before publication',async()=>{
+  const f=fixture(),candidates=await checklistTaskCandidates({...f.state,card:f.card})
+  const entries=await Promise.all(candidates.map(candidate=>prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',tags:['Review'],candidate})))
+  const owner={serverUrl:f.state.connection.serverUrl,username:f.state.connection.username}
+  const batch=await prepareCardTaskBatch(f.state,'card',entries,owner)
+  assert.equal(batch.cardKey,'deck:17')
+  assert.deepEqual(batch.entries,entries)
+  assert.equal(batch.added,2)
+  assert.equal(f.state.workspace.properties.card,undefined)
+  const reserved={...f.state,workspace:batch.workspace}
+  const key=entries[0].key
+  const edits=entries.map(entry=>({checklistKey:entry.key,checklistCardId:'card',title:entry.receipt.title,status:'waiting'}))
+  edits[0].status='review'
+  const reopened=await checklistTaskCandidates({...f.state,card:f.card,pendingEdits:edits})
+  assert.deepEqual(reopened.map(row=>row.state),['pending','pending'])
+  assert.match(reopened[0].message,/review/i)
+  await assert.rejects(prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',candidate:reopened[1]}),/Waiting for Nextcloud/)
+  assert.deepEqual(pendingCardTaskPreviews(batch.workspace,edits).get('card'),[{key,title:entries[0].receipt.title,review:true},{key:entries[1].key,title:entries[1].receipt.title}])
+  assert.equal((await prepareCardTaskBatch(reserved,'card',entries,owner)).added,0)
+  await assert.rejects(prepareCardTaskBatch(reserved,'card',entries,{...owner,username:'different'}),/account changed/)
+  await assert.rejects(prepareCardTaskBatch(reserved,'card',[entries[0],{...entries[1],tags:[]}],owner),/changed on another device/)
+  assert.deepEqual(readCardTaskEntry(batch.workspace,'card',entries[1].key),entries[1])
+  const task={id:'task',kind:'task',source:'tasks',identity:{source:'tasks',key:'tasks:release'}}
+  const records=[f.card,task]
+  const accepted=completeCardTaskReceipt(batch.workspace,records,'card',entries[0],task)
+  assert.equal(accepted.linked,true)
+  const unlinked=setSubtaskParent(accepted.workspace,records,'task',null)
+  assert.equal(completeCardTaskReceipt(unlinked,records,'card',entries[0],task).workspace,unlinked)
+  const reopenedState={workspace:unlinked,records}
+  const confirmed=readCardTaskEntry(unlinked,'card',key)
+  assert.deepEqual(outstandingChecklistCreates(reopenedState,'card',entries),[entries[1]])
+  assert.deepEqual(outstandingChecklistCreates(reopenedState,'card',[confirmed]),[])
+  assert.equal(outstandingChecklistCreates({...reopenedState,records:[f.card]},'card',entries),null)
+  assert.equal(outstandingChecklistCreates(reopenedState,'card',[{...confirmed,tags:[]}]),null)
+  assert.equal(outstandingChecklistCreates(f.state,'card',[confirmed]),null)
+  assert.equal(outstandingChecklistCreates(reopenedState,'card',[{receipt:{}}]),null)
+  assert.deepEqual(pendingCardTaskPreviews(unlinked,edits).get('card'),[{key:entries[1].key,title:entries[1].receipt.title}])
+  const other={...task,id:'other',identity:{source:'tasks',key:'tasks:different'}}
+  assert.throws(()=>completeCardTaskReceipt(unlinked,[...records,other],'card',entries[0],other),/different native task/)
+})
+
+test('durable checklist submission requires an eligible direct account and prepared metadata',()=>{
+  const state={connection:{authorizationMethod:'direct',serverUrl:'https://cloud.example.test',username:'fixture'},queuedNativeOperations:['createTask'],metadata:{ready:true},storage:{syncStatus:'synced'}}
+  assert.equal(canQueueCardChecklist(state,true),true)
+  assert.equal(canQueueCardChecklist({...state,connection:{...state.connection,authorizationMethod:'files'}},true),false)
+  assert.equal(canQueueCardChecklist({...state,connection:{...state.connection,reconnectRequired:true}},true),false)
+  assert.equal(canQueueCardChecklist({...state,storage:{syncStatus:'conflict'}},true),false)
+  assert.equal(canQueueCardChecklist({...state,metadata:{ready:false}},true),false)
+  assert.equal(canQueueCardChecklist({...state,queuedNativeOperations:[]},true),false)
+  assert.equal(canQueueCardChecklist(state,false),false)
 })

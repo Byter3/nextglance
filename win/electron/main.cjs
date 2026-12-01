@@ -1,30 +1,32 @@
-const { app, BrowserWindow, ipcMain, shell, safeStorage, dialog, session } = require('electron')
+const { app, BrowserWindow, ipcMain, shell, safeStorage, dialog, session, Tray, Menu, screen, nativeTheme } = require('electron')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { randomUUID } = require('node:crypto')
 const fs = require('node:fs/promises')
 const { configureProfile } = require('./profile.cjs')
-const { safeUrl, trustedSender, LoginFlowRegistry } = require('./security.cjs')
+const { safeUrl, trustedSender, LoginFlowRegistry, deniedSource } = require('./security.cjs')
 const { OperationLanes } = require('./operation-lanes.cjs')
 const { createPageHandlers, removeDeniedPage } = require('./pages.cjs')
 const { createCalendarDeleteHandler } = require('./calendar-delete.cjs')
 const { createTaskDeleteHandler } = require('./task-delete.cjs')
+const { createDeckCommentsHandler } = require('./deck-comments.cjs')
 const { restoreSavedAccount } = require('./auth-restore.cjs')
 const { CalendarScheduler } = require('./scheduling.cjs')
 const { migrateDeckNoteLinks } = require('./note-link-migration.cjs')
 const { createViewPreferenceHandlers } = require('./view-preferences.cjs')
-const { createNativeEditQueue, projectNativeEdits } = require('./native-edit-queue.cjs')
+const { createNativeEditQueue, projectNativeEdits, publicNativeEditStatus } = require('./native-edit-queue.cjs')
 
 configureProfile(app)
 const testMode = !app.isPackaged && process.env.NEXTSPACE_TEST_MODE === '1'
-let window, store, client, connection = { connected: false }, mode = 'disconnected'
+let window, store, client, desktopWindows, connection = { connected: false }, mode = 'disconnected'
 let WorkspaceStore, accountScope, atomicWriteJson, NextcloudClient, beginLoginFlow, pollLoginFlow, calendarInterval, createPlannerWorkspace, createEmptyState, normalizeEventDetails, adoptCalendarSeriesEdit, normalizeEventAttendees, normalizeEventParticipation, taskCreationOptions, ViewPreferencesClient
 let taskDeleteOperation
 let recoverLocalEdit, deckDescriptionMatches
 let dataDirectory, credentialPath, credentialDirectory, activeCredentialPath, entryUrl, startupWarning
 const operations = new OperationLanes()
 let refreshPromise
-let SourceHistorySession, readCalendarHistory, saveCalendarHistory, createResourceCache, refreshSourceSession, historySession
+let SourceHistorySession, readCalendarHistory, saveCalendarHistory, calendarHistoryCovers, createResourceCache, refreshSourceSession, refreshTimelineSession, normalizeTimelineScope, historySession
+const timelineChecks = new Map(), timelineRefreshes = new Map(), boundedCalendarReads = new Map()
 const resourceCaches = new WeakMap()
 let verifiedSources = new Set()
 const loginFlows = new LoginFlowRegistry()
@@ -33,11 +35,20 @@ const scheduler = new CalendarScheduler({writeJson: (...args) => atomicWriteJson
 const nativeEdits = createNativeEditQueue({
   writeJson: (...args) => atomicWriteJson(...args),
   send: (entry, owner, current) => operations.run(() => sendNativeEdit(entry, owner, current)),
-  changed: () => {
-    if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('nextspace:stateChanged', state())
+  changed: phase => {
+    if (phase !== 'status' || !connection.connected) return sendWorkspaceUpdate()
+    if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+    window.webContents.send('nextspace:nativeQueueChanged', {
+      expectedAccount:{serverUrl:connection.serverUrl,username:connection.username},
+      pendingNativeEdits:publicNativeEditStatus(nativeEdits.entries(store), id=>store.resolveRecordId(id)),
+    })
   },
 })
 const cleanClone = value => structuredClone(value)
+
+function sendWorkspaceUpdate() {
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('nextspace:stateChanged', state())
+}
 
 function nativeClient(credentials, accountStore) {
   const resources = createResourceCache({directory:path.join(accountStore.directory,'source-resources'),serverUrl:credentials.serverUrl,writeJson:atomicWriteJson})
@@ -61,6 +72,10 @@ function boundedString(value, label, maximum, allowEmpty = false) {
 function inputObject(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid action input.')
   return value
+}
+function assertExpectedAccount(expected) {
+  if(expected===undefined)return
+  if(!connection.connected||expected?.serverUrl!==connection.serverUrl||expected?.username!==connection.username)throw new Error('The active account changed. Your draft was kept.')
 }
 function encryptCredentials(credentials) {
   if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend?.() === 'basic_text')) throw new Error('Secure system credential storage is unavailable. Enable Windows credential protection and restart NextGlance before connecting.')
@@ -88,18 +103,21 @@ function state() {
     resolveRecordId:id=>store.resolveRecordId(id),
   })
   const warning = nativeEdits.warning(store) || startupWarning
-  return {
+  const snapshot = {
     mode, workspace: current.workspace, revision: current.revision, recordIdAliases: store.recordIdAliases(), calendarHistoryDays: historySession?.days ?? null,
     ...queued, statuses: statuses.map(status => mode === 'live' && !verifiedSources.has(status.source) && status.state === 'connected' ? { ...status, state: 'unavailable', message: 'Cached from a previous session. Refresh to check this source before editing.' } : status),
     connection: cleanClone(connection), storage: { ...store.storage(), ...(warning ? { message: warning } : {}) },
     pendingSchedules: scheduler.pending(store).map(pending => ({...pending,recordId:store.resolveRecordId(pending.recordId)})),
     ...(current.cache.theme ? { theme: cleanClone(current.cache.theme) } : {}),
   }
+  desktopWindows?.observe(snapshot)
+  return snapshot
 }
 async function loadDisconnected() {
   const nextStore = await WorkspaceStore.open({ dataDir: dataDirectory, scope: 'local', initialState: createEmptyState() })
   await switchHistory(nextStore)
   store = nextStore; client = null; mode = 'disconnected'; connection = { connected: false }; verifiedSources = new Set()
+  desktopWindows?.activate(store)
   await nativeEdits.activate(store, false)
   await scheduler.load(store)
   return state()
@@ -116,6 +134,43 @@ async function refreshSources(selected = sourceNames) {
   refreshPromise = operation
   try { return await operation } finally { if (refreshPromise === operation) refreshPromise = undefined }
 }
+function withTimelineScope(input, pending, run) {
+  const scope = normalizeTimelineScope(input)
+  if (!scope) throw new Error('Choose a valid Timeline date range and sources.')
+  requireLiveConnection()
+  const activeStore = store, activeClient = client, sourceSession = historySession
+  const key = JSON.stringify(scope)
+  if (pending.has(key)) return pending.get(key)
+  const current = () => store===activeStore && client===activeClient && historySession===sourceSession && connection.connected
+  const operation = Promise.resolve().then(() => run(scope, activeClient, activeStore, sourceSession, current))
+    .finally(() => pending.delete(key))
+  pending.set(key, operation)
+  return operation
+}
+async function checkTimeline(input) {
+  if (mode!=='live'||!client||!connection.connected) return null
+  return withTimelineScope(input,timelineChecks,async(scope,activeClient,_owner,sourceSession,current)=>{
+    const ticket=sourceSession.ticket(), active=()=>current()&&ticket.current()
+    const revision=await activeClient.checkTimeline(scope,{isActive:active})
+    return active()?revision:null
+  })
+}
+function readTimelineSources(input, pending, sources) {
+  return withTimelineScope(input,pending,async(scope,activeClient,activeStore,sourceSession,current)=>{
+    const ticket=sourceSession.ticket(),active=()=>current()&&ticket.current()
+    const horizon=sourceSession.calendarHorizon
+    if(sources && horizon && calendarHistoryCovers(horizon.status,horizon.days,scope))return state()
+    const result=await refreshTimelineSession({store:activeStore,client:activeClient,session:sourceSession,current,scope,sources,resourceCache:resourceCaches.get(activeClient)})
+    if(!active()) throw new Error('The Timeline changed during refresh. Try again.')
+    if(!result.complete){
+      if(result.applied)sendWorkspaceUpdate()
+      throw new Error('Some Timeline sources could not refresh. Try again.')
+    }
+    return state()
+  })
+}
+const refreshTimeline = input => readTimelineSources(input,timelineRefreshes)
+const readCalendarWindow = input => readTimelineSources({from:input?.from,to:input?.to,collectionIds:input?.collectionIds ?? null},boundedCalendarReads,['calendar'])
 async function setCalendarHistoryDays(days) {
   if(mode!=='live'||!store.directory||connection.recoveryOnly)throw new Error('Reconnect your saved account before changing Calendar history.')
   const activeStore=store,session=historySession
@@ -148,23 +203,9 @@ async function commitSourceEdit(record, saved, {attachmentFileIds,returnState = 
 }
 async function commitCreatedItem(source, saved, collection, {returnState = true} = {}) {
   const {creationWarning, ...record} = await client.createdRecord(source, saved, collection)
-  await store.updateCache(cache => {
-    if (cache.statuses.some(status => status.source === source && (status.permissionDenied || status.revokedCollectionIds?.includes(record.collectionId)))) return cache
-    const collections = cache.collections.map(item=>saved?.verifiedCollection?.id===item.id&&saved.verifiedCollection.source===item.source&&saved.verifiedCollection.remote?.href===item.remote?.href?saved.verifiedCollection:item)
-    if (source === 'notes' && !collections.some(item => item.id === record.collectionId)) collections.push({id: record.collectionId, source: 'notes', title: record.collectionTitle, remote: {category: record.remote.category}})
-    // A retry can return the same native task under its protocol ID rather than
-    // its reconciled app UUID. Replace that identity before computing counts.
-    const records = [...cache.records.filter(item => item.id !== record.id && !(record.identity?.key && item.source === source && item.identity?.key === record.identity.key)), record]
-    return {...cache, collections, records, statuses: cache.statuses.map(status => status.source === source ? {...status, count: records.filter(item => item.source === source).length} : status)}
-  }, {returnSnapshot: false})
-  // Cache reconciliation assigns the durable app UUID. Return that identity so
-  // the UI can add a new item to an individually curated project immediately.
-  const created = store.snapshot().cache.records.find(item => item.source === source && item.identity?.key === record.identity?.key)
-  if (!created) throw new Error('The item was created, but its planner identity could not be resolved. Refresh before creating another item.')
-  if (returnState) return {...state(), createdRecordId: created.id, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
-}
-function deniedSource(statuses, source, collectionId) {
-  return statuses.some(status => status.source===source && (status.permissionDenied || status.revokedCollectionIds?.includes(collectionId)))
+  const createdRecordId = record.source === source ? await store.adoptCreatedRecord(record, saved?.verifiedCollection) : undefined
+  if (!createdRecordId) throw new Error('The item was created, but its planner identity could not be resolved. Refresh before creating another item.')
+  if (returnState) return {...state(), createdRecordId, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
 }
 function localEditCollection(owner, id, source) {
   const collection = owner.collectionSnapshot(id, source)
@@ -178,7 +219,6 @@ async function enqueueTask(input, change) {
   requireLiveConnection()
   const collection = localEditCollection(owner, boundedString(input.collectionId,'Source collection',2048), 'tasks')
   if (!collection?.remote?.href) throw new Error('Choose an available Nextcloud task list.')
-  if (input.expectedAccount && (input.expectedAccount.serverUrl!==connection.serverUrl || input.expectedAccount.username!==connection.username)) throw new Error('The active account changed. Your draft was kept.')
   const prepared = client.prepareTaskCreation(change, collection)
   const id = await nativeEdits.enqueue(owner, {id:randomUUID(),operation:'createTask',source:'tasks',collectionId:collection.id,destination:collection.remote.href,title:prepared.title.trim(),
     task:{description:prepared.description,start:change.start,due:change.due,completed:prepared.completed,tags:prepared.tags}})
@@ -243,6 +283,7 @@ async function connectAccount(input, loginEntry) {
   connectedClient.capabilities=candidate.capabilities;connectedClient.discovered=candidate.discovered
   await switchHistory(nextStore)
   store = nextStore; client = connectedClient; mode = 'live'; connection = { connected: true, serverUrl, username: canonicalUsername }; startupWarning = undefined; verifiedSources = new Set()
+  desktopWindows?.activate(store)
   await nativeEdits.activate(store, true)
   await scheduler.load(store)
   await store.syncWith(client, {returnSnapshot: false})
@@ -337,7 +378,15 @@ const handlers = {
     return state()
   },
   refresh: async () => refreshSources(),
-  saveWorkspace: async (workspace, expectedRevision) => { startupWarning = undefined; return store.saveWorkspace(workspace, expectedRevision) },
+  checkTimeline,
+  refreshTimeline,
+  readCalendarWindow,
+  saveWorkspace: async (workspace, expectedRevision, expectedAccount) => {
+    assertExpectedAccount(expectedAccount); startupWarning = undefined
+    const saved = await store.saveWorkspace(workspace, expectedRevision)
+    desktopWindows?.plannerSaved()
+    return saved
+  },
   connect: connectAccount,
   beginLogin: async (serverUrl, generation) => {
     safeUrl(serverUrl, true)
@@ -413,6 +462,10 @@ const handlers = {
     const record = readableRecord(input, 'deck')
     return rememberAttachments(record, await client.readDeckAttachments(record))
   },
+  readDeckComments: createDeckCommentsHandler(() => {
+    requireLiveConnection()
+    return {store, client}
+  }),
   attachDeckFile: async input => {
     inputObject(input)
     const record = currentRecord(input.id, 'deck')
@@ -513,6 +566,7 @@ const handlers = {
   },
   createTask: async input => {
     inputObject(input)
+    assertExpectedAccount(input.expectedAccount)
     const options = taskCreationOptions(input)
     const title = boundedString(input.title, 'Task title', 500)
     const due = input.due === undefined || input.due === '' ? undefined : boundedString(input.due, 'Task due date', 80)
@@ -609,7 +663,7 @@ const handlers = {
     const saved = await client.setDeckDependency({ fromId: from.id, toId: to.id, remove: input.remove === true }, from, to)
     return commitSourceEdit(from, saved)
   },
-  syncWorkspace: async () => { requireLiveConnection(); startupWarning = undefined; await store.syncWith(client, {returnSnapshot: false}); return state() },
+  syncWorkspace: async expectedAccount => { assertExpectedAccount(expectedAccount); requireLiveConnection(); startupWarning = undefined; await store.syncWith(client, {returnSnapshot: false}); return state() },
   exportWorkspace: async () => {
     const result = await dialog.showSaveDialog(window, { title: 'Export planner metadata', defaultPath: `NextGlance-planner-${new Date().toISOString().slice(0, 10)}.json`, filters: [{ name: 'JSON planner metadata', extensions: ['json'] }] })
     if (result.canceled || !result.filePath) return { exported: false }
@@ -639,7 +693,7 @@ function installBridge() {
         if (/authorization|basic [a-z0-9+/=]+|password[=:]|token[=:]/i.test(message)) throw new Error('The Nextcloud request failed. Check your connection and sign in again if necessary.')
         throw new Error(message.slice(0, 1200))
       }
-    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
+    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'checkTimeline', 'refreshTimeline', 'readCalendarWindow', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readDeckComments', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
     return operation
   })
 }
@@ -654,6 +708,7 @@ async function restoreConnection() {
   if (restored.kind === 'none') return false
   await switchHistory(restored.store)
   store = restored.store; client = restored.client; connection = restored.connection; mode = 'live'
+  desktopWindows?.activate(store)
   activeCredentialPath = restored.accountPath; verifiedSources = new Set(); startupWarning = undefined
   await scheduler.load(store)
   await nativeEdits.activate(store, Boolean(client && connection.connected))
@@ -675,6 +730,9 @@ async function createWindow() {
     if (url.split('#')[0] !== entryUrl.split('#')[0]) event.preventDefault()
   })
   if (!testMode) window.once('ready-to-show', () => window.show())
+  window.on('close', event => desktopWindows?.closeMain(event))
+  window.on('query-session-end', () => desktopWindows?.sessionEnding())
+  window.on('session-end', () => desktopWindows?.sessionEnding())
   window.on('closed', () => { window = null })
   window.webContents.on('will-prevent-unload', event => {
     const choice = dialog.showMessageBoxSync(window, {
@@ -686,12 +744,13 @@ async function createWindow() {
     // In Electron, preventing this event explicitly allows the unload that the
     // renderer blocked. The default preserves pending edits and keeps the app.
     if (choice === 1) event.preventDefault()
+    else desktopWindows?.cancelQuit()
   })
   await window.loadURL(entryUrl)
 }
 if (!app.requestSingleInstanceLock()) app.quit()
 else {
-  app.on('second-instance', () => { if (window && !testMode) { if (window.isMinimized()) window.restore(); window.focus() } })
+  app.on('second-instance', () => { if (window && !testMode) { if (window.isMinimized()) window.restore(); window.show(); window.focus() } })
   app.whenReady().then(async () => {
     const workspaceModule = await import('@nextspace/nextcloud-node/workspace.mjs')
     const connectorModule = await import('@nextspace/nextcloud-node/nextcloud.mjs')
@@ -702,9 +761,10 @@ else {
     ;({taskCreationOptions} = await import('@nextspace/core/card-tasks.mjs'))
     ;({taskDeleteOperation} = await import('@nextspace/core/native-operations.mjs'))
     ;({recoverLocalEdit,deckDescriptionMatches} = await import('@nextspace/core/record-edits.mjs'))
-    ;({SourceHistorySession,readCalendarHistory,saveCalendarHistory} = await import('./calendar-history.mjs'))
+    ;({SourceHistorySession,readCalendarHistory,saveCalendarHistory,calendarHistoryCovers} = await import('./calendar-history.mjs'))
     ;({createResourceCache} = await import('./resource-cache.mjs'))
-    ;({refreshNativeSources:refreshSourceSession} = await import('./source-refresh.mjs'))
+    ;({refreshNativeSources:refreshSourceSession,refreshTimelineSources:refreshTimelineSession} = await import('./source-refresh.mjs'))
+    ;({normalizeTimelineScope} = await import('@nextspace/core/timeline-refresh.mjs'))
     ;({ WorkspaceStore, accountScope, atomicWriteJson } = workspaceModule)
     ;({ NextcloudClient, beginLogin: beginLoginFlow, pollLogin: pollLoginFlow, calendarInterval } = connectorModule)
     ;({ createPlannerWorkspace, createEmptyState } = plannerModule)
@@ -714,12 +774,19 @@ else {
     credentialDirectory = path.join(dataDirectory, 'credentials')
     await fs.mkdir(credentialDirectory, { recursive: true, mode: 0o700 })
     if (!await restoreConnection()) await loadDisconnected()
-    installBridge(); await createWindow()
+    installBridge()
+    if (process.platform === 'win32') {
+      const {installFloatingHost} = await import('./floating-host.mjs')
+      desktopWindows = installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain:()=>window,getEntryUrl:()=>entryUrl,getStore:()=>store,getState:state,writeJson:atomicWriteJson})
+    }
+    const opening = createWindow()
+    desktopWindows?.activate(store)
+    await opening
   }).catch(error => {
     if (testMode) console.error('NextGlance test startup failed:', error.stack || error.message)
     else dialog.showErrorBox('NextGlance could not start', error.code === 'ERR_FILE_NOT_FOUND' ? 'Build the app first with pnpm build, then run pnpm desktop.' : 'NextGlance could not open its local workspace. Check the data folder permissions and restore a valid workspace backup if necessary. Existing files were preserved.')
     app.quit()
   })
-  app.on('activate', () => { if (!window && store) createWindow().catch(() => app.quit()) })
+  app.on('activate', () => { if (!window && store) createWindow().catch(() => app.quit());else desktopWindows?.showMain() })
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 }

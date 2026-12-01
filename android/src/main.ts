@@ -38,7 +38,7 @@ async function mount(){
     },
   } : undefined,
   selectAccount: api.isNative ? () => api.selectAccount() : undefined,
-  subscribe: listener => api.subscribe(listener),
+  subscribe: (listener,onFreshness) => api.subscribe(listener,onFreshness),
   takeWidgetAction: api.isNative ? () => api.takeWidgetAction() : undefined,
   weekendPreferences: api.isNative ? {
     read: async () => (await widgets.getWeekendMask()).mask,

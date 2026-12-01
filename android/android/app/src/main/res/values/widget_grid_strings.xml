@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <string name="widget_show_month_grid">Choose a day on the month grid</string>
+    <string name="widget_zoom_in">Zoom in on the current day</string>
+    <string name="widget_zoom_out">Zoom out to the full time range</string>
     <string name="widget_timeline_work">Tasks &amp; cards</string>
     <string name="widget_timeline_status">Status</string>
     <string name="widget_timeline_due">Due</string>

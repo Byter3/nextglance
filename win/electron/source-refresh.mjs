@@ -1,4 +1,6 @@
-import {reconcileRefreshedCache} from './security.cjs'
+import {isDeepStrictEqual} from 'node:util'
+import {mergeTimelineRefresh} from '@nextspace/core/timeline-refresh.mjs'
+import {reconcileRefreshedCache, fenceConcurrentDenials, preserveConcurrentCacheChanges} from './security.cjs'
 
 /** Source work runs outside the commit lock; history/account changes fence publication. */
 export async function refreshNativeSources({store,client,session,current,selected,sources,resourceCache,onVerified}) {
@@ -31,7 +33,36 @@ export async function refreshNativeSources({store,client,session,current,selecte
       for(const status of reconciled.cache.statuses)statuses.set(status.source,warning?{...status,message:`${status.message||''} ${warning}`.trim()}:status)
       return {...cache,...reconciled.cache,statuses:sources.map(source=>statuses.get(source)).filter(Boolean),...(incoming.davCheckpoint?{davCheckpoint:incoming.davCheckpoint}:{})}
     },{purgeBackup:incoming.statuses.some(status=>status.permissionDenied===true||status.revokedCollectionIds?.length),returnSnapshot:false})
+    if (selected.includes('calendar')) session.calendarHorizon=successful.has('calendar')?{days:ticket.days,status:incoming.statuses.find(status=>status.source==='calendar')}:undefined
     onVerified(successful,selected)
     return true
+  })
+}
+
+/** A Timeline read leaves the full-refresh checkpoint and unverified families alone. */
+export async function refreshTimelineSources({store,client,session,current,scope,sources,resourceCache}) {
+  const ticket=session.ticket(), active=()=>current()&&ticket.current(), before=store.cacheSnapshot()
+  let incoming
+  try { incoming=await client.readTimeline(scope,{isActive:active,...(sources?{sources}:{})}) }
+  // Resource indexes are disposable acceleration, not the committed view. A
+  // concurrent archive writer must not extend this scoped read's response time.
+  finally { void resourceCache?.flush().catch(()=>{}) }
+  return session.publish(async()=>{
+    if(!active()) return {applied:false,complete:false}
+    const complete=incoming.statuses.every(status=>status.state==='connected'&&!status.metadataStale||status.permissionDenied===true)
+    // Elide unchanged reads before invoking the store's atomic envelope writer.
+    // When a concurrent save wins the lock, recompute against its new cache.
+    function merge(cache) {
+      const fenced=fenceConcurrentDenials(before,cache,incoming)
+      const projected=mergeTimelineRefresh(cache,fenced,scope)
+      return {...cache,...preserveConcurrentCacheChanges(before,cache,projected,fenced)}
+    }
+    const currentCache=store.cacheSnapshot()
+    if(isDeepStrictEqual(currentCache,merge(currentCache))) return {applied:false,complete}
+    await store.updateCache(cache=>{
+      if(!active()) throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'})
+      return merge(cache)
+    },{purgeBackup:incoming.statuses.some(status=>status.permissionDenied===true||status.revokedCollectionIds?.length),returnSnapshot:false})
+    return {applied:true,complete}
   })
 }

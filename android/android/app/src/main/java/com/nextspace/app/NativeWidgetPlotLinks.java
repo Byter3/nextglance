@@ -9,7 +9,9 @@ final class NativeWidgetPlotLinks {
     private static final float ENTRY_LENGTH = 5;
     private static final float MIN_PLOT_WIDTH = 36;
 
-    record Row(String id, NativeWidgetPresentation.Range range, float centerY) {}
+    record Row(String id, NativeWidgetPresentation.Range range, float centerY, boolean undated) {
+        Row(String id, NativeWidgetPresentation.Range range, float centerY){this(id,range,centerY,false);}
+    }
     record Bounds(float left, float right) {
         boolean visible() { return right > left; }
     }
@@ -40,7 +42,8 @@ final class NativeWidgetPlotLinks {
         List<Bounds> bars = rows.stream().map(row -> bounds(row.range, plotWidth)).toList();
         boolean plotFits = plotWidth >= MIN_PLOT_WIDTH * Math.max(1, fontScale);
         var dependencies = NativeWidgetDependencies.plan(snapshot, ids, (prerequisite, dependent) ->
-            plotFits && bars.get(prerequisite).visible() && bars.get(dependent).visible()
+            plotFits && (rows.get(prerequisite).undated() || bars.get(prerequisite).visible())
+                && (rows.get(dependent).undated() || bars.get(dependent).visible())
                 && Math.abs(rows.get(prerequisite).centerY - rows.get(dependent).centerY) >= 8);
         List<Route> routes = dependencies.routes().stream().map(edge -> route(edge, rows, bars, plotWidth)).toList();
         return new Plan(routes, dependencies);
@@ -49,7 +52,8 @@ final class NativeWidgetPlotLinks {
     private static Route route(NativeWidgetDependencies.Route edge, List<Row> rows, List<Bounds> bars,
                                int plotWidth) {
         int from = edge.prerequisiteRow(), to = edge.dependentRow();
-        float x1 = bars.get(from).right, x2 = bars.get(to).left;
+        float x1 = bars.get(from).visible() ? bars.get(from).right : EDGE_PADDING;
+        float x2 = bars.get(to).visible() ? bars.get(to).left : EDGE_PADDING;
         float y1 = rows.get(from).centerY, y2 = rows.get(to).centerY;
         float exit = Math.min(plotWidth - 1, x1 + ENTRY_LENGTH + edge.lane() * 2);
         float entry = Math.max(1, x2 - ENTRY_LENGTH - edge.lane() * 2);

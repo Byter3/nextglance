@@ -2,9 +2,11 @@ import {cacheKey} from './account-cache-keys.mjs'
 import {DURABLE_OPERATIONS, canQueueDurableOperation, durableCollection, durableCreationSource, durableEditStatus, durablePendingRow, durableRecord, prepareDurableEdit, sameNativeRecord} from './durable-edits.mjs'
 import {problem,validCollection,validRecord} from './foundation.mjs'
 import {nativeKey} from './native-edits.mjs'
+import {prepareCardTaskBatch} from '@nextspace/core/card-tasks.mjs'
+import {prepareChecklistUpload} from './checklist-upload.mjs'
 
 /** The Activity observes persisted jobs. Only the platform runner sends them. */
-export function createDurableController({call, context, current, adopt, changed, timers, now, makeId}) {
+export function createDurableController({call, context, current, adopt, changed, reconcilePlanner, timers, now, makeId}) {
   let supported=false, rows=[], serial=Promise.resolve(), timer, previousProjection, savedProjection, visibleProjection, revision
   let inspection, queueVersion=0
   const partialAdoptions=new Set()
@@ -22,6 +24,10 @@ export function createDurableController({call, context, current, adopt, changed,
     if (key===lastKey && supports===supported) return
     rows=next;lastKey=key;supported=supports;previousProjection=undefined
     changed()
+    if (needsPlannerReconciliation()) reconcilePlanner?.()
+  }
+  function needsPlannerReconciliation() {
+    return rows.some(row=>row.entry.checklist && row.outcome?.code==='PLANNER_RECONCILE')
   }
   function schedule(delay) {
     timers.clearTimeout(timer);timer=undefined
@@ -80,17 +86,23 @@ export function createDurableController({call, context, current, adopt, changed,
   function hasPendingRecord(record) {
     return Boolean(record&&rows.some(row=>durablePendingRow(row)&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(record)))
   }
-  function project(state, canEdit) {
+  function project(state, canEdit, earlyTaskDestination, indexedEdit = false) {
     if (!supported&&!rows.length) return empty(state)
     canEdit=Boolean(canEdit&&supported)
     if (previousProjection?.rows===rows&&previousProjection.records===state.records&&previousProjection.collections===state.collections&&
-        previousProjection.statuses===state.statuses&&previousProjection.aliases===state.recordIdAliases&&previousProjection.canEdit===canEdit) return previousProjection.value
+        previousProjection.statuses===state.statuses&&previousProjection.aliases===state.recordIdAliases&&previousProjection.canEdit===canEdit&&previousProjection.indexedEdit===indexedEdit&&previousProjection.earlyTaskDestination===earlyTaskDestination) return previousProjection.value
     if (savedProjection?.records!==state.records||savedProjection.collections!==state.collections||
-        savedProjection.statuses!==state.statuses||savedProjection.canEdit!==canEdit) {
-      const collections=state.collections.map(collection=>({...collection,localEdit:Boolean(canEdit&&durableCollection(collection)&&!denied(state,collection.source,collection.id))}))
+        savedProjection.statuses!==state.statuses||savedProjection.supported!==supported||savedProjection.canEdit!==canEdit||savedProjection.indexedEdit!==indexedEdit||savedProjection.earlyTaskDestination!==earlyTaskDestination) {
+      const collections=state.collections.map(collection=>({...collection,localEdit:Boolean(
+        canEdit&&durableCollection(collection)&&!denied(state,collection.source,collection.id) || supported&&earlyTaskDestination?.(collection))}))
       const destinations=new Map(collections.map(collection=>[collection.id,collection]))
-      const records=state.records.map(record=>({...record,localEdit:Boolean(canEdit&&!denied(state,record.source,record.collectionId)&&durableRecord(record,destinations.get(record.collectionId)))}))
-      savedProjection={records:state.records,collections:state.collections,statuses:state.statuses,canEdit,value:{records,collections}}
+      const records=state.records.map(record=>({...record,localEdit:Boolean((canEdit||supported&&indexedEdit)&&!denied(state,record.source,record.collectionId)&&
+        durableRecord(record,destinations.get(record.collectionId),indexedEdit?state.connection.serverUrl:undefined))}))
+      const queuedNativeOperations = canEdit ? DURABLE_OPERATIONS : [
+        ...(supported&&earlyTaskDestination ? ['createTask'] : []),
+        ...(indexedEdit&&records.some(record=>record.localEdit) ? DURABLE_OPERATIONS.filter(operation=>!durableCreationSource(operation)) : []),
+      ]
+      savedProjection={records:state.records,collections:state.collections,statuses:state.statuses,supported,canEdit,indexedEdit,earlyTaskDestination,value:{records,collections,queuedNativeOperations}}
     }
     const pendingRows=rows.filter(durablePendingRow)
     const visible=pendingRows.filter(({entry,status})=>!denied(state,entry.collection.source,entry.collection.id)&&
@@ -111,10 +123,14 @@ export function createDurableController({call, context, current, adopt, changed,
       }):savedProjection.value.records
       visibleProjection={base:savedProjection,key:projectionKey,records:provisional.length?[...records,...provisional]:records}
     }
-    const value={collections:savedProjection.value.collections,records:visibleProjection.records,queuedNativeOperations:canEdit?DURABLE_OPERATIONS:[],
+    const value={collections:savedProjection.value.collections,records:visibleProjection.records,queuedNativeOperations:savedProjection.value.queuedNativeOperations,
       pendingNativeEdits:pendingRows.map(row=>{
         const edit=durableEditStatus(row,now())
         const {entry}=row
+        if(entry.checklist){
+          edit.checklistCardId=state.recordIdAliases?.[entry.checklist.card.id]??entry.checklist.card.id
+          edit.checklistKey=entry.checklist.entry.key
+        }
         if(denied(state,entry.collection.source,entry.collection.id)){
           const {title,conflicts,...visible}=edit
           return {...visible,status:'review',...(entry.optimistic?.title?{title:entry.optimistic.title}:{}),
@@ -122,8 +138,33 @@ export function createDurableController({call, context, current, adopt, changed,
         }
         return supported||edit.status==='review'?edit:{...edit,status:'waiting',message:'Background upload is unavailable with this Android provider. This edit is still saved on your device.'}
       })}
-    previousProjection={rows,records:state.records,collections:state.collections,statuses:state.statuses,aliases:state.recordIdAliases,canEdit,value}
+    previousProjection={rows,records:state.records,collections:state.collections,statuses:state.statuses,aliases:state.recordIdAliases,canEdit,indexedEdit,earlyTaskDestination,value}
     return value
+  }
+  async function enqueueChecklist(input,selected,getState,generation) {
+    return dispatch(async()=>{
+      if(!supported||!call||!current(selected)||!selected.active)throw problem('Reconnect to enable background checklist delivery.','UNAVAILABLE')
+      const state=getState()
+      const batch=await prepareCardTaskBatch(state,input.cardId,input.entries,input.expectedAccount)
+      const card=state.records.find(item=>item.id===batch.cardId)
+      if(denied(state,'deck',card.collectionId))throw problem('Access to this Deck card was revoked.','PERMISSION')
+      const key=cacheKey(selected.active)
+      const entries=batch.entries.map(entry=>{
+        const collection=state.collections.find(item=>item.source==='tasks'&&item.id===entry.receipt.collectionId)
+        if(!durableCollection(collection)||denied(state,'tasks',collection.id))throw problem('Choose a writable task list.','PERMISSION')
+        return prepareChecklistUpload(card,batch.cardKey,entry,collection,selected.active,key,generation)
+      })
+      if(!current(selected))throw problem('The selected Nextcloud account changed.','CANCELLED')
+      const reply=await call({operation:'enqueueChecklist',accountName:selected.active.name,entries})
+      if(!Array.isArray(reply?.entries)||reply.entries.length!==entries.length||reply.entries.some((row,i)=>row.entry?.id!==entries[i].id))
+        throw problem('The checklist save could not be verified. Reopen the checklist to retry the same requests.','CACHE_WRITE')
+      if(!current(selected))throw problem('The selected Nextcloud account changed.','CANCELLED')
+      ++queueVersion
+      revision=undefined
+      const submitted=new Set(entries.map(entry=>entry.id))
+      update([...rows.filter(row=>!submitted.has(row.entry.id)),...reply.entries],true)
+      schedule(250)
+    })
   }
   async function enqueue(operation,input,selected,state,resolveId) {
     if (!supported||!call||!selected.active||input?.requireRemote) return undefined
@@ -180,7 +221,7 @@ export function createDurableController({call, context, current, adopt, changed,
     void call({operation:'kick',accountName:active.name}).catch(()=>{})
     schedule(0)
   }
-  return {enqueue,action,project,hasPendingRecord,refresh,schedule,wake,reset}
+  return {enqueue,enqueueChecklist,action,needsPlannerReconciliation,project,hasPendingRecord,hasPending:()=>rows.length>0,refresh,schedule,wake,reset}
 }
 
 export function verifiedDurableOutcome(row, state) {

@@ -141,6 +141,9 @@ test('task and event commands cross the actual RPC runtime and retain acknowledg
   const state={...createEmptyState(),records:[{id:'created',source:'tasks',kind:'task',title:'Created task'}]}
   const runtime=installWorkerRuntime({postMessage:message=>queueMicrotask(()=>{for(const listener of handlers.get('message')||[])listener({data:message})}),addEventListener(_type,listener){workerListener=listener},removeEventListener(){}},{makeController:()=>({
     subscribe(){},subscribeSync(){},getState:async()=>state,dispose(){},
+    async readDeckComments({id,offset}){
+      return {comments:[{id:`${id}-comment`,author:'Reviewer',message:'Reviewed.',createdAt:'2030-06-10T09:00:00Z'}],nextOffset:offset+20}
+    },
     ...Object.fromEntries(['createTask','createCard','createEvent','updateDescription','respondToEvent','setDeckDependency','moveCard','updateTaskStatus','updateRecordAppearance','createDeckLabel','readRelatedResources','readPageAsset','exportWorkspace','refreshRecordForEdit'].map(method=>[method,async input=>{called.push({method,input});return {...state,...(method.startsWith('create')?{createdRecordId:'created',creationWarning:'Created; refresh before editing.'}:{}),...(method==='updateDescription'?{queuedNativeEditId:'queued-fixture'}:{})}}])),
   })})
   const worker={postMessage:message=>queueMicrotask(()=>workerListener({data:message})),terminate(){runtime.dispose()},addEventListener(type,listener){handlers.set(type,[...(handlers.get(type)||[]),listener])}}
@@ -154,6 +157,9 @@ test('task and event commands cross the actual RPC runtime and retain acknowledg
     if(method==='updateDescription')assert.equal(result.queuedNativeEditId,'queued-fixture')
   }
   assert.equal(called.length,14)
+  const page=await api.readDeckComments({id:'card',offset:20})
+  assert.equal(page.nextOffset,40);assert.equal(page.comments[0].id,'card-comment')
+  assert.ok(!JSON.stringify(await api.getState()).includes('Reviewed.'))
 })
 
 function fakeClock(){

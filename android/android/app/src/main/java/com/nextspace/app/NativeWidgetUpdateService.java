@@ -10,7 +10,8 @@ public class NativeWidgetUpdateService extends JobService {
     @Override public boolean onStartJob(JobParameters params) {
         Context context = getApplicationContext();
         if (params.getJobId() != NativeWidgetRollover.JOB_ID) {
-            NativeWidgetProjector.run(context, () -> jobFinished(params, false));
+            if(params.getExtras().getBoolean("setup",false))NativeWidgetProjector.runSetupJob(context,()->jobFinished(params,false));
+            else NativeWidgetProjector.run(context, () -> jobFinished(params, false));
             return true;
         }
         if (!NativeWidgetRollover.start(context)) return false;

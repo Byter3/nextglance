@@ -47,6 +47,10 @@ final class NativePlannerUploadRunner implements AutoCloseable {
             JsonObject start=new JsonObject(),input=new JsonObject();
             input.add("account",GSON.toJsonTree(session.account()));
             input.add("files",files());
+            String accountKey=NativeSyncRuntime.key(session);
+            var database=NativeSyncDatabase.forContext(session.context());
+            input.addProperty("plannerDocuments",true);
+            input.addProperty("checklistReconciliation",database.needsChecklistReconciliation(accountKey));
             input.addProperty("now",System.currentTimeMillis());
             input.addProperty("seed",UUID.randomUUID().toString());
             start.add("start",input);
@@ -72,6 +76,15 @@ final class NativePlannerUploadRunner implements AutoCloseable {
                     JsonObject value=switch(NativePlannerJobPolicy.text(call,"kind")) {
                         case "request" -> request(call);
                         case "store" -> store(call);
+                        case "readPlannerDocuments", "savePlannerDocuments" -> {
+                            boolean write = "savePlannerDocuments".equals(NativePlannerJobPolicy.text(call,"kind"));
+                            var entries = NativePlannerDocumentCache.access(database, accountKey, NativePlannerJobPolicy.text(call,"generation"),
+                                    call.getAsJsonArray("entries"), write, guard);
+                            var result = new JsonObject();
+                            if (write) result.addProperty("saved", true);
+                            else result.add("entries", entries);
+                            yield result;
+                        }
                         default -> throw denied();
                     };
                     response.add("value",value);

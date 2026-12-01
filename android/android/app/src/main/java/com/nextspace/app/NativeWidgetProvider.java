@@ -23,17 +23,26 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     private static final String GRID_ACCOUNT="com.nextspace.app.widget.grid.account";
     private static final String GRID_GENERATION="com.nextspace.app.widget.grid.generation";
     private static final String GRID_ROWS="com.nextspace.app.widget.grid.rows";
+    private static final String GRID_ZOOM="com.nextspace.app.widget.grid.zoom";
+    private static final String ZOOM_GENERATION="com.nextspace.app.widget.zoom.generation";
+    private static final Map<Integer,Object> renders=new HashMap<>();
     static boolean owns(Context c,int id){AppWidgetProviderInfo info=AppWidgetManager.getInstance(c).getAppWidgetInfo(id);return info!=null&&new ComponentName(c,NativeWidgetProvider.class).equals(info.provider);}
     static int[] ids(Context c){return AppWidgetManager.getInstance(c).getAppWidgetIds(new ComponentName(c,NativeWidgetProvider.class));}
     private static void refreshInstances(Context c){for(int id:ids(c))updateOne(c,id);}
-    static void refreshAll(Context c){refreshInstances(c);NativeWidgetRollover.reconcile(c);}
-    @Override public void onUpdate(Context c,AppWidgetManager manager,int[] ids){for(int id:ids)updateOne(c,id);NativeWidgetRollover.reconcile(c);}
+    static void refreshAll(Context c){refreshInstances(c);NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
+    @Override public void onUpdate(Context c,AppWidgetManager manager,int[] ids){for(int id:ids)updateOne(c,id);NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
     @Override public void onAppWidgetOptionsChanged(Context c,AppWidgetManager manager,int id,Bundle options){update(c,id);}
-    @Override public void onEnabled(Context c){NativeWidgetRollover.reconcile(c);}
-    @Override public void onDisabled(Context c){NativeWidgetRollover.reconcile(c);}
-    @Override public void onDeleted(Context c,int[] ids){try{new NativeWidgetStore(c).delete(ids);}catch(Exception ignored){}NativeWidgetRollover.reconcile(c);}
-    @Override public void onRestored(Context c,int[] oldIds,int[] newIds){try{new NativeWidgetStore(c).restore(oldIds,newIds);}catch(Exception ignored){}for(int id:newIds)updateOne(c,id);NativeWidgetProjector.schedule(c);NativeWidgetRollover.reconcile(c);}
+    @Override public void onEnabled(Context c){NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
+    @Override public void onDisabled(Context c){NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
+    @Override public void onDeleted(Context c,int[] ids){try{new NativeWidgetStore(c).delete(ids);}catch(Exception ignored){}NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
+    @Override public void onRestored(Context c,int[] oldIds,int[] newIds){try{new NativeWidgetStore(c).restore(oldIds,newIds);}catch(Exception ignored){}for(int id:newIds)updateOne(c,id);NativeWidgetProjector.schedule(c);NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
     @Override public void onReceive(Context c,Intent intent){
+        if(NativeWidgetClock.ACTION.equals(intent.getAction())){NativeWidgetClock.tick(c,goAsync());return;}
+        if(Intent.ACTION_MY_PACKAGE_REPLACED.equals(intent.getAction())){
+            refreshAll(c);
+            if(ids(c).length>0)NativeWidgetProjector.schedule(c);
+            return;
+        }
         if(SELECT_GRID_SURFACE.equals(intent.getAction())){
             selectGridSurface(c,intent);
             return;
@@ -41,8 +50,23 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         if(SELECT_MONTH_DAY.equals(intent.getAction())){
             int id=intent.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,0);
             try{
-                if(id>0&&owns(c,id)&&new NativeWidgetStore(c).selectMonthDate(id,intent.getIntExtra("generation",0),
-                    Objects.toString(intent.getStringExtra("accountKey"),""),Objects.toString(intent.getStringExtra("month"),""),Objects.toString(intent.getStringExtra("date"),"")))updateOne(c,id);
+                if(id>0 && owns(c,id)){
+                    int generation=intent.getIntExtra("generation",0);
+                    String account=Objects.toString(intent.getStringExtra("accountKey"),"");
+                    String month=Objects.toString(intent.getStringExtra("month"),""),date=Objects.toString(intent.getStringExtra("date"),"");
+                    var store=new NativeWidgetStore(c);
+                    boolean changed=store.selectMonthDate(id,generation,account,month,date);
+                    var manager=AppWidgetManager.getInstance(c);
+                    var options=manager.getAppWidgetOptions(id);
+                    if(options.getInt(GRID_GENERATION,0)!=generation || !options.getBoolean(GRID_ROWS,true)){
+                        var state=store.renderState(id);
+                        if(gridIdentityMatches(state.config(),generation,account) && date.equals(state.monthDate())
+                            && month.equals(NativeWidgetMonth.monthKey(NativeWidgetPolicy.object(state.snapshot(),"month")))){
+                            Bundle choice=new Bundle();choice.putInt(GRID_GENERATION,generation);choice.putBoolean(GRID_ROWS,true);
+                            manager.updateAppWidgetOptions(id,choice);
+                        }
+                    }else if(changed)updateOne(c,id);
+                }
             }catch(Exception ignored){/* An unavailable projection cannot change a widget's selection. */}
             return;
         }
@@ -74,32 +98,46 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     static void update(Context c,int id){
         updateOne(c,id);
         NativeWidgetRollover.reconcile(c);
+        NativeWidgetClock.reconcile(c);
     }
-    private static void updateOne(Context c,int id){
+    static void updateOne(Context c,int id){
+        Object ticket=new Object();
+        synchronized(renders){renders.put(id,ticket);}
         try{
             if(!owns(c,id))return;
             NativeWidgetStore.RenderState state=new NativeWidgetStore(c).renderState(id);
             AppWidgetManager manager=AppWidgetManager.getInstance(c);
             Bundle options=manager.getAppWidgetOptions(id);
             var choice=gridChoice(state.config(),options);
+            boolean focused=focused(state.config(),options);
+            JsonObject display=NativeWidgetViewport.display(state.snapshot(),Instant.now(),ZoneId.systemDefault(),focused);
+            // The transformed snapshot is display-only. Open actions are checked against the saved original.
+            state=new NativeWidgetStore.RenderState(state.config(),display,state.monthDate());
             List<NativeWidgetChartLayout.Size> supplied=new ArrayList<>();
             if(Build.VERSION.SDK_INT>=31){ArrayList<android.util.SizeF> suppliedSizes=options.getParcelableArrayList(AppWidgetManager.OPTION_APPWIDGET_SIZES);if(suppliedSizes!=null)for(android.util.SizeF option:suppliedSizes)if(Float.isFinite(option.getWidth())&&Float.isFinite(option.getHeight())&&option.getWidth()>=80&&option.getHeight()>=80&&option.getWidth()<=4096&&option.getHeight()<=4096)supplied.add(new NativeWidgetChartLayout.Size((int)Math.floor(option.getWidth()),(int)Math.floor(option.getHeight())));}
             boolean exact=!supplied.isEmpty();var portrait=legacySize(c,id,false);var landscape=legacySize(c,id,true);
             List<NativeWidgetChartLayout.Size> sizes=NativeWidgetChartLayout.sizes(exact?supplied:List.of(portrait,landscape),portrait);
             var metrics=c.getResources().getDisplayMetrics();long budget=NativeWidgetChartLayout.bitmapBudget(metrics.widthPixels,metrics.heightPixels)/sizes.size();
             RemoteViews views;
-            if(Build.VERSION.SDK_INT>=31&&exact){Map<android.util.SizeF,RemoteViews> variants=new LinkedHashMap<>();for(var size:sizes)variants.put(new android.util.SizeF(size.width(),size.height()),render(c,id,state,size,budget,true,choice));views=new RemoteViews(variants);}
-            else if(!portrait.equals(landscape))views=new RemoteViews(render(c,id,state,landscape,budget,false,choice),render(c,id,state,portrait,budget,false,choice));
-            else views=render(c,id,state,portrait,budget,false,choice);
-            manager.updateAppWidget(id,views);if(Build.VERSION.SDK_INT<31)manager.notifyAppWidgetViewDataChanged(id,R.id.widget_list);
+            if(Build.VERSION.SDK_INT>=31&&exact){Map<android.util.SizeF,RemoteViews> variants=new LinkedHashMap<>();for(var size:sizes)variants.put(new android.util.SizeF(size.width(),size.height()),render(c,id,state,size,budget,true,choice,focused));views=new RemoteViews(variants);}
+            else if(!portrait.equals(landscape))views=new RemoteViews(render(c,id,state,landscape,budget,false,choice,focused),render(c,id,state,portrait,budget,false,choice,focused));
+            else views=render(c,id,state,portrait,budget,false,choice,focused);
+            synchronized(renders){
+                if(renders.get(id)!=ticket)return;
+                manager.updateAppWidget(id,views);
+                if(Build.VERSION.SDK_INT<31)manager.notifyAppWidgetViewDataChanged(id,R.id.widget_list);
+            }
         }catch(Exception ignored){
             RemoteViews safe=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget);safe.setTextViewText(R.id.widget_title,"NextGlance");safe.setTextViewText(R.id.widget_context,"");safe.setTextViewText(R.id.widget_freshness,"");safe.setViewVisibility(R.id.widget_content,View.VISIBLE);safe.setViewVisibility(R.id.widget_footer,View.VISIBLE);safe.setViewVisibility(R.id.widget_settings,View.VISIBLE);safe.setViewVisibility(R.id.widget_settings_compact,View.GONE);safe.setContentDescription(R.id.widget_title,"NextGlance");safe.setContentDescription(R.id.widget_freshness,"");safe.setOnClickPendingIntent(R.id.widget_title,setup(c,id));
             for(int view:new int[]{R.id.widget_list,R.id.widget_month,R.id.widget_month_agenda,R.id.widget_overview,R.id.widget_timeline_axis,R.id.widget_timeline_split_header,R.id.widget_create,R.id.widget_freshness_compact,R.id.widget_grid_plan,R.id.widget_grid_switch})safe.setViewVisibility(view,View.GONE);
             for(int image:new int[]{R.id.widget_calendar_image,R.id.widget_timeline_axis,R.id.widget_timeline_split_axis})safe.setImageViewBitmap(image,null);safe.removeAllViews(R.id.widget_calendar_actions);
-            safe.removeAllViews(R.id.widget_month);safe.setViewVisibility(R.id.widget_empty,View.VISIBLE);safe.setTextViewText(R.id.widget_empty,"Open widget settings to prepare this saved view.");safe.setOnClickPendingIntent(R.id.widget_settings,setup(c,id));safe.setOnClickPendingIntent(R.id.widget_open,setup(c,id));AppWidgetManager.getInstance(c).updateAppWidget(id,safe);
+            safe.removeAllViews(R.id.widget_month);safe.setViewVisibility(R.id.widget_empty,View.VISIBLE);safe.setTextViewText(R.id.widget_empty,"Open widget settings to prepare this saved view.");safe.setOnClickPendingIntent(R.id.widget_settings,setup(c,id));safe.setOnClickPendingIntent(R.id.widget_open,setup(c,id));
+            synchronized(renders){if(renders.get(id)==ticket)AppWidgetManager.getInstance(c).updateAppWidget(id,safe);}
+        }finally{
+            synchronized(renders){renders.remove(id,ticket);}
         }
     }
-    private static RemoteViews render(Context c,int id,NativeWidgetStore.RenderState state,NativeWidgetChartLayout.Size size,long budget,boolean positioned,NativeWidgetChartLayout.GridChoice choice){
+    private static RemoteViews render(Context c,int id,NativeWidgetStore.RenderState state,NativeWidgetChartLayout.Size size,long budget,boolean positioned,NativeWidgetChartLayout.GridChoice choice,boolean focused){
             JsonObject config=state.config();
             boolean valid=NativeWidgetPolicy.validConfig(config)&&NativeWidgetStore.accountKey(c).equals(NativeWidgetPolicy.text(config,"accountKey",""));
             JsonObject snapshot=valid?state.snapshot():new JsonObject();
@@ -131,6 +169,13 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             views.setViewVisibility(R.id.widget_settings,footerSettings?View.GONE:View.VISIBLE);
             views.setViewVisibility(R.id.widget_settings_compact,footerSettings?View.VISIBLE:View.GONE);
             views.setViewVisibility(R.id.widget_grid_switch,View.GONE);
+            boolean zoom=ready && NativeWidgetViewport.timeChart(config) && (focused || NativeWidgetViewport.canFocus(snapshot)) && width>=216;
+            views.setViewVisibility(R.id.widget_zoom,zoom?View.VISIBLE:View.GONE);
+            if(zoom){
+                icon(c,views,R.id.widget_zoom,focused?R.drawable.widget_zoom_out:R.drawable.widget_zoom_in,blue);
+                views.setContentDescription(R.id.widget_zoom,c.getString(focused?R.string.widget_zoom_out:R.string.widget_zoom_in));
+                views.setOnClickPendingIntent(R.id.widget_zoom,zoomSelection(c,config,!focused));
+            }
             views.setViewVisibility(R.id.widget_footer,layout.compact()?View.GONE:View.VISIBLE);
             views.setViewVisibility(R.id.widget_freshness_compact,layout.compact()&&NativeWidgetPresentation.compactFooter(page,height)?View.VISIBLE:View.GONE);
             views.setViewVisibility(R.id.widget_freshness,footerSettings?View.GONE:View.VISIBLE);
@@ -145,11 +190,19 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             views.setTextViewText(R.id.widget_overview_bookings,bookings);views.setTextViewText(R.id.widget_overview_work,work);
             for(int view:new int[]{R.id.widget_overview_bookings,R.id.widget_overview_work}){views.setTextColor(view,ink);views.setInt(view,"setBackgroundResource",dark?R.drawable.widget_card_dark:R.drawable.widget_card_light);}
             JsonObject axis=NativeWidgetPolicy.object(snapshot,"timelineAxis");
-            var timeline=layout.timeline()?NativeWidgetPresentation.timeline(snapshot,layout.width(),c.getResources().getConfiguration().fontScale,budget,Build.VERSION.SDK_INT>=31):null;
+            var timeline=layout.timeline()?NativeWidgetPresentation.launcherTimeline(snapshot,layout.width(),c.getResources().getConfiguration().fontScale,budget,Build.VERSION.SDK_INT>=31,false,timelineTitleHeight(c)):null;
+            if(timeline!=null && timeline.split() && ready){
+                boolean compact=choice==NativeWidgetChartLayout.GridChoice.ROWS;
+                if(compact)timeline=NativeWidgetPresentation.timeline(snapshot,layout.width(),c.getResources().getConfiguration().fontScale,budget,false);
+                views.setViewVisibility(R.id.widget_grid_switch,View.VISIBLE);
+                icon(c,views,R.id.widget_grid_switch,compact?R.drawable.widget_icon_event:R.drawable.widget_icon_list,blue);
+                views.setContentDescription(R.id.widget_grid_switch,c.getString(compact?R.string.widget_show_chart:R.string.widget_show_rows));
+                views.setOnClickPendingIntent(R.id.widget_grid_switch,gridSelection(c,config,!compact));
+            }
             boolean splitTimeline=timeline!=null&&timeline.split();
             views.setViewVisibility(R.id.widget_timeline_axis,timeline!=null&&!axis.isEmpty()&&!splitTimeline?View.VISIBLE:View.GONE);
             views.setViewVisibility(R.id.widget_timeline_split_header,splitTimeline?View.VISIBLE:View.GONE);
-            if(Build.VERSION.SDK_INT>=31&&splitTimeline){
+            if(splitTimeline){
                 bindSplitTimelineHeader(c,views,axis,timeline,dark,ink,muted);
             }else if(timeline!=null&&!axis.isEmpty()){
                 views.setImageViewBitmap(R.id.widget_timeline_axis,timelineChart(c,axis,new JsonObject(),timeline.chartWidth(),
@@ -178,6 +231,11 @@ public class NativeWidgetProvider extends AppWidgetProvider {
                 var grid=NativeWidgetChartLayout.grid(NativeWidgetPolicy.object(snapshot,"calendarGrid"),contentWidth,
                     Math.max(1,chrome.calendar()-1),overviewPage,fontScale);
                 var presentation=NativeWidgetChartLayout.gridPresentation(grid,fontScale,positioned,overviewPage,choice);
+                if(overviewPage && presentation.switchable() && !NativeWidgetCharts.chartLabelsFit(snapshot,grid,chrome.work(),fontScale,false))
+                    presentation=new NativeWidgetChartLayout.GridPresentation(false,false);
+                else if(overviewPage && presentation.chart() && choice==NativeWidgetChartLayout.GridChoice.AUTOMATIC &&
+                    !NativeWidgetCharts.chartLabelsFit(snapshot,grid,chrome.work(),fontScale,true))
+                    presentation=new NativeWidgetChartLayout.GridPresentation(true,false);
                 if(presentation.switchable()){
                     views.setViewVisibility(R.id.widget_grid_switch,View.VISIBLE);
                     icon(c,views,R.id.widget_grid_switch,presentation.chart()?R.drawable.widget_icon_list:R.drawable.widget_icon_event,blue);
@@ -195,24 +253,36 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             JsonObject month=NativeWidgetPolicy.object(snapshot,"month");
             JsonArray cells=NativeWidgetPolicy.array(month,"cells");
             if(available&&!state.monthDate().isEmpty()&&cells.size()>0){
-                boolean grid=NativeWidgetPolicy.showMonthGrid(width,height);
-                boolean agenda=!grid||NativeWidgetPresentation.monthAgenda(height,(cells.size()+6)/7,c.getResources().getConfiguration().fontScale);
+                boolean canShowGrid=NativeWidgetPolicy.showMonthGrid(width,height);
+                boolean canShowBoth=canShowGrid && NativeWidgetPresentation.monthAgenda(height,(cells.size()+6)/7,c.getResources().getConfiguration().fontScale);
+                boolean grid=canShowGrid && (canShowBoth || choice!=NativeWidgetChartLayout.GridChoice.ROWS);
+                if(canShowGrid && !canShowBoth){
+                    views.setViewVisibility(R.id.widget_grid_switch,View.VISIBLE);
+                    icon(c,views,R.id.widget_grid_switch,grid?R.drawable.widget_icon_list:R.drawable.widget_icon_event,blue);
+                    views.setContentDescription(R.id.widget_grid_switch,c.getString(grid?R.string.widget_show_rows:R.string.widget_show_month_grid));
+                    views.setOnClickPendingIntent(R.id.widget_grid_switch,gridSelection(c,config,grid));
+                }
                 String monthLabel=NativeWidgetPolicy.text(month,"label","Calendar");
-                views.setTextViewText(R.id.widget_context,monthLabel+" \u00b7 "+(grid?context:c.getString(R.string.widget_enlarge_month)));
+                views.setTextViewText(R.id.widget_context,monthLabel+" \u00b7 "+(canShowGrid?context:c.getString(R.string.widget_enlarge_month)));
                 views.setViewVisibility(R.id.widget_context,View.VISIBLE);
-                if(grid)renderMonth(c,views,config,month,state.monthDate(),agenda,ink,muted,blue);
-                if(agenda){
-                    rows=NativeWidgetMonth.itinerary(snapshot,state.monthDate());
-                    renderMonthAgenda(c,views,config,NativeWidgetMonth.cell(month,state.monthDate()),state.monthDate(),rows.size(),height,ink,muted,blue);
-                    bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,true,null);
-                }else views.setViewVisibility(R.id.widget_content,View.GONE);
+                if(grid){
+                    int cellHeight=NativeWidgetPresentation.monthCellHeight(height,(cells.size()+6)/7);
+                    renderMonth(c,views,config,month,state.monthDate(),cellHeight,ink,muted,blue);
+                }
+                if(grid && !canShowBoth){views.setViewVisibility(R.id.widget_content,View.GONE);return views;}
+                rows=NativeWidgetMonth.itinerary(snapshot,state.monthDate());
+                renderMonthAgenda(c,views,config,NativeWidgetMonth.cell(month,state.monthDate()),state.monthDate(),rows.size(),height,ink,muted,blue);
+                bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,true,null);
             }else bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,false,timeline);
             return views;
     }
     private static void bindRows(Context c,int id,RemoteViews views,JsonObject config,JsonObject snapshot,JsonArray rows,int width,long budget,
                                  boolean monthAgenda, NativeWidgetPresentation.Timeline timeline){
         int flags=PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0);
-        views.setPendingIntentTemplate(R.id.widget_list,PendingIntent.getActivity(c,id,action(c,config,"item"),flags));
+        Intent tap=action(c,config,"item");
+        if(Set.of("timeline","list").contains(NativeWidgetPolicy.text(config,"page","")))
+            tap.setClass(c,NativeWidgetRowActionActivity.class).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_NO_ANIMATION);
+        views.setPendingIntentTemplate(R.id.widget_list,PendingIntent.getActivity(c,id,tap,flags));
         if(Build.VERSION.SDK_INT>=31){
             RemoteViews.RemoteCollectionItems.Builder items=new RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(NativeWidgetPresentation.ROW_LAYOUT_COUNT);
             for(int position=0;position<rows.size();position++)if(rows.get(position).isJsonObject())
@@ -270,10 +340,21 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             for(var mark:NativeWidgetChartLayout.overviewActionable(snapshot,grid,workHeight,fontScale,fit,density))addHit(c,views,config,mark.rect(),"item",mark.recordId(),labels.getOrDefault(mark.recordId(),mark.title()));
         }
     }
-    private static NativeWidgetChartLayout.GridChoice gridChoice(JsonObject config,Bundle options){
+    static NativeWidgetChartLayout.GridChoice gridChoice(JsonObject config,Bundle options){
         if(!options.containsKey(GRID_ROWS)||options.getInt(GRID_GENERATION,0)!=NativeWidgetPolicy.number(config,"generation",-1))
             return NativeWidgetChartLayout.GridChoice.AUTOMATIC;
         return options.getBoolean(GRID_ROWS)?NativeWidgetChartLayout.GridChoice.ROWS:NativeWidgetChartLayout.GridChoice.CHART;
+    }
+    static boolean focused(JsonObject config,Bundle options){
+        return options.getInt(ZOOM_GENERATION,0)==NativeWidgetPolicy.number(config,"generation",-1)&&options.getBoolean(GRID_ZOOM,false);
+    }
+    private static NativeWidgetPresentation.TitleHeight timelineTitleHeight(Context c){
+        android.text.TextPaint paint=new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
+        paint.setTypeface(android.graphics.Typeface.create("sans-serif-medium",android.graphics.Typeface.NORMAL));
+        var metrics=c.getResources().getDisplayMetrics();
+        paint.setTextSize(android.util.TypedValue.applyDimension(android.util.TypedValue.COMPLEX_UNIT_SP,13,metrics));
+        return (title,width)->(int)Math.ceil(android.text.StaticLayout.Builder.obtain(title,0,title.length(),paint,dp(c,width))
+            .setIncludePad(false).build().getHeight()/metrics.density);
     }
     private static boolean gridIdentityMatches(JsonObject config,int generation,String account){
         return NativeWidgetPolicy.validConfig(config)&&generation==NativeWidgetPolicy.number(config,"generation",-1)
@@ -285,11 +366,27 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         String account=Objects.toString(intent.getStringExtra(GRID_ACCOUNT),"");
         if(id<=0||!owns(c,id)||!account.equals(NativeWidgetStore.accountKey(c)))return;
         JsonObject config=new NativeWidgetStore(c).config(id);
-        if(!gridIdentityMatches(config,generation,account)||!intent.hasExtra(GRID_ROWS))return;
+        if(!gridIdentityMatches(config,generation,account))return;
         Bundle options=new Bundle();
-        options.putInt(GRID_GENERATION,generation);
-        options.putBoolean(GRID_ROWS,intent.getBooleanExtra(GRID_ROWS,true));
+        if(intent.hasExtra(GRID_ZOOM)){
+            boolean zoom=intent.getBooleanExtra(GRID_ZOOM,false);
+            options.putInt(ZOOM_GENERATION,generation);
+            options.putBoolean(GRID_ZOOM,zoom);
+            if(zoom){options.putInt(GRID_GENERATION,generation);options.putBoolean(GRID_ROWS,false);}
+            else options.putInt(GRID_GENERATION,0);
+        }else if(intent.hasExtra(GRID_ROWS)){
+            options.putInt(GRID_GENERATION,generation);
+            options.putBoolean(GRID_ROWS,intent.getBooleanExtra(GRID_ROWS,true));
+        }else return;
         AppWidgetManager.getInstance(c).updateAppWidgetOptions(id,options);
+    }
+    private static PendingIntent zoomSelection(Context c,JsonObject config,boolean focus){
+        int id=NativeWidgetPolicy.number(config,"widgetId",0),generation=NativeWidgetPolicy.number(config,"generation",0);
+        String account=NativeWidgetPolicy.text(config,"accountKey","");
+        Intent intent=new Intent(c,NativeWidgetProvider.class).setAction(SELECT_GRID_SURFACE)
+            .setData(Uri.parse("nextglance-widget://zoom/"+id+"/"+generation+"/"+account+"/"+focus))
+            .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,id).putExtra(GRID_GENERATION,generation).putExtra(GRID_ACCOUNT,account).putExtra(GRID_ZOOM,focus);
+        return PendingIntent.getBroadcast(c,0,intent,PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
     }
     private static PendingIntent gridSelection(Context c,JsonObject config,boolean rows){
         int id=NativeWidgetPolicy.number(config,"widgetId",0),generation=NativeWidgetPolicy.number(config,"generation",0);
@@ -341,13 +438,13 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         views.setViewVisibility(R.id.widget_settings,View.VISIBLE);
         views.setViewVisibility(R.id.widget_settings_compact,View.GONE);
     }
-    private static void renderMonth(Context c,RemoteViews views,JsonObject config,JsonObject month,String selectedDate,boolean agenda,int ink,int muted,int blue){
+    private static void renderMonth(Context c,RemoteViews views,JsonObject config,JsonObject month,String selectedDate,int cellHeight,int ink,int muted,int blue){
         views.setViewVisibility(R.id.widget_month,View.VISIBLE);views.removeAllViews(R.id.widget_month);
         views.setInt(R.id.widget_month,"setBackgroundResource",dark(c,config)?R.drawable.widget_card_dark:R.drawable.widget_card_light);
         int weekendMask=NativeAppearancePreferences.weekendMask(c),weekdayIndex=0;JsonArray cells=NativeWidgetPolicy.array(month,"cells");
         RemoteViews weekdays=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_week);
         for(JsonElement label:NativeWidgetPolicy.array(month,"weekdays")){
-            RemoteViews day=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_day);day.setTextViewText(R.id.widget_day,label.getAsString());day.setTextColor(R.id.widget_day,muted);
+            RemoteViews day=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_day);day.setInt(R.id.widget_day,"setHeight",dp(c,cellHeight));day.setTextViewText(R.id.widget_day,label.getAsString());day.setTextColor(R.id.widget_day,muted);
             String date=weekdayIndex<cells.size()?NativeWidgetPolicy.text(cells.get(weekdayIndex).getAsJsonObject(),"date",""):"";
             day.setInt(R.id.widget_day,"setBackgroundColor",NativeWeekend.contains(date,weekendMask)?NativeWeekend.OVERLAY:Color.TRANSPARENT);weekdayIndex++;weekdays.addView(R.id.widget_week,day);
         }
@@ -357,12 +454,12 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             if(index%7==0){if(week!=null)views.addView(R.id.widget_month,week);week=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_week);}
             JsonObject cell=value.getAsJsonObject();RemoteViews day=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_day);String date=NativeWidgetPolicy.text(cell,"date","");
             boolean selected=date.equals(selectedDate),today=NativeWidgetPolicy.flag(cell,"today",false);int count=NativeWidgetPolicy.number(cell,"count",0);
-            day.setTextViewText(R.id.widget_day,NativeWidgetPolicy.number(cell,"day",0)+(count>0?" \u2022":""));
+            day.setInt(R.id.widget_day,"setHeight",dp(c,cellHeight));day.setTextViewText(R.id.widget_day,NativeWidgetPolicy.number(cell,"day",0)+(count>0?" \u2022":""));
             day.setTextColor(R.id.widget_day,selected||today?blue:NativeWidgetPolicy.flag(cell,"inMonth",true)?ink:muted);
             int background=selected?((blue&0x00ffffff)|0x24000000):NativeWeekend.contains(date,weekendMask)?NativeWeekend.OVERLAY:Color.TRANSPARENT;
             day.setInt(R.id.widget_day,"setBackgroundColor",background);
             day.setContentDescription(R.id.widget_day,calendarDayLabel(date)+". "+monthItemCount(c,count)+(selected?". "+c.getString(R.string.widget_month_selected):""));
-            day.setOnClickPendingIntent(R.id.widget_day,agenda&&!monthKey.isEmpty()?monthSelection(c,config,monthKey,date):chartAction(c,config,"date",date));
+            day.setOnClickPendingIntent(R.id.widget_day,!monthKey.isEmpty()?monthSelection(c,config,monthKey,date):chartAction(c,config,"date",date));
             week.addView(R.id.widget_week,day);index++;
         }
         if(week!=null)views.addView(R.id.widget_month,week);
@@ -370,7 +467,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     static RemoteViews row(Context c,JsonObject value,JsonObject config,JsonObject snapshot,int contentWidth,long bitmapBudget,
                            NativeWidgetPresentation.Timeline timeline,int position){
         String page=NativeWidgetPolicy.text(config,"page","calendar");
-        if(Build.VERSION.SDK_INT>=31&&timeline!=null&&timeline.split())return splitTimelineRow(c,value,config,snapshot,timeline,position);
+        if(timeline!=null&&timeline.split())return splitTimelineRow(c,value,config,snapshot,timeline,position);
         NativeWidgetPresentation.Row row=NativeWidgetPresentation.row(value,page,contentWidth);
         NativeWidgetPresentation.Cluster cluster=NativeWidgetPresentation.cluster(value,snapshot,page);
         boolean dark=dark(c,config);int ink=Color.parseColor(dark?"#eff4fb":"#243044"),muted=Color.parseColor(dark?"#c3cfde":"#435666"),color=ink;
@@ -394,18 +491,26 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             views.setInt(R.id.widget_row,"setBackgroundResource",dark?R.drawable.widget_section_dark:R.drawable.widget_section_light);
             views.setViewPadding(timeline==null?R.id.widget_row:R.id.widget_timeline_section_content,
                 dp(c,3+Math.min(5,Math.max(0,NativeWidgetPolicy.number(value,"depth",0)))*8),0,dp(c,3),0);
-            views.setTextViewText(R.id.widget_row_date,row.trailing());views.setTextColor(R.id.widget_row_date,muted);return views;
+            views.setTextViewText(R.id.widget_row_date,row.trailing());views.setTextColor(R.id.widget_row_date,muted);
+            if(value.has("foldKey")){
+                boolean folded=NativeWidgetPolicy.flag(value,"folded",false);
+                views.setTextViewText(R.id.widget_row_title,(folded?"▸  ":"▾  ")+row.title());
+                bindFold(views,R.id.widget_row,value,row.title(),folded);
+            }
+            return views;
         }
         boolean comfortable="comfortable".equals(NativeWidgetPolicy.text(config,"density",""));
         views.setTextViewTextSize(R.id.widget_row_title,android.util.TypedValue.COMPLEX_UNIT_SP,
             row.style()==NativeWidgetPresentation.Style.TIMELINE?(comfortable?14:13):(comfortable?16:15));
         if(row.style()==NativeWidgetPresentation.Style.TIMELINE){
+            if(row.linked())views.setViewPadding(R.id.widget_timeline_content,dp(c,14),0,dp(c,3),0);
             String kind=NativeWidgetPolicy.text(value,"kind","task");
             icon(c,views,R.id.widget_row_icon,"event".equals(kind)?R.drawable.widget_icon_event:"card".equals(kind)?R.drawable.widget_icon_card:row.completed()?R.drawable.widget_icon_done:R.drawable.widget_icon_task,color);
             views.setTextViewText(R.id.widget_row_date,row.trailing());views.setTextColor(R.id.widget_row_date,muted);views.setViewVisibility(R.id.widget_row_date,row.trailing().isEmpty()?View.GONE:View.VISIBLE);
             views.setInt(R.id.widget_row_date,"setBackgroundColor",weekend?NativeWeekend.OVERLAY:Color.TRANSPARENT);
             String fallback=timeline==null?"":timeline.dependencies().fallback(position);
             String secondary=NativeWidgetPresentation.timelineContext(row.secondary(),fallback);
+            if(row.linked())secondary=NativeWidgetPresentation.timelineContext(secondary,"Subtask");
             views.setTextViewText(R.id.widget_row_subtitle,secondary);views.setTextColor(R.id.widget_row_subtitle,muted);
             views.setViewVisibility(R.id.widget_row_subtitle,secondary.isBlank()?View.GONE:View.VISIBLE);
             views.setImageViewBitmap(R.id.widget_timeline_bar,timelineChart(c,NativeWidgetPolicy.object(snapshot,"timelineAxis"),
@@ -449,7 +554,21 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             views.setTextViewText(R.id.widget_row_subtitle,dateTint(secondary,datePrefix,weekend));views.setTextColor(R.id.widget_row_subtitle,muted);views.setViewVisibility(R.id.widget_row_subtitle,secondary.isEmpty()?View.GONE:View.VISIBLE);
         }
         views.setOnClickFillInIntent(itemView,new Intent().putExtra("recordId",NativeWidgetPolicy.text(value,"recordId","")));
+        if(row.style()==NativeWidgetPresentation.Style.TIMELINE)bindParent(views,value,row.title(),ink);
         return views;
+    }
+    private static void bindParent(RemoteViews views,JsonObject row,String title,int ink){
+        boolean parent=row.has("foldKey");
+        views.setViewVisibility(R.id.widget_fold,parent?View.VISIBLE:View.GONE);
+        if(!parent)return;
+        boolean folded=NativeWidgetPolicy.flag(row,"folded",false);
+        views.setTextViewText(R.id.widget_fold,folded?"▸":"▾");
+        views.setTextColor(R.id.widget_fold,ink);
+        bindFold(views,R.id.widget_fold,row,title+" subtasks",folded);
+    }
+    private static void bindFold(RemoteViews views,int target,JsonObject row,String label,boolean folded){
+        views.setOnClickFillInIntent(target,new Intent().putExtra("foldKey",NativeWidgetPolicy.text(row,"foldKey","")).putExtra("collapse",!folded));
+        views.setContentDescription(target,(folded?"Expand ":"Collapse ")+label);
     }
     private static android.graphics.Bitmap timelineChart(Context c, JsonObject axis, JsonObject range, int width, int height,
                                                          boolean dark, int accent, NativeWidgetTimelineCharts.Part part, long budget) {
@@ -458,11 +577,10 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             c.getResources().getConfiguration().fontScale,NativeAppearancePreferences.weekendMask(c),Locale.getDefault(),null,0);
     }
 
-    @android.annotation.TargetApi(31)
     private static void bindSplitTimelineHeader(Context c, RemoteViews views, JsonObject axis,
                                                 NativeWidgetPresentation.Timeline timeline, boolean dark, int ink, int muted) {
-        views.setViewLayoutHeight(R.id.widget_timeline_split_header,timeline.headerHeight(),android.util.TypedValue.COMPLEX_UNIT_DIP);
-        views.setViewLayoutWidth(R.id.widget_timeline_split_work_heading,timeline.titleWidth(),android.util.TypedValue.COMPLEX_UNIT_DIP);
+        if(Build.VERSION.SDK_INT>=31)views.setViewLayoutHeight(R.id.widget_timeline_split_header,timeline.headerHeight(),android.util.TypedValue.COMPLEX_UNIT_DIP);
+        if(Build.VERSION.SDK_INT>=31)views.setViewLayoutWidth(R.id.widget_timeline_split_work_heading,timeline.titleWidth(),android.util.TypedValue.COMPLEX_UNIT_DIP);
         views.setInt(R.id.widget_timeline_split_header,"setBackgroundResource",dark?R.drawable.widget_section_dark:R.drawable.widget_section_light);
         views.setTextColor(R.id.widget_timeline_split_work_heading,ink);
         bindTimelineCell(views,R.id.widget_timeline_split_status_heading,timeline.columns().statusWidth(),muted);
@@ -475,12 +593,11 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     @android.annotation.TargetApi(31)
     private static void bindTimelineCell(RemoteViews views, int id, int width, int color) {
         views.setViewVisibility(id,width > 0 ? View.VISIBLE : View.GONE);
-        if(width <= 0)return;
+        if(width <= 0 || Build.VERSION.SDK_INT<31)return;
         views.setViewLayoutWidth(id,width,android.util.TypedValue.COMPLEX_UNIT_DIP);
         views.setTextColor(id,color);
     }
 
-    @android.annotation.TargetApi(31)
     private static RemoteViews splitTimelineRow(Context c, JsonObject value, JsonObject config, JsonObject snapshot,
                                                NativeWidgetPresentation.Timeline timeline, int position) {
         var row=NativeWidgetPresentation.row(value,"timeline");
@@ -489,9 +606,9 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         int accent;
         try{accent=Color.parseColor(row.color());}catch(IllegalArgumentException invalid){accent=muted;}
         int indent=5+Math.min(5,Math.max(0,NativeWidgetPolicy.number(value,"depth",0)))*5;
-        int rowHeight=section?timeline.groupHeight():timeline.rowHeight();
+        int rowHeight=timeline.rowHeights().get(position);
         RemoteViews views=new RemoteViews(c.getPackageName(),section?R.layout.nextglance_widget_timeline_split_section:R.layout.nextglance_widget_timeline_split_row);
-        views.setViewLayoutHeight(R.id.widget_row,rowHeight,android.util.TypedValue.COMPLEX_UNIT_DIP);
+        if(Build.VERSION.SDK_INT>=31)views.setViewLayoutHeight(R.id.widget_row,rowHeight,android.util.TypedValue.COMPLEX_UNIT_DIP);
         int background=section?(dark?R.drawable.widget_section_dark:R.drawable.widget_section_light):(dark?R.drawable.widget_row_dark:R.drawable.widget_row_light);
         views.setInt(R.id.widget_row,"setBackgroundResource",background);
         views.setTextViewText(R.id.widget_row_title,row.title());
@@ -502,7 +619,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         if(section){
             int width=timeline.titleWidth()+timeline.columns().statusWidth()+timeline.columns().dueWidth();
             int widthPixels=dp(c,timeline.titleWidth())+dp(c,timeline.columns().statusWidth())+dp(c,timeline.columns().dueWidth());
-            views.setViewLayoutWidth(R.id.widget_timeline_section_content,widthPixels,android.util.TypedValue.COMPLEX_UNIT_PX);
+            if(Build.VERSION.SDK_INT>=31)views.setViewLayoutWidth(R.id.widget_timeline_section_content,widthPixels,android.util.TypedValue.COMPLEX_UNIT_PX);
             views.setViewPadding(R.id.widget_timeline_section_content,dp(c,Math.min(indent,width/4)),0,dp(c,5),0);
             icon(c,views,R.id.widget_row_icon,R.drawable.widget_icon_task,accent);
             views.setTextViewText(R.id.widget_row_date,row.trailing());
@@ -512,7 +629,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         }
 
         int titleWidth=timeline.titleWidth();
-        views.setViewLayoutWidth(R.id.widget_timeline_split_label,titleWidth,android.util.TypedValue.COMPLEX_UNIT_DIP);
+        if(Build.VERSION.SDK_INT>=31)views.setViewLayoutWidth(R.id.widget_timeline_split_label,titleWidth,android.util.TypedValue.COMPLEX_UNIT_DIP);
         views.setViewPadding(R.id.widget_timeline_split_label,dp(c,Math.min(indent,titleWidth/5)),0,dp(c,4),0);
         views.setInt(R.id.widget_row_title,"setPaintFlags",Paint.ANTI_ALIAS_FLAG|(row.completed()?Paint.STRIKE_THRU_TEXT_FLAG:0));
         String kind=NativeWidgetPolicy.text(value,"kind","task");
@@ -531,6 +648,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         if(!label.due().isBlank()&&!label.due().equals(row.trailing()))description+=". "+(label.overdue()?"Overdue ":"Due ")+label.due();
         views.setContentDescription(R.id.widget_timeline_content,description);
         views.setOnClickFillInIntent(R.id.widget_timeline_content,new Intent().putExtra("recordId",NativeWidgetPolicy.text(value,"recordId","")));
+        bindParent(views,value,row.title(),ink);
         return views;
     }
 

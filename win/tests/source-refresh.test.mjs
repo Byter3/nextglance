@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {SourceHistorySession} from '../electron/calendar-history.mjs'
-import {refreshNativeSources} from '../electron/source-refresh.mjs'
+import {SourceHistorySession,calendarHistoryCovers} from '../electron/calendar-history.mjs'
+import {refreshNativeSources,refreshTimelineSources} from '../electron/source-refresh.mjs'
 const sources=['tasks','calendar','deck','notes','collectives'],clone=structuredClone
 const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve}}
 const record=(id,source='calendar',title=id)=>({id,source,title,collectionId:source,identity:{key:id}})
@@ -64,4 +64,63 @@ test('portable resource-cache warnings stay visible after successful source proj
   const {options,cache}=fixture(),read=options.client.readAll
   options.client.readAll=async()=>({...await read(),cacheWarning:{message:'The device resource cache could not be saved.'}})
   await refreshNativeSources(options);assert.match(cache().statuses.find(item=>item.source==='calendar').message,/resource cache could not be saved/)
+})
+
+const timelineScope={from:Date.parse('2026-11-22'),to:Date.parse('2026-11-24'),collectionIds:['calendar']}
+test('bounded Calendar navigation reuses only a completed local horizon',()=>{
+  const status={source:'calendar',state:'connected',lastSyncedAt:'2026-11-23T08:00:00Z'}
+  assert.equal(calendarHistoryCovers(status,14,timelineScope),true)
+  assert.equal(calendarHistoryCovers(status,0,timelineScope),false)
+  assert.equal(calendarHistoryCovers(status,null,{from:Date.parse('2000-01-01'),to:timelineScope.to}),true)
+  assert.equal(calendarHistoryCovers({...status,metadataStale:true},14,timelineScope),false)
+  assert.equal(calendarHistoryCovers({...status,state:'error'},14,timelineScope),false)
+})
+function timelineFixture(){
+  const result=fixture(), {options}=result
+  const oldRecord={...record('outside'),kind:'event',start:'2026-11-14T09:00:00Z',end:'2026-11-14T10:00:00Z'}
+  const visibleRecord={...record('event'),kind:'event',start:'2026-11-23T09:00:00Z',end:'2026-11-23T10:00:00Z'}
+  options.scope=timelineScope
+  return {...result,oldRecord,visibleRecord}
+}
+
+test('scoped refresh keeps unrelated Calendar history, Tasks and full refresh checkpoint',async()=>{
+  const {options,cache,oldRecord,visibleRecord}=timelineFixture();let input
+  const indexWrite=deferred();options.resourceCache={flush:()=>indexWrite.promise}
+  await options.store.updateCache(value=>({...value,records:[oldRecord,visibleRecord,...value.records.filter(item=>item.source==='tasks')]}))
+  options.client.readTimeline=async(scope,settings)=>{input={scope,active:settings.isActive()};return {records:[],collections:[{id:'calendar',source:'calendar'}],statuses:[{source:'calendar',state:'connected'}],davCheckpoint:{scoped:true}}}
+  assert.deepEqual(await refreshTimelineSources(options),{applied:true,complete:true})
+  assert.deepEqual(input,{scope:timelineScope,active:true})
+  assert.deepEqual(cache().records.map(item=>item.id).sort(),['outside','task'])
+  assert.deepEqual(cache().davCheckpoint,{old:true})
+  assert.equal(cache().statuses.find(item=>item.source==='calendar').lastSyncedAt,'2026-11-23T08:00:00Z')
+  indexWrite.resolve()
+})
+
+test('scoped read cannot roll back a concurrent edit or a newer access revocation',async()=>{
+  for(const revoked of [false,true]){
+    const {options,cache,visibleRecord}=timelineFixture(),started=deferred(),release=deferred()
+    await options.store.updateCache(value=>({...value,records:[visibleRecord,...value.records.filter(item=>item.source==='tasks')]}))
+    options.client.readTimeline=async()=>{started.resolve();return release.promise}
+    const attempt=refreshTimelineSources(options);await started.promise
+    await options.store.updateCache(value=>({...value,
+      records:revoked?value.records.filter(item=>item.source!=='calendar'):value.records.map(item=>item.source==='calendar'?{...item,title:'Saved while reading'}:item),
+      collections:revoked?value.collections.filter(item=>item.source!=='calendar'):value.collections,
+      statuses:value.statuses.map(item=>revoked&&item.source==='calendar'?{...item,revokedCollectionIds:['calendar']}:item),
+    }))
+    release.resolve({records:[visibleRecord,{...visibleRecord,id:'stale',identity:{key:'stale'}}],collections:[{id:'calendar',source:'calendar'}],statuses:[{source:'calendar',state:'connected'}]})
+    await attempt
+    if(revoked){
+      assert.equal(cache().records.some(item=>item.source==='calendar'),false)
+      assert.equal(cache().collections.some(item=>item.source==='calendar'),false)
+      assert.deepEqual(cache().statuses.find(item=>item.source==='calendar').revokedCollectionIds,['calendar'])
+    }else assert.equal(cache().records.find(item=>item.id==='event').title,'Saved while reading')
+  }
+})
+
+test('unchanged scoped refresh leaves the archive on disk alone',async()=>{
+  const {options,visibleRecord}=timelineFixture()
+  await options.store.updateCache(value=>({...value,records:[visibleRecord,...value.records.filter(item=>item.source==='tasks')],statuses:value.statuses.map(item=>['calendar','tasks'].includes(item.source)?item:{...item,count:0})}))
+  options.client.readTimeline=async()=>({records:[visibleRecord],collections:[{id:'calendar',source:'calendar'}],statuses:[{source:'calendar',state:'connected'}]})
+  options.store.updateCache=()=>{throw Error('Unchanged archive was written')}
+  assert.deepEqual(await refreshTimelineSources(options),{applied:false,complete:true})
 })

@@ -1,6 +1,8 @@
 // Opt-in, bounded operational evidence. Pick fields; never serialize caller objects.
 export const DIAGNOSTIC_ENUMS = Object.freeze({
   kind: ['authorization', 'source', 'request', 'cache', 'projection', 'planner', 'restore', 'ui'],
+  trigger: ['manual', 'open', 'resume', 'timer', 'online', 'continuation', 'background'],
+  checkpointReason: ['missing', 'rejected', 'access-changed', 'restored', 'membership-checked', 'revision-changed', 'expired-token', 'unsupported-report', 'change-report', 'coverage-changed', 'inventory-list'],
   source: ['tasks', 'calendar', 'deck', 'notes', 'collectives', 'caldav', 'planner'],
   stage: ['start', 'finish', 'error', 'discovery', 'cache-read', 'cache-write', 'download', 'projection', 'local-cache', 'authorization', 'planner-read', 'planner-write', 'page', 'panel', 'frame', 'scroll', 'worker-ready', 'first-checkpoint', 'full-restore', 'publication', 'lifecycle-resume', 'lifecycle-background', 'mutation-queue', 'native-write', 'confirmation', 'local-adopt', 'attachment-picker', 'attachment-share', 'attachment-upload', 'attachment-verify', 'attachment-adopt', 'process-restart', 'activity-start', 'bridge-ready', 'worker-crash', 'request-queue', 'recording-checkpoint', 'planner-restore', 'source-restore', 'resume-decision', 'job-start', 'job-finish'],
   page: ['overview', 'calendar', 'timeline', 'board', 'list', 'settings'],

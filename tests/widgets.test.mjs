@@ -1,10 +1,36 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {normalizeWidgetConfig,widgetCatalog,widgetPlannerContext,projectWidget,projectWidgets,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
+import {normalizeWidgetConfig,widgetCatalog,widgetPlannerContext,projectFloatingWindows,projectWidget,projectWidgets,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
+import {floatingWindowConfig} from '@nextspace/core/floating-windows.mjs'
 import {statusSourceKey} from '@nextspace/core/status-mapping.mjs'
 
 const options={accountKey:'fixture-account',now:'2026-11-23T12:00:00Z',timeZone:'UTC',locale:'en-GB'}
 const config=(overrides={})=>normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,...overrides})
+test('List uses deadlines, keeps folded group counts and gives the freed allowance to later rows',()=>{
+  const state=fixture(),base=state.records.find(record=>record.id==='task')
+  state.records=Array.from({length:80},(_,i)=>({...base,id:'row-'+i,title:'Work '+i,
+    start:'2026-11-23',due:i<40?'2026-11-23':'2026-11-27'}))
+  const settings=config({page:'list'})
+  const view=projectWidget(state,{...settings,collapsedListGroups:['heading:2026-11-23']},options)
+  const headings=view.rows.filter(row=>row.type==='heading')
+  assert.deepEqual(headings.map(row=>[row.title,row.sectionCount,!!row.collapsed]),[['Today',40,true],['27 Nov',40,false]])
+  const items=view.rows.filter(row=>row.type==='item')
+  assert.equal(items.length,25)
+  assert.ok(items.every(item=>item.due==='2026-11-27'))
+  assert.ok(projectWidget(state,settings,options).rows.some(row=>row.type==='item'&&row.due==='2026-11-23'))
+})
+test('a folded or overflowed List row never enters row formatting',()=>{
+  const state=fixture(),formatted=new Set()
+  state.records=Array.from({length:100},(_,i)=>({
+    id:'entry-'+i,kind:'task',source:'tasks',collectionId:'work-tasks',title:'Work '+i,
+    due:i<50?'2026-11-23':'2026-11-24',
+    get allDay(){formatted.add(this.id);return false}
+  }))
+  const view=projectWidget(state,config({page:'list',collapsedListGroups:['heading:2026-11-23']}),options)
+  assert.deepEqual(view.rows.filter(row=>row.type==='heading').map(row=>row.sectionCount),[50,50])
+  assert.deepEqual(formatted,new Set(view.rows.filter(row=>row.type==='item').map(row=>row.recordId)))
+  assert.equal(formatted.size,25)
+})
 const itemIds=snapshot=>snapshot.rows.filter(row=>row.type==='item').map(row=>row.recordId)
 function fixture(){return {
   workspace:{spaces:[{id:'work',name:'Work',collectionIds:['work-cal','work-tasks','work-deck']}],categories:[],projects:[],relations:[{id:'link',type:'depends_on',fromId:'card',toId:'task-done'}],plans:[],planner:{hiddenCollectionIds:['work-cal'],assignment:'me',scopeId:'work',view:'list'}},
@@ -20,6 +46,53 @@ function fixture(){return {
   collections:[{id:'work-cal',source:'calendar',title:'Work calendar',color:'#0082c9'},{id:'home-cal',source:'calendar',title:'Home calendar'},{id:'work-tasks',source:'tasks',title:'Work tasks'},{id:'work-deck',source:'deck',title:'Delivery board',stacks:[{id:'doing',title:'Doing'}]}],
   statuses:[{source:'calendar',state:'connected',lastSyncedAt:'2026-11-23T10:00:00Z'},{source:'tasks',state:'connected',lastSyncedAt:'2026-11-23T11:00:00Z'},{source:'deck',state:'connected',lastSyncedAt:'2026-11-23T09:00:00Z'}],connection:{connected:true,username:'fixture'},storage:{lastSyncedAt:'2026-11-23T08:00:00Z'}
 }}
+test('Windows Board keeps populated later stacks, scope-specific status mappings and native labels',()=>{
+  const state=fixture(), card=state.records.find(record=>record.id==='card')
+  const board=state.collections.find(collection=>collection.id==='work-deck')
+  board.stacks.push({id:'approval',title:'Approval'})
+  for(let i=0;i<80;i++)state.records.push({...card,id:'extra-'+i,title:'Draft '+i})
+  state.records.push({...card,id:'approval-card',stackId:'approval',title:'Approve draft'})
+  const project=(scopeId,boardMode)=>projectFloatingWindows(state,[
+    floatingWindowConfig({scopeId,title:'Window',page:'board',options:{boardMode,groupLinkedTasks:false}},options.accountKey)
+  ],options)[0]
+  function members(view,title){
+    const index=view.rows.findIndex(row=>row.type==='heading'&&row.title===title)
+    assert.ok(index>=0,'visible column '+title)
+    const end=view.rows.findIndex((row,i)=>i>index&&row.type==='heading')
+    return view.rows.slice(index+1,end<0?undefined:end).map(row=>row.recordId)
+  }
+  const native=project('all','auto')
+  assert.ok(native.truncated)
+  assert.equal(native.rows.find(row=>row.type==='heading'&&row.title==='Doing').sectionCount,81)
+  assert.equal(native.rows.find(row=>row.recordId==='approval-card').statusLabel,'Approval')
+  assert.deepEqual(members(native,'Approval'),['approval-card'])
+  assert.ok(!native.rows.some(row=>row.title==='Unmapped'))
+  state.workspace.spaces[0].statusMapping={columns:[{id:'review',title:'In review',color:'#123456'}],
+    assignments:{[statusSourceKey('deck','work-deck','approval')]:'review'}}
+  assert.deepEqual(members(project('work','auto'),'In review'),['approval-card'])
+  assert.deepEqual(members(project('work','native'),'Approval'),['approval-card'])
+  assert.ok(members(project('all','unified'),'Unmapped').length)
+})
+
+test('Windows Calendar projects due work, native ranges and plans; Timeline exposes only eligible linked bookings',()=>{
+  const state=fixture()
+  state.workspace.plans.push({id:'plan',recordId:'task',start:'2026-11-23T09:00:00Z',end:'2026-11-23T10:00:00Z'})
+  state.workspace.relations.push({id:'booking',type:'scheduled_during',fromId:'card',toId:'event'})
+  const project=(page,settings)=>projectFloatingWindows(state,[floatingWindowConfig({title:'Window',scopeId:'work',page,options:settings},options.accountKey)],options)[0]
+  const calendar=project('calendar').calendarGrid
+  for(const id of ['task','card']) assert.ok(calendar.allDay.some(item=>item.recordId===id))
+  assert.ok(calendar.timed.some(item=>item.recordId==='task'&&item.planned))
+  assert.ok(calendar.timed.some(item=>item.recordId==='event'))
+  const restricted=project('calendar',{sourceMode:'selected',collectionIds:['work-cal']})
+  assert.deepEqual(new Set(restricted.calendarGrid.timed.map(item=>item.recordId)),new Set(['event']))
+  assert.equal(restricted.calendarGrid.allDay.length,0)
+  const timeline=project('timeline')
+  assert.equal(timeline.rows.find(row=>row.recordId==='card').sessions[0].recordId,'event')
+  assert.equal(timeline.rows.find(row=>row.recordId==='undated').timeline.length,0)
+  const workOnly=project('timeline',{collectionIds:['work-deck'],sourceMode:'selected'})
+  assert.equal(workOnly.rows.find(row=>row.recordId==='card').sessions,undefined)
+})
+
 test('widget badges retain their displayed civil day for weekend shading',()=>{
   const state=fixture()
   const event=state.records.find(record=>record.id==='event')
@@ -45,6 +118,66 @@ test('separate widgets use their own filters and ignore saved app filters',()=>{
   const result=projectWidgets(state,[config({page:'calendar'}),config({widgetId:2,page:'list',scopeId:'work'})],options)
   assert.deepEqual(itemIds(result[0]),['event','other-event']);assert.deepEqual(itemIds(result[1]),['task','undated']);assert.deepEqual(state,before)
 })
+test('saved source choices apply to every widget layout, including nested tasks, month cells and tap eligibility',()=>{
+  const state=fixture()
+  state.collections.push({id:'other-list',source:'tasks',title:'Other tasks'},{id:'other-board',source:'deck',title:'Other board'})
+  state.records.push(
+    {id:'outside-task',kind:'task',source:'tasks',collectionId:'other-list',title:'Outside task',due:'2026-11-23'},
+    {id:'outside-card',kind:'card',source:'deck',collectionId:'other-board',title:'Outside card',due:'2026-11-23'},
+  )
+  state.workspace.relations.push({id:'linked',type:'depends_on',fromId:'card',toId:'outside-task'})
+  state.workspace.plans.push({id:'plan',recordId:'outside-task',start:'2026-11-23T14:00:00Z',end:'2026-11-23T15:00:00Z'})
+  const selected=['work-cal','work-tasks','work-deck']
+  for(const [page,layouts] of Object.entries({overview:['day','week'],calendar:['day','week','month','agenda'],timeline:['agenda'],board:['agenda'],list:['agenda']})){
+    for(const calendarLayout of layouts){
+      const input={widgetId:1,accountKey:options.accountKey,page,calendarLayout,sourceMode:'all',collectionIds:selected,kinds:['event','card','task']}
+      const [filtered,all]=projectWidgets(state,[input,{...input,widgetId:2,collectionIds:[]}],options)
+      assert.equal(filtered.sourceScopeVersion,1)
+      assert.equal(filtered.timeZone,'UTC')
+      assert.ok(filtered.totalCount>0)
+      assert.ok(all.totalCount>filtered.totalCount,page)
+      assert.deepEqual(filtered.rows.filter(row=>row.type==='item'&&!selected.includes(row.collectionId)),[])
+      for(const excluded of ['other-event','outside-task','outside-card']){
+        assert.ok(!JSON.stringify(filtered).includes('"'+excluded+'"'),page+' '+calendarLayout+' '+excluded)
+        assert.equal(validateWidgetIntent({widgetId:1,accountKey:options.accountKey,generation:1,action:'item',recordId:excluded},input,state,options).ok,false)
+      }
+      if(filtered.month){
+        assert.equal(filtered.month.cells.find(cell=>cell.date==='2026-11-24').count,1) // The selected multi-day card.
+      }
+    }
+  }
+})
+test('empty, invalid-only, missing and ambiguous source selections fail closed',()=>{
+  const state=fixture()
+  state.collections.push({id:'work-cal',source:'deck',title:'Conflicting source'})
+  for(const input of [{sourceMode:'selected',collectionIds:[]},{sourceMode:'all',collectionIds:['']},
+    {sourceMode:'all',collectionIds:['missing']},{sourceMode:'selected',collectionIds:['work-cal']}]){
+    const result=projectWidget(state,config(input),options)
+    assert.equal(result.state,'unavailable')
+    assert.equal(result.totalCount,0)
+    assert.deepEqual(result.rows,[])
+  }
+})
+test('an excluded booking cannot move linked work into a selected date window',()=>{
+  const state=fixture()
+  const task=state.records.find(record=>record.id==='task')
+  task.due='2026-10-15'
+  state.workspace.relations.push({id:'session',fromId:task.id,toId:'other-event',type:'scheduled_during'})
+  for(const page of ['overview','timeline','calendar','list']){
+    const input={page,kinds:['task'],collectionIds:['work-tasks'],sourceMode:'selected',dateRange:'week'}
+    assert.ok(!itemIds(projectWidget(state,config(input),options)).includes(task.id),page)
+    assert.ok(itemIds(projectWidget(state,config({...input,collectionIds:['work-tasks','home-cal']}),options)).includes(task.id),page)
+  }
+})
+test('an unavailable saved group remains restricted until the widget owner clears its filter',()=>{
+  const state=fixture(), saved=config({page:'list',scopeId:'work',collectionIds:['work-tasks'],projectIds:['removed-group']})
+  const blocked=projectWidget(state,saved,options)
+  assert.equal(blocked.state,'unavailable')
+  assert.match(blocked.message,/saved group.*clear the group filter/i)
+  assert.deepEqual(blocked.rows,[])
+  const restored=projectWidget(state,{...saved,projectIds:[]},options)
+  assert.deepEqual(itemIds(restored),['task','undated'])
+})
 test('missing Space, source and foreign account fail closed',()=>{
   const state=fixture()
   for(const c of [config({scopeId:'gone'}),config({sourceMode:'selected',collectionIds:['gone']}),config({scopeId:'work',sourceMode:'selected',collectionIds:['home-cal']})]){const result=projectWidget(state,c,options);assert.equal(result.state,'unavailable');assert.deepEqual(result.rows,[])}
@@ -65,6 +198,17 @@ test('Board preserves done Deck cards and only admits completed tasks through vi
   assert.ok(!itemIds(projectWidget(state,{...c,kinds:['task']},options)).includes('task-done'))
   assert.ok(!itemIds(projectWidget(state,{...c,sourceMode:'selected',collectionIds:['work-tasks']},options)).includes('task-done'))
 })
+test('a grouped Board widget shows a subtask once under its card with the hierarchy label',()=>{
+  const state=fixture()
+  state.workspace.identities=[{id:'card',key:'deck:1',source:'deck'}]
+  state.workspace.properties={'task-done':{subtaskParentKey:'deck:1'}}
+  const snapshot=projectWidget(state,config({page:'board'}),options)
+  const children=snapshot.rows.filter(row=>row.recordId==='task-done')
+  assert.equal(children.length,1)
+  assert.equal(children[0].parentId,'card')
+  assert.equal(children[0].secondaryLabel,'Subtask · Work tasks')
+  assert.equal(children[0].direction,undefined)
+})
 test('status map, tag and project filters narrow current Space without overriding native status',()=>{
   const state=fixture();state.workspace.spaces[0].statusMapping={columns:[{id:'ready',title:'Ready',color:'#123456'}],assignments:{[statusSourceKey('deck','work-deck','doing')]:'ready'}}
   state.workspace.projects=[{id:'launch',spaceId:'work',name:'Launch',collectionIds:['work-deck','work-tasks'],recordIds:[],tagNames:['launch']}]
@@ -78,10 +222,23 @@ test('all configured Board headings survive empty selection and item bound',()=>
   assert.deepEqual(result.rows.filter(row=>row.type==='heading').map(row=>row.title),['Unmapped','To do','In progress','Done','Cancelled'])
   assert.equal(projectWidget(state,config({page:'board',query:'no match'}),options).rows.filter(row=>row.type==='heading').length,5)
 })
-test('all five pages use the shared work selection with dated-only time views',()=>{
+test('undated work appears by default on Timeline and respects the explicit hide and overdue filters',()=>{
   const state=fixture()
-  for(const page of ['overview','calendar','timeline'])assert.ok(!itemIds(projectWidget(state,config({page,dateRange:'all'}),options)).includes('undated'))
-  for(const page of ['board','list'])assert.ok(itemIds(projectWidget(state,config({page,dateRange:'all'}),options)).includes('undated'))
+  for(const page of ['overview','calendar'])assert.ok(!itemIds(projectWidget(state,config({page,dateRange:'all'}),options)).includes('undated'))
+  for(const page of ['board','list','timeline'])assert.ok(itemIds(projectWidget(state,config({page,dateRange:'all'}),options)).includes('undated'))
+  for(const settings of [{hideUnscheduled:true},{dateRange:'overdue'}])assert.ok(!itemIds(projectWidget(state,config({page:'timeline',...settings}),options)).includes('undated'))
+  state.workspace.identities=[{source:'deck',id:'card',key:'card-key',aliases:[]}]
+  state.workspace.properties={undated:{subtaskParentKey:'card-key'}}
+  state.workspace.relations.push({id:'approval',type:'depends_on',fromId:'card',toId:'task'})
+  for(const groupBy of ['planner','source','none']){
+    const snapshot=projectWidget(state,config({page:'timeline',groupBy}),options)
+    const child=snapshot.rows.find(row=>row.recordId==='undated')
+    assert.equal(child.parentId,'card')
+    assert.equal(child.timeline?.length||0,0)
+    assert.equal(snapshot.rows[snapshot.rows.indexOf(child)-1].recordId,'card')
+    assert.equal(snapshot.rows.find(row=>row.recordId==='task').parentId,undefined)
+    assert.deepEqual(snapshot.dependencies.edges,[{prerequisiteId:'task',dependentId:'card'}])
+  }
 })
 
 test('Overview summaries count the complete scoped selection beyond the launcher row budget',()=>{

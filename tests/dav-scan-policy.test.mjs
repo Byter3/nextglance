@@ -18,6 +18,18 @@ test('round robin collection scheduling never lets an archive starve later task 
   assert.deepEqual(roundRobinDavJobs([]), []);
 });
 
+test('seeding archive hints never replaces or evicts a live DAV body', () => {
+  const cache=new DavResourceCache({maxBytes:6,maxEntries:2});
+  const live={etag:'"2"',raw:'abc',bytes:3}, older={etag:'"1"',raw:'xyz',bytes:3};
+  cache.set('calendar','a',live);
+  cache.seed('calendar','a',older);
+  cache.seed('calendar','b',older);
+  cache.seed('calendar','c',older);
+  assert.deepEqual(cache.get('calendar','a','"2"'),live);
+  assert.deepEqual(cache.get('calendar','b','"1"'),older);
+  assert.equal(cache.get('calendar','c','"1"'),undefined);
+});
+
 test('raw resource cache requires exact fresh strong ETags and is bounded by LRU bytes and entries', () => {
   const cache = new DavResourceCache({maxBytes: 6, maxEntries: 2});
   const put = (href, etag = '"v1"') => cache.set('collection', href, {etag, raw: 'abc', bytes: 3});

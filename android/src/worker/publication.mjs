@@ -4,6 +4,44 @@ const copy=value=>structuredClone(value)
 const identity=state=>JSON.stringify([state.connection?.serverUrl||'',state.connection?.username||''])
 const isState=value=>Boolean(value&&Array.isArray(value.records)&&Array.isArray(value.collections)&&value.workspace&&value.connection)
 export {isState}
+const healthy=status=>status?.state==='connected'&&!status.permissionDenied&&!status.revokedCollectionIds?.length&&!status.errorCode&&!status.errorStage&&!status.metadataStale
+function equalExcept(before,after,ignored){
+  if(before===after)return true
+  if(!before||!after)return false
+  const keys=Object.keys(before).filter(key=>!ignored.includes(key))
+  return keys.length===Object.keys(after).filter(key=>!ignored.includes(key)).length&&
+    keys.every(key=>Object.hasOwn(after,key)&&jsonEqual(before[key],after[key]))
+}
+function sameSourceAccess(before,after){
+  if(!Array.isArray(before)||!Array.isArray(after)||before.length!==after.length)return false
+  return before.every((status,index)=>{
+    const next=after[index]
+    if(jsonEqual(status,next))return true
+    if(!healthy(status)||!healthy(next)||!equalExcept(status,next,['cached','lastSyncedAt','message']))return false
+    return !status.lastSyncedAt||next.lastSyncedAt===status.lastSyncedAt||Date.parse(next.lastSyncedAt)>=Date.parse(status.lastSyncedAt)
+  })
+}
+export const sameSyncControls=(before,after)=>equalExcept(before,after,['activity','continuingSources'])
+const noRows=patch=>patch?.upserts?.length===0&&patch.removed?.length===0&&!Object.hasOwn(patch,'order')
+function healthyProgress(before,after){
+  return Number.isSafeInteger(after.revision)&&before.revision===after.revision&&
+    after.connection?.connected===true&&Boolean(after.connection.serverUrl&&after.connection.username)&&
+    !after.connection.reconnectRequired&&!after.connection.recoveryOnly&&!after.connection.restoreError&&
+    sameSourceAccess(before.statuses,after.statuses)&&sameSyncControls(before.deviceSync,after.deviceSync)
+}
+export function isFreshnessFrame(message,before,after){
+  return Boolean(before&&!message.full&&!message.requiresFullPublication&&!message.removed?.length&&
+    noRows(message.records)&&noRows(message.collections)&&
+    Object.keys(message.fields||{}).every(key=>key==='statuses'||key==='deviceSync')&&healthyProgress(before,after))
+}
+// When backpressure combines notifications, a temporarily changed permission,
+// record or workspace still requires a full UI adoption. Large projections are
+// immutable here. An unfamiliar generation defaults to normal publication.
+export function canCoalesceFreshness(before,after){
+  if(before===after)return true
+  for(const key of ['records','collections','workspace','recordIdAliases'])if(before[key]!==after[key])return false
+  return equalExcept(before,after,['records','collections','workspace','recordIdAliases','statuses','deviceSync'])&&healthyProgress(before,after)
+}
 function difference(previous,next){
   if(previous===next)return {upserts:[],removed:[]}
   if(previous.length===next.length){

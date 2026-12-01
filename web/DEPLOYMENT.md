@@ -1,10 +1,14 @@
-# Manually test NextGlance inside Nextcloud
+# Install NextGlance inside Nextcloud
 
-This installs a private test app in Nextcloud's app navigation. It uses your existing login and edits the same native data and planner files as the other clients. It needs a connection; it has no offline mode.
+NextGlance appears in Nextcloud's app navigation. It uses your existing login and edits the same native data and planner files as the other clients. It requires a connection.
 
-**Current boundary:** automated fixtures and syntax checks are not a successful server installation. Nextcloud 34.x (including 34.0.5) and 35.x are the targets; both still need real-server acceptance. Test with a separate account and fictional items first. Nothing in these instructions deploys automatically.
+Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending on both versions. Start with a separate account and fictional items.
 
-## 1. Prepare the package on your computer
+## 1. Get the server package
+
+Download **NextGlance-0.6.56-Nextcloud.tar.gz** from the release assets. It contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. Continue with step 2 if you have downloaded it. [GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+
+### Building from source
 
 Use Node.js 24+ and the pnpm version in the root `package.json`. If `pnpm` is missing, install that version with `npm install --global pnpm@11.25.0`, then open a new terminal. Run from the repository root:
 
@@ -21,26 +25,28 @@ pnpm --filter @nextspace/nextcloud build
 pnpm --filter @nextspace/nextcloud package
 ```
 
-The package produces `web/release/NextGlance-0.6.42-Nextcloud.tar.gz` and its `.sha256` file. The archive contains a single `nextglance/` directory, compiled assets, PHP files, license and matching source archive. The package command uses the compiled assets. Use the version printed by the command if it changes.
+The package command writes the archive and its companion `.sha256` file to `web/release/`.
 
 ## 2. Install on the server
 
 You need administrator shell access and a configured writable custom-app directory. Nextcloud 34 requires PHP 8.2–8.5; Nextcloud 35 requires PHP 8.3–8.5. The web server and `occ` CLI must use compatible PHP. Optional Deck, Notes and Collectives apps must be enabled for the test user to use those integrations. Calendar/Tasks data and Files permissions remain native. See [Nextcloud's custom-app directory configuration](https://docs.nextcloud.com/server/stable/admin_manual/configuration_server/config_sample_php_parameters.html#apps-paths).
 
-Copy the archive and checksum to the server, for example with SCP, SFTP or your server's file manager. The commands below assume a conventional Linux installation at `/var/www/nextcloud`, a custom directory at `custom_apps/`, and web user `www-data`. **Adapt those paths and the web user to your installation.** Docker/AIO uses the persistent mapped custom-app volume and runs `occ` inside the Nextcloud container; do not install into a disposable container layer.
+Copy the archive to the server. Under Linux, compute its SHA-256 digest and compare it with the Nextcloud archive entry for 0.6.56 before extracting. For an archive you built yourself, compare against the companion checksum from your build. [Release checksums](../docs/RELEASES.md)
+
+The commands below assume a first installation at `/var/www/nextcloud`, a custom directory at `custom_apps/`, and web user `www-data`. Adapt these to your installation. Docker/AIO uses the persistent mapped custom-app volume and runs `occ` inside the Nextcloud container. For an existing installation, use the update procedure in step 4.
 
 ```bash
 cd /tmp
-sha256sum -c NextGlance-0.6.42-Nextcloud.tar.gz.sha256
-tar -tzf NextGlance-0.6.42-Nextcloud.tar.gz
+sha256sum NextGlance-0.6.56-Nextcloud.tar.gz
+tar -tzf NextGlance-0.6.56-Nextcloud.tar.gz
 # Check that every entry is under nextglance/ before extracting.
 sudo mkdir -p /var/www/nextcloud/custom_apps
-sudo tar -xzf NextGlance-0.6.42-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo tar -xzf NextGlance-0.6.56-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
 sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
 ```
 
-These extraction commands are for a **first installation**. Use the update procedure below when `nextglance/` already exists. Keep your normal Nextcloud file-permission policy; never use `chmod 777`. This private package is unsigned; do not disable Nextcloud's integrity checks globally. Signing and App Store submission are later milestones.
+The release archive is unsigned. Keep your normal Nextcloud file permissions and integrity checks enabled.
 
 ## 3. Open and check it
 
@@ -50,6 +56,7 @@ Sign in normally, refresh Nextcloud and choose **NextGlance** in its app navigat
 - Expected sources and Spaces load. Planner metadata remains in `/Workspace/Nextspace/`; no account data is copied from another client.
 - On disposable test items, try a supported edit and verify it in the native Nextcloud app. Then verify a Space/group change in another current NextGlance client.
 - Create a test task with a dependency from the current Space. Check the link in the new task’s inspector and try assigning a tag name already loaded from another task list.
+- Open a Deck card. Use the icon and text labels to find **Links**, then open **Comments** and check its native discussion.
 - Create a weekly Free event in a test calendar. Open a later occurrence, edit the series and check the updated occurrences in Nextcloud Calendar.
 - Loss of connection disables writes and shows a warning. Logout/session expiry hides private content and requires Nextcloud sign-in again.
 - **Source code** in settings downloads the matching source archive. If the server blocks `.tar.gz` static downloads, allow that specific app source path through its normal static-file configuration.

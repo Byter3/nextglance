@@ -9,7 +9,7 @@ type AppearancePatch = {color?:string;tags?:string[];tagIds?:string[]}
 type TagColorChange = {title:string;color:string}
 const props = defineProps<{
   record:WorkspaceRecord;collection?:Collection;records?:WorkspaceRecord[];collections?:Collection[];workspace?:Workspace
-  busy?:boolean;disabled?:boolean;error?:string;sourceColor?:string
+  busy?:boolean;disabled?:boolean;error?:string;sourceColor?:string;compact?:boolean
   saveChanges?:(patch:AppearancePatch)=>Promise<boolean>
   saveTagColors?:(changes:TagColorChange[])=>Promise<boolean>
   createNativeTag?:(title:string)=>Promise<RecordTag>
@@ -204,7 +204,7 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
     </div>
     <div class="appearance-title-row">
       <button class="item-color-stripe" type="button" aria-label="Change item color" :aria-expanded="panel==='color'" aria-haspopup="dialog" :title="readOnly?'Item color': 'Change item color'" :disabled="locked" :style="{'--item-color':itemColor}" @click="open('color')"><span/></button>
-      <h2>{{record.title}}</h2>
+      <span v-if="compact" class="appearance-color-label">Item color</span><h2 v-else>{{record.title}}</h2>
       <div v-if="panel==='color'" class="appearance-popover item-color-popover" role="dialog" aria-label="Item color" :aria-busy="saving||busy">
         <button class="source-default-color" type="button" :disabled="locked" @click="color='' "><i :style="{backgroundColor:sourceColor}"/>Use source color<Check v-if="!color" :size="14"/></button>
         <div class="item-color-palette" role="group" aria-label="Suggested item colors"><button v-for="swatch in palette" :key="swatch" type="button" :aria-label="`Use ${swatch}`" :aria-pressed="color===swatch" :disabled="locked" :style="{backgroundColor:swatch}" @click="color=swatch"><Check v-if="color===swatch" :size="15"/></button></div>
@@ -212,12 +212,13 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
         <small class="popover-hint">Click away to save · Esc to cancel</small>
       </div>
     </div>
-    <p class="appearance-source inspector-collection"><i :style="{backgroundColor:sourceColor}" title="Original source color"/>{{collection?.title||record.collectionTitle||'Source'}}<span v-if="saving||busy" class="appearance-save-status" role="status"><LoaderCircle :size="12" class="spinning"/>Saving…</span></p>
+    <p v-if="!compact||saving||busy" class="appearance-source inspector-collection"><template v-if="!compact"><i :style="{backgroundColor:sourceColor}" title="Original source color"/>{{collection?.title||record.collectionTitle||'Source'}}</template><span v-if="saving||busy" class="appearance-save-status" role="status"><LoaderCircle :size="12" class="spinning"/>Saving…</span></p>
     <div v-if="shownError" class="appearance-error" role="alert"><span>{{shownError}}</span><div><button type="button" :disabled="locked" @click="flush(true)">Retry</button><button type="button" :disabled="saving||busy" @click="discard">Keep saved values</button></div></div>
   </section>
 </template>
 
 <style scoped>
+.appearance-color-label{align-self:center;font-size:12px;color:var(--muted)}
 .inline-appearance{position:relative;padding:0 0 16px;border:0;min-width:0}
 .inline-tags{position:relative;margin:0 0 13px}.tag-selector-trigger{display:flex;align-items:center;gap:7px;padding:3px 0;min-height:28px;max-width:100%;text-align:left;background:transparent;border:0;color:var(--muted)}.tag-selector-trigger>svg{flex:none}.tag-selector-trigger:disabled{opacity:1;cursor:default}.empty-tags{font-size:12px}.appearance-tags{display:flex;gap:5px;flex-wrap:wrap;min-width:0}.appearance-tag{display:inline-flex;align-items:center;gap:5px;max-width:100%;font-size:11px;line-height:1.4;padding:3px 7px;border:1px solid color-mix(in srgb,var(--tag-color) 50%,var(--border));background:color-mix(in srgb,var(--tag-color) 12%,var(--surface));color:var(--text);border-radius:7px;overflow-wrap:anywhere}.appearance-tag i{width:6px;height:6px;border-radius:50%;flex:none}
 .appearance-title-row{display:flex;align-items:stretch;position:relative;gap:10px;min-width:0}.appearance-title-row h2{margin:0;min-width:0;overflow-wrap:anywhere;line-height:1.35;flex:1;font-size:25px;font-weight:650}.item-color-stripe{display:flex;justify-content:center;flex:0 0 15px;width:15px;align-self:stretch;min-height:32px;margin-left:-4px;padding:3px 4px;border:0;background:transparent;border-radius:5px}.item-color-stripe span{width:5px;min-height:26px;align-self:stretch;background:var(--item-color);border-radius:3px}.item-color-stripe:hover:not(:disabled){background:var(--hover)}.item-color-stripe:disabled{opacity:1;cursor:default}.item-color-stripe:focus-visible,.tag-selector-trigger:focus-visible{outline:2px solid var(--primary);outline-offset:3px}

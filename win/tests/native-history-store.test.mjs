@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,rm} from 'node:fs/promises'
+import {mkdtemp,readFile,rm} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import path from 'node:path'
 import {WorkspaceStore,accountScope,validateWorkspace} from '@nextspace/nextcloud-node/workspace.mjs'
@@ -26,6 +26,31 @@ test('Windows can await durable source and planner commits without copying the p
   assert.equal(restored.snapshot().cache.records[0].title,'Fictional saved')
   assert.equal(restored.snapshot().sync.status,'synced');assert.equal(cloud.writes.length,1)
   assert.equal((await restored.syncWith(cloud)).cache.records.length,1)
+})
+
+test('a targeted Windows creation acknowledgment survives restart and cannot restore revoked access',async t=>{
+  const {store,dataDir,initialState}=await fixture(t)
+  const href=`${serverUrl}/remote.php/dav/calendars/fixture/work/`
+  const tasks={id:'list',source:'tasks',title:'Fictional tasks',remote:{href},readonly:false}
+  const existing={...sourceRecord('existing'),collectionId:tasks.id}
+  const created={...sourceRecord('created'),collectionId:tasks.id,body:'Created locally'}
+  await store.updateCache({...sourceCache([existing]),collections:[tasks]})
+  const id=await store.adoptCreatedRecord(created)
+  assert.match(id,/^native-[a-f0-9]{64}$/)
+  const before=store.snapshot()
+  const backup=await readFile(store.path+'.bak','utf8')
+  assert.equal(await store.adoptCreatedRecord(created),id)
+  assert.deepEqual(store.snapshot(),before)
+  assert.equal(await readFile(store.path+'.bak','utf8'),backup,'An identical confirmation does not rotate the backup')
+  assert.equal(before.cache.statuses[0].count,2)
+  const reopened=await WorkspaceStore.open({dataDir,scope,initialState})
+  assert.deepEqual(reopened.recordSnapshot(id,'tasks'),store.recordSnapshot(id,'tasks'))
+  assert.equal(await reopened.adoptCreatedRecord({...created,body:'Confirmed later edit'}),id)
+  assert.equal(reopened.recordSnapshot(id,'tasks').body,'Confirmed later edit')
+  await reopened.updateCache(cache=>({...cache,collections:[{...tasks,readonly:true}],statuses:[{...cache.statuses[0],revokedCollectionIds:[tasks.id]}],records:[]}))
+  assert.equal(await reopened.adoptCreatedRecord(created,{...tasks,readonly:false}),undefined)
+  assert.equal(reopened.recordSnapshot(id,'tasks'),undefined)
+  assert.equal(reopened.collectionSnapshot(tasks.id,'tasks').readonly,true)
 })
 
 test('ten thousand real native occurrences publish without metadata growth or another planner upload',async t=>{

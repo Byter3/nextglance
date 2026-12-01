@@ -66,7 +66,7 @@ final class NativeHttp implements NativeLoginFlow.Network {
             int headerBytes = 0;
             for (String name : response.headers().names()) {
                 String lower = name.toLowerCase(Locale.ROOT);
-                if (!List.of("content-type", "content-length", "etag", "last-modified", "date", "retry-after", "content-location", "location", "x-nc-attribute", "oc-fileid", "oc-etag").contains(lower)) continue;
+                if (!List.of("content-type", "content-length", "etag", "last-modified", "x-notes-chunk-cursor", "date", "retry-after", "content-location", "location", "x-nc-attribute", "oc-fileid", "oc-etag").contains(lower)) continue;
                 List<String> values = response.headers(name);
                 if ("etag".equals(lower) && values.stream().distinct().count() > 1) throw new NativeLoginFlow.Failure("FORMAT", "Nextcloud returned conflicting version headers.");
                 String value = String.join(", ", values);

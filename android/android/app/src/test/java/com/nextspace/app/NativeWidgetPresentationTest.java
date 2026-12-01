@@ -51,13 +51,13 @@ public class NativeWidgetPresentationTest {
                 {"recordId":"review","prerequisites":1,"dependents":0}]}}
             """);
         var legacy=NativeWidgetPresentation.timeline(snapshot,680,1,64_000);
-        var compact=NativeWidgetPresentation.timeline(snapshot,180,1,64_000,true);
+        var compact=NativeWidgetPresentation.timeline(snapshot,146,1,64_000,true);
         var tinyBudget=NativeWidgetPresentation.timeline(snapshot,680,1,4_000,true);
         assertFalse(legacy.split());
         assertFalse(compact.split());
         assertTrue(tinyBudget.split());
         assertEquals(680,legacy.chartWidth());
-        assertEquals(180,compact.chartWidth());
+        assertEquals(146,compact.chartWidth());
         for (var fallback : List.of(legacy,compact,tinyBudget)) {
             assertFalse(fallback.alignedRaster());
             assertTrue(fallback.dependencies().routes().isEmpty());
@@ -84,6 +84,13 @@ public class NativeWidgetPresentationTest {
         var output=NativeWidgetPresentation.cluster(rows.get(3).getAsJsonObject(),snapshot,"board");assertTrue(output.last());assertEquals("Follow-up to",output.relationship());
         assertFalse(NativeWidgetPresentation.cluster(rows.get(5).getAsJsonObject(),snapshot,"board").child());
         assertFalse(NativeWidgetPresentation.cluster(rows.get(1).getAsJsonObject(),snapshot,"list").parent());assertEquals(before,snapshot.toString());
+    }
+    @Test public void explicitSubtaskHasAParentWithoutADependencyDirection(){
+        var snapshot=object("{\"rows\":[{\"type\":\"item\",\"kind\":\"card\",\"recordId\":\"cut\",\"title\":\"Final cut\"},{\"type\":\"item\",\"kind\":\"task\",\"recordId\":\"mix\",\"parentId\":\"cut\"}]}");
+        var cluster=NativeWidgetPresentation.cluster(snapshot.getAsJsonArray("rows").get(1).getAsJsonObject(),snapshot,"board");
+        assertTrue(cluster.child());
+        assertEquals("Subtask of",cluster.relationship());
+        assertEquals("Final cut",cluster.title());
     }
     @Test public void chartPanelsMaintainTextContrastAgainstBlackAndWhiteWallpaper(){
         for(boolean dark:List.of(true,false))for(int wallpaper:List.of(0,255)){
@@ -193,10 +200,10 @@ public class NativeWidgetPresentationTest {
     @Test public void splitTimelineResourcesUseNativeRowsWithOneWeightedPlot()throws Exception{
         Element header=xml("nextglance_widget_timeline_split_header"), row=xml("nextglance_widget_timeline_split_row"), section=xml("nextglance_widget_timeline_split_section");
         assertEquals("gone",attr(header,"visibility"));
-        assertEquals(List.of(20,36,16),List.of(dp(header,"layout_height"),dp(row,"layout_height"),dp(section,"layout_height")));
+        assertEquals(List.of(20,52,20),List.of(dp(header,"layout_height"),dp(row,"layout_height"),dp(section,"layout_height")));
         for(var plot:List.of(find(header,"widget_timeline_split_axis"),find(row,"widget_timeline_bar"),find(section,"widget_timeline_bar"))){
             assertEquals("0dp",attr(plot,"layout_width")); assertEquals("1",attr(plot,"layout_weight"));
-            assertEquals("match_parent",attr(plot,"layout_height")); assertEquals("fitCenter",attr(plot,"scaleType"));
+            assertEquals("match_parent",attr(plot,"layout_height")); assertEquals("fitXY",attr(plot,"scaleType"));
         }
         assertSame(find(row,"widget_timeline_content"),find(row,"widget_timeline_bar").getParentNode());
         assertEquals("1",attr(find(row,"widget_row_subtitle"),"maxLines"));

@@ -5,7 +5,7 @@ const now=Date.parse('2026-11-12T12:00:00Z')
 const settings={caldavMinutes:15,deckMinutes:30,wifiOnly:false}
 const status=(source,minutes,state='connected')=>({source,state,count:1,lastSyncedAt:new Date(now-minutes*60000).toISOString()})
 test('preferences normalize legacy values but submitted settings reject invalid or extra fields',()=>{
-  assert.deepEqual(normalizeSyncSettings({caldavMinutes:1,deckMinutes:0,wifiOnly:'false'}),{caldavMinutes:60,deckMinutes:0,wifiOnly:false})
+  assert.deepEqual(normalizeSyncSettings({caldavMinutes:1,deckMinutes:0,wifiOnly:'false'}),{caldavMinutes:360,deckMinutes:0,wifiOnly:false})
   for(const bad of [null,[],{...settings,other:1},{...settings,deckMinutes:'30'},{...settings,wifiOnly:1}])assert.throws(()=>validateSyncSettings(bad),{code:'VALIDATION'})
   assert.deepEqual(validateSyncSettings(settings),settings)
 })

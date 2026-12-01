@@ -3,8 +3,9 @@ import {NextspaceApp} from '@nextspace/ui'
 import type {State, WorkspaceApi} from '@nextspace/contracts'
 import './web.css'
 
-export type SessionHostState={phase:'opening'|'ready'|'offline'|'expired'|'error';message?:string;loginUrl?:string;sourceUrl?:string;appVersion?:string;userId?:string}
+export type SessionHostState={phase:'opening'|'ready'|'offline'|'expired'|'error';message?:string;loginUrl?:string;sourceUrl?:string;appVersion?:string;userId?:string;plannerReady?:boolean}
 export type SessionApi=WorkspaceApi&{
+  getStartupState?:()=>Promise<State>
   subscribe:(listener:(state:State)=>void)=>()=>void
   subscribeHost:(listener:(state:SessionHostState)=>void)=>()=>void
   getHostState:()=>SessionHostState
@@ -15,6 +16,7 @@ export type SessionApi=WorkspaceApi&{
 export function mountSessionPlanner(root:HTMLElement,api:SessionApi,nativeOperations:readonly (keyof WorkspaceApi)[]) {
   let app:VueApp|undefined,disposed=false,opened=false
   const currentHost=shallowRef(api.getHostState())
+  const plannerApi=api.getStartupState?{...api,getState:api.getStartupState}:api
   const offline=document.createElement('div');offline.className='nextglance-offline';offline.setAttribute('role','status');offline.hidden=true;offline.textContent='Offline · Reconnect to edit'
   const content=document.createElement('div');content.className='nextglance-content'
   const gate=document.createElement('section');gate.className='nextglance-session-gate';gate.setAttribute('aria-live','polite')
@@ -38,13 +40,13 @@ export function mountSessionPlanner(root:HTMLElement,api:SessionApi,nativeOperat
     currentHost.value=host;offline.hidden=host.phase!=='offline'||!app
     if((host.phase==='ready'&&opened)||(host.phase==='offline'&&app)) {
       gate.hidden=true;content.hidden=false
-      if(!app){app=createApp({setup:()=>()=>h(NextspaceApp,{api,sessionHost:true,sessionReadOnly:currentHost.value.phase!=='ready',portalTarget:'#nextglance-root',nativeConnection:false,manualConnection:false,canExportWorkspace:false,appVersion:host.appVersion||'0.6.12',sourceUrl:localLink(host.sourceUrl),nativeOperations,subscribe:api.subscribe})});app.mount(content)}
+      if(!app){app=createApp({setup:()=>()=>h(NextspaceApp,{api:plannerApi,sessionHost:true,sessionReadOnly:currentHost.value.phase!=='ready'||currentHost.value.plannerReady===false,portalTarget:'#nextglance-root',nativeConnection:false,manualConnection:false,canExportWorkspace:false,appVersion:host.appVersion||'0.6.12',sourceUrl:localLink(host.sourceUrl),nativeOperations,subscribe:api.subscribe})});app.mount(content)}
     } else showGate(host)
   }
   const unsubscribe=api.subscribeHost(present)
   present(api.getHostState())
   // No local snapshot is used before authenticated initialization succeeds.
-  const ready=api.getState().then(()=>{opened=true;present(api.getHostState())}).catch(()=>present(api.getHostState()))
+  const ready=plannerApi.getState().then(()=>{opened=true;present(api.getHostState())}).catch(()=>present(api.getHostState()))
   const connectivity=()=>api.setOnline(navigator.onLine)
   window.addEventListener('online',connectivity);window.addEventListener('offline',connectivity)
   return {ready,dispose(){if(disposed)return;disposed=true;unsubscribe();clearPrivateView();gate.remove();offline.remove();window.removeEventListener('online',connectivity);window.removeEventListener('offline',connectivity);api.dispose()}}

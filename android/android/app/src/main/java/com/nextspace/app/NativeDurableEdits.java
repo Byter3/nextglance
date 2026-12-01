@@ -46,7 +46,10 @@ final class NativeDurableEdits {
         try {
             WORK.execute(() -> {
                 NUDGE_PENDING.set(false);
-                try { if (run(session, () -> {})) schedule(session, UPLOAD); }
+                var progress = new AtomicBoolean();
+                try {
+                    if (run(session, () -> {}, progress)) schedule(session, UPLOAD, progress.get());
+                }
                 catch (Exception ignored) { /* The persisted scheduler and queue cover process loss. */ }
             });
         } catch (RejectedExecutionException busy) {
@@ -65,7 +68,15 @@ final class NativeDurableEdits {
                     || capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI));
     }
 
-    private static synchronized boolean schedule(NativeSyncRuntime.Session session, int id) throws Exception {
+    private static boolean schedule(NativeSyncRuntime.Session session, int id) throws Exception {
+        return schedule(session, id, false);
+    }
+
+    static void continueUpload(NativeSyncRuntime.Session session) throws Exception {
+        schedule(session, UPLOAD, true);
+    }
+
+    private static synchronized boolean schedule(NativeSyncRuntime.Session session, int id, boolean continuation) throws Exception {
         session.checkEdit();
         if (!supported()) return false;
         Context context = session.context();
@@ -73,7 +84,7 @@ final class NativeDurableEdits {
         if (scheduler == null) return false;
         boolean wifiOnly = NativeSyncRuntime.savedSettings(session).wifiOnly();
         JobInfo existing = scheduler.getPendingJob(id);
-        if (existing != null && matches(existing.getExtras(), session, wifiOnly)) return true;
+        if (!continuation && existing != null && matches(existing.getExtras(), session, wifiOnly)) return true;
         var extras = new PersistableBundle();
         extras.putString("accountName", session.account().name());
         extras.putString("selection", session.selection());
@@ -105,7 +116,7 @@ final class NativeDurableEdits {
         }
     }
 
-    static boolean run(NativeSyncRuntime.Session session, NativeResourceCache.Guard stopped) throws Exception {
+    static boolean run(NativeSyncRuntime.Session session, NativeResourceCache.Guard stopped, AtomicBoolean progress) throws Exception {
         if (!supported()) return false;
         if (!eligible(session)) return true;
         String key = NativeSyncRuntime.key(session);
@@ -140,11 +151,22 @@ final class NativeDurableEdits {
                         outcome = new JsonObject();
                         outcome.addProperty("status", review ? "review" : "waiting");
                         outcome.addProperty("code", code);
+                        runner.markProgress(outcome);
                         finish(database, key, id, drainer, claim, outcome, guard);
+                        if (NativeDurableEditPolicy.bool(outcome, "continuation")) progress.set(true);
                         // A failed isolate exchange cannot be reused.
                         return supported() && database.hasReadyWork(key);
                     }
                     finish(database, key, id, drainer, claim, outcome, guard);
+                    if (NativeDurableEditPolicy.bool(outcome, "continuation")) {
+                        progress.set(true);
+                        return true;
+                    }
+                    if (outcome.has("code") && "PLANNER_RECONCILE".equals(outcome.get("code").getAsString())) {
+                        var fresh = NativeSyncRuntime.session(session.context(), session.account().name());
+                        if (session.selection().equals(fresh.selection()) && NativePlannerUploads.ticket(fresh) == null)
+                            NativePlannerUploads.enqueue(fresh);
+                    }
                 }
                 return database.hasReadyWork(key);
             } finally {
@@ -153,14 +175,18 @@ final class NativeDurableEdits {
         }
     }
 
-    private static void finish(NativeSyncDatabase database, String key, String id, String drainer, JsonObject claim,
+    static void finish(NativeSyncDatabase database, String key, String id, String drainer, JsonObject claim,
                                JsonObject outcome, NativeResourceCache.Guard guard) throws Exception {
         guard.check();
         String status = NativeDurableEditPolicy.text(outcome, "status");
         int attempts = NativeDurableEditPolicy.number(claim, "attempts");
-        long retryAt = "waiting".equals(status)
-                ? System.currentTimeMillis() + (BACKOFF_MS << Math.min(Math.max(0, attempts - 1), 7)) : 0;
+        long retryAt = "waiting".equals(status) ? System.currentTimeMillis()
+                + retryDelay(attempts, NativeDurableEditPolicy.bool(outcome, "continuation")) : 0;
         database.finish(key, id, drainer, status, outcome, retryAt);
+    }
+
+    static long retryDelay(int attempts, boolean continuingVerifiedPages) {
+        return continuingVerifiedPages ? 1_000 : BACKOFF_MS << Math.min(Math.max(0, attempts - 1), 7);
     }
 
 }

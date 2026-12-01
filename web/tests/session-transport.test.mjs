@@ -21,6 +21,17 @@ test('cross-origin, escaped/base-path, unsupported API and authorization header 
   await assert.rejects(transport.fetch(`${serverUrl}/remote.php/dav/`,{headers:{Authorization:'Basic ignored'}}),{code:'SECURITY'})
   assert.equal(calls.length,1);transport.dispose()
 })
+test('the Deck OCS route is limited to reading a card discussion in the signed-in installation',async t=>{
+  const {transport,calls}=fixture()
+  t.after(()=>transport.dispose())
+  await transport.verify()
+  const cards=`${serverUrl}/ocs/v2.php/apps/deck/api/v1.0/cards`
+  await transport.fetch(`${cards}/7/comments?limit=20&offset=20`)
+  for(const [path,method] of [['7/comments','POST'],['7/comments/21','GET'],['unknown/comments','GET'],['7','GET']]){
+    await assert.rejects(transport.fetch(`${cards}/${path}`,{method}),{code:'SECURITY'})
+  }
+  assert.deepEqual(calls.map(call=>call.method),['GET','GET'])
+})
 for(const status of [401,302])test(`native HTTP ${status} hides the session and blocks further requests`,async()=>{
   const {transport,expired}=fixture(()=>new Response(null,{status}));await transport.verify()
   await assert.rejects(transport.fetch(`${serverUrl}/remote.php/dav/`),{code:'AUTH'})

@@ -5,6 +5,7 @@ import androidx.annotation.RequiresApi;
 import androidx.javascriptengine.JavaScriptSandbox;
 import androidx.javascriptengine.JavaScriptIsolate;
 import androidx.javascriptengine.IsolateStartupParameters;
+import java.io.InputStream;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -58,10 +59,21 @@ final class NativeJavascriptRuntime implements AutoCloseable {
             IsolateStartupParameters settings=new IsolateStartupParameters();settings.setMaxHeapSizeBytes(256L*1024*1024);settings.setMaxEvaluationReturnSizeBytes(maxReturn);isolate=sandbox.createIsolate(settings);
         }catch(Exception error){release(sandbox);throw error;}
     }
-    String evaluate(String script,byte[] payload,Remaining remaining)throws Exception{
-        load(script,remaining);
-        isolate.provideNamedData("snapshot",payload);
-        return isolate.evaluateJavaScriptAsync("android.consumeNamedDataAsArrayBuffer('snapshot').then(bytes => nextglanceBackground(JSON.parse(new TextDecoder().decode(bytes)))).then(value => JSON.stringify(value))").get(remaining.get(),TimeUnit.MILLISECONDS);
+    String evaluate(String script, InputStream payload, Remaining remaining) throws Exception {
+        load(script, remaining);
+        load("globalThis.nextglanceInput = ''; globalThis.nextglanceDecoder = new TextDecoder('utf-8', {ignoreBOM:true});", remaining);
+        NativeProjectionChunks.send(payload, bytes -> {
+            remaining.get();
+            String name = "snapshot-" + (++messageNumber);
+            isolate.provideNamedData(name, bytes);
+            // Wait for consumption before offering another chunk. User text
+            // crosses the boundary only as data and is never executed as code.
+            load("android.consumeNamedDataAsArrayBuffer('" + name + "').then(bytes => {" +
+                    "globalThis.nextglanceInput += nextglanceDecoder.decode(bytes); return ''; })", remaining);
+        });
+        String expression = "nextglanceBackground((() => { const text = nextglanceInput;" +
+                " delete globalThis.nextglanceInput; return JSON.parse(text); })()).then(JSON.stringify)";
+        return isolate.evaluateJavaScriptAsync(expression).get(remaining.get(), TimeUnit.MILLISECONDS);
     }
     void load(String script,Remaining remaining)throws Exception {
         isolate.evaluateJavaScriptAsync(script).get(remaining.get(),TimeUnit.MILLISECONDS);

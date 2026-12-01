@@ -5,7 +5,7 @@ export type ListReorderItem={id:string;group:string;element:HTMLElement}
 export type ListReorderIntent={id:string;targetId:string;placement:'before'|'after';group:string}
 export type ListReorderPoint={id:string;sourceGroup:string;x:number;y:number}
 export type ListReorderVisual=ListReorderPoint & {startX:number;startY:number;element:HTMLElement}
-type Options={canReorder:()=>boolean;items:()=>ListReorderItem[];commit:(intent:ListReorderIntent)=>void;onStart?:()=>void;onVisual?:(point:ListReorderVisual|null)=>void;pan?:(dx:number,dy:number)=>void;onMoveOther?:(point:ListReorderPoint|null)=>boolean;onDropOther?:(point:ListReorderPoint)=>boolean}
+type Options={canReorder:()=>boolean;items:()=>ListReorderItem[];keyboardIds?:(group:string)=>string[];commit:(intent:ListReorderIntent)=>void;onStart?:()=>void;onVisual?:(point:ListReorderVisual|null)=>void;pan?:(dx:number,dy:number)=>void;onMoveOther?:(point:ListReorderPoint|null)=>boolean;onDropOther?:(point:ListReorderPoint)=>boolean}
 
 /** Pointer/focus adapter for draggable item bodies. Ordering stays in portable core. */
 export function useListReorder(root:Ref<HTMLElement|undefined>,options:Options){
@@ -76,8 +76,9 @@ export function useListReorder(root:Ref<HTMLElement|undefined>,options:Options){
   function keydown(event:KeyboardEvent,id:string,group:string){
     if(!event.altKey||!['ArrowUp','ArrowDown'].includes(event.key)||!options.canReorder())return
     event.preventDefault();event.stopPropagation();cancel()
-    const items=options.items().filter(item=>item.group===group),index=items.findIndex(item=>item.id===id),target=items[index+(event.key==='ArrowUp'?-1:1)]
-    if(index>=0&&target)options.commit({id,targetId:target.id,group,placement:event.key==='ArrowUp'?'before':'after'})
+    const ids=options.keyboardIds?.(group)??options.items().filter(item=>item.group===group).map(item=>item.id)
+    const index=ids.indexOf(id),targetId=ids[index+(event.key==='ArrowUp'?-1:1)]
+    if(index>=0&&targetId)options.commit({id,targetId,group,placement:event.key==='ArrowUp'?'before':'after'})
   }
   watchEffect(()=>{if(active.value&&!options.canReorder())cancel()})
   function captureClick(event:MouseEvent){if(event.detail&&Date.now()<suppressClickUntil){event.preventDefault();event.stopImmediatePropagation();suppressClickUntil=0}}

@@ -27,6 +27,8 @@ final class NativeSyncEngine {
     interface Network { Reply request(String url, String method, Map<String, List<String>> headers, String body, int maxBytes, long remainingMillis) throws Exception; }
     interface Progress { void update(String stage, int completed, int total) throws Exception; }
     interface InventoryReplay { void accept(String url, Reply reply) throws Exception; }
+    interface ForegroundReceipt { boolean publish(String discoveryStamp,int collections) throws Exception; }
+    private interface Listing { void send() throws Exception; }
     private final String base;
     private final Network network;
     private final NativeResourceCache cache;
@@ -36,23 +38,61 @@ final class NativeSyncEngine {
     private final long deadline;
     private int completed;
     private final InventoryReplay replay;
+    private boolean deferReplay;
+    private final List<Listing> pendingListings=new ArrayList<>();
     private final List<NativeResourceCache.InventoryProof> pendingInventories = new ArrayList<>();
+    private final boolean direct;
+    private final List<String> discovery = new ArrayList<>();
+    private boolean discovering, reusedAll, canSelectBodies, discoveryComplete=true;
+    private int reusedCollections, deltaReports, fullListings, downloadedBodies;
+    String readCounts(){
+        var local=cache.ioCounts();
+        return "reusedCollections="+reusedCollections+" deltaReports="+deltaReports
+                +" fullListings="+fullListings+" downloadedBodies="+downloadedBodies
+                +" cacheMetadataReads="+local.metadataReads()+" cacheBodyReads="+local.bodyReads();
+    }
+    private String deniedCollection;
+    String deniedCollection(){return deniedCollection;}
+    private final List<NativeSyncPolicy.Locator> changedBodies = new ArrayList<>();
+    String discoveryStamp() throws Exception {return NativeLoginFlow.digest(String.join("\n",discovery));}
+    boolean reusedAll() {return reusedAll;}
+    List<NativeSyncPolicy.Locator> changedBodies() {return canSelectBodies ? List.copyOf(changedBodies) : null;}
     NativeSyncEngine(String base, Network network, NativeResourceCache cache, NativeResourceCache.Guard guard, LongSupplier clock, Progress progress) {
         this(base,network,cache,guard,clock,progress,(url,reply)->{});
     }
     NativeSyncEngine(String base, Network network, NativeResourceCache cache, NativeResourceCache.Guard guard, LongSupplier clock, Progress progress, InventoryReplay replay) {
+        this(base,network,cache,guard,clock,progress,replay,false);
+        deferReplay=false;
+    }
+    NativeSyncEngine(String base, Network network, NativeResourceCache cache, NativeResourceCache.Guard guard, LongSupplier clock, Progress progress, InventoryReplay replay, boolean direct) {
         this.base = base.replaceAll("/+$", ""); this.network = network; this.cache = cache; this.guard = guard; this.clock = clock; this.progress = progress;
-        this.replay=replay;
+        this.replay=replay;this.direct=direct;this.deferReplay=true;
         deadline = clock.getAsLong() + NativeSyncPolicy.JOB_MILLIS;
     }
-    void run(String kind) throws Exception { check(); if ("dav".equals(kind)) dav(); else if ("deck".equals(kind)) deck(); else throw NativeSyncPolicy.failure("VALIDATION", "Unknown background source."); }
+    void run(String kind) throws Exception {run(kind,null);}
+    boolean run(String kind, ForegroundReceipt receipt) throws Exception {
+        check();
+        if ("dav".equals(kind)) return dav(receipt);
+        if ("deck".equals(kind)) {deck();return false;}
+        throw NativeSyncPolicy.failure("VALIDATION", "Unknown background source.");
+    }
     void projected()throws Exception{for(var proof:pendingInventories){check();cache.commitInventory(proof);}pendingInventories.clear();}
+    private void listing(String collection, java.util.function.Supplier<String> xml)throws Exception{
+        Listing send=()->replay.accept(collection,new Reply(200,Map.of("content-type","application/xml"),xml.get()));
+        if(deferReplay)pendingListings.add(send);
+        else send.send();
+    }
+    void replayListings()throws Exception{
+        for(var listing:pendingListings){check();listing.send();}
+        pendingListings.clear();
+    }
     private void check() throws Exception {
         guard.check(); if (clock.getAsLong() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", "Background source check reached its 90-second budget. Saved downloads will be reused on the next check.");
     }
     private Reply request(String url, String method, Map<String, List<String>> headers, String body, int max) throws Exception {
         check(); NativeRequestPolicy.checkedTarget(base, url);
         Reply result = network.request(url, method, headers, body, max, Math.min(NativeSyncPolicy.REQUEST_MILLIS, deadline - clock.getAsLong()));
+        if(discovering)discovery.add(NativeLoginFlow.digest(url+"\0"+result.status()+"\0"+result.body()));
         check(); if (result.status() == 401) throw NativeSyncPolicy.failure("AUTH", "Nextcloud authorization expired. Reconnect to continue background checks.");
         return result;
     }
@@ -70,7 +110,8 @@ final class NativeSyncEngine {
         if (rows.isEmpty()) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned an empty calendar listing without its collection resource.");
         return rows;
     }
-    private void dav() throws Exception {
+    private boolean dav(ForegroundReceipt receipt) throws Exception {
+        discovering=true;
         progress.update("discovery", 0, 0);
         List<DavRow> principals = propfind(base + "/remote.php/dav/", "<d:current-user-principal/>", 0);
         String principal = propertyHref(principals, "current-user-principal");
@@ -81,7 +122,7 @@ final class NativeSyncEngine {
         String outbox = propertyHref(homes,"schedule-outbox-URL");
         if(outbox!=null && homes.stream().anyMatch(row->row.props.containsKey("calendar-user-address-set"))) {
             try {propfind(url(outbox),"<d:current-user-privilege-set/>",0);}
-            catch(NativeLoginFlow.Failure unavailable) {if(!Set.of("PERMISSION","NEXTCLOUD").contains(unavailable.code))throw unavailable;}
+            catch(NativeLoginFlow.Failure unavailable) {discoveryComplete=false;if(!Set.of("PERMISSION","NEXTCLOUD").contains(unavailable.code))throw unavailable;}
         }
         List<DavRow> rows = propfind(url(home), "<d:displayname/><d:resourcetype/><d:owner/><c:supported-calendar-component-set/><d:current-user-privilege-set/><a:calendar-color/><d:sync-token/><cs:getctag/>", 1);
         requireCompleteInventory(rows, url(home));
@@ -91,67 +132,197 @@ final class NativeSyncEngine {
             Element type = row.props.get("resourcetype");
             if (type == null || type.getElementsByTagNameNS("urn:ietf:params:xml:ns:caldav", "calendar").getLength() == 0) continue;
             String collection = url(row.href); if (!collection.endsWith("/")) collection += "/";
+            if (!projectedCalendar(collection,row.props.get("supported-calendar-component-set"))) continue;
             NativeSyncPolicy.locator(base, new NativeSyncPolicy.Locator("dav", collection, collection + "validation.ics")); collections.add(collection);
-            collectionRows.put(collection,row);
+            if(collectionRows.put(collection,row)!=null)discoveryComplete=false;
+            boolean token=List.of("sync-token","getctag").stream().anyMatch(name->row.props.containsKey(name)&&!row.props.get(name).getTextContent().isBlank());
+            if(!token)discoveryComplete=false;
         }
+        discovering=false;reusedAll=true;canSelectBodies=true;
+        // The foreground receipt certifies the displayed rows, not a local raw-file
+        // inventory. Preserve the existing warmer on a missing or changed proof.
+        if (direct && receipt!=null && discoveryComplete && !collections.isEmpty()
+                && receipt.publish(foregroundDiscoveryStamp(discovery),collections.size())) return true;
         check(); cache.retain("dav", collections);
         for (String collection : collections.stream().sorted().toList()) {
-            check(); List<DavRow> resources;
+            check();
             DavRow discovered=collectionRows.get(collection);String properties=properties(discovered);
             String tokenKind=discovered.props.containsKey("sync-token")&&!discovered.props.get("sync-token").getTextContent().isBlank()?"sync-token":discovered.props.containsKey("getctag")?"ctag":null;
             String token=tokenKind==null?null:discovered.props.get("sync-token".equals(tokenKind)?"sync-token":"getctag").getTextContent();
-            var prior=cache.reuseInventory(collection,properties,tokenKind,token);
-            if(prior!=null){
+            var prior=cache.verifiedInventory(collection);
+            if(prior!=null && prior.properties().equals(properties)&&prior.tokenKind().equals(tokenKind)&&prior.token().equals(token)){
+                reusedCollections++;
                 completed+=prior.resources().size();progress.update("source-read",completed,completed);
-                replay.accept(collection,new Reply(200,Map.of("content-type","application/xml"),inventoryXml(prior)));continue;
+                listing(collection,()->inventoryXml(prior));continue;
             }
+            reusedAll=false;
             // A changed/absent token cannot leave an old completed token eligible after interruption.
             cache.invalidateInventory(collection);
-            try { resources = propfind(collection, "<d:getetag/><d:resourcetype/>", 1); }
+            List<DavResource> inventory;
+            Delta delta;
+            try { delta = direct && prior!=null && "sync-token".equals(tokenKind) && tokenKind.equals(prior.tokenKind()) ?
+                    readDelta(collection,prior,token) : null;
+                if(delta==null){canSelectBodies=false;inventory=listResources(collection);}
+                else inventory=delta.members;
+            }
             catch (NativeLoginFlow.Failure error) {
-                if ("PERMISSION".equals(error.code)) cache.prune("dav", collection, Set.of());
+                if ("PERMISSION".equals(error.code)) {deniedCollection=collection;cache.prune("dav", collection, Set.of());}
                 throw error;
             }
-            requireCompleteInventory(resources, collection);
-            List<DavResource> inventory = new ArrayList<>(); Set<String> hrefs = new HashSet<>();
-            for (DavRow row : resources) {
-                if (row.status >= 400) throw NativeSyncPolicy.failure("FORMAT", "A calendar listing was incomplete. Existing entries were retained.");
-                String href = url(row.href);
-                if (href.equals(collection) || (href + "/").equals(collection)) continue;
-                if (row.props.get("resourcetype").getElementsByTagNameNS("DAV:", "collection").getLength() > 0) throw NativeSyncPolicy.failure("FORMAT", "A calendar resource listing unexpectedly contained a nested collection.");
-                NativeSyncPolicy.Locator locator = new NativeSyncPolicy.Locator("dav", collection, href); NativeSyncPolicy.locator(base, locator);
-                if (!hrefs.add(href)) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned duplicate calendar resources.");
-                Element etag = row.props.get("getetag"); inventory.add(new DavResource(locator, etag == null ? "" : etag.getTextContent()));
-            }
-            // Only this complete, structurally checked inventory can remove missing resources.
-            check(); cache.prune("dav", collection, hrefs);
+            List<DavResource> reads;
             int total = completed + inventory.size();
             Map<String, String> savedEtags = new HashMap<>();
-            for (var saved : cache.list("dav", collection)) savedEtags.put(saved.href(), saved.etag());
-            for (DavResource resource : inventory) {
-                check(); progress.update("source-read", completed, total);
-                String savedEtag = savedEtags.get(resource.locator.href());
-                if (NativeSyncPolicy.strongEtag(resource.etag) && resource.etag.equals(savedEtag)) { completed++; continue; }
-                Map<String, List<String>> headers = NativeSyncPolicy.strongEtag(resource.etag) ? Map.of("If-Match", List.of(resource.etag)) : Map.of();
-                Reply reply = request(resource.locator.href(), "GET", headers, null, NativeSyncPolicy.DAV_BYTES);
-                if (reply.status() == 403) cache.remove(resource.locator);
-                success(reply);
-                String etag = reply.headers().getOrDefault("etag", "");
-                if (NativeSyncPolicy.strongEtag(resource.etag) && !etag.isEmpty() && !etag.equals(resource.etag)) throw NativeSyncPolicy.failure("CONFLICT", "A calendar resource changed during the check. Retry to read its current version.");
-                if (reply.body().isEmpty()) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned an empty calendar resource.");
-                check(); String cacheEtag = etag.isEmpty() ? resource.etag : etag;
-                if (NativeSyncPolicy.cacheEtag("dav", cacheEtag)) cache.put(new NativeSyncPolicy.Entry(1, "dav", collection, resource.locator.href(), cacheEtag, reply.body(), reply.body().getBytes(StandardCharsets.UTF_8).length));
-                else cache.remove(resource.locator);
-                completed++;
+            if(delta==null){
+                Set<String> hrefs = new HashSet<>();
+                for(var item:inventory)hrefs.add(item.locator.href());
+                check();cache.prune("dav",collection,hrefs);
+                for(var saved:cache.list("dav",collection))savedEtags.put(saved.href(),saved.etag());
+                reads=inventory;
+            }else{
+                for(var removed:delta.removed){check();cache.remove(removed);}
+                reads=delta.changed;
+                for(var item:reads)changedBodies.add(item.locator);
+                completed+=inventory.size()-reads.size();
+            }
+            List<DavResource> needed=new ArrayList<>();
+            for(var item:reads){
+                if(NativeSyncPolicy.strongEtag(item.etag)&&item.etag.equals(savedEtags.get(item.locator.href())))completed++;
+                else needed.add(item);
+            }
+            boolean batchSupported=direct;
+            for(int offset=0;offset<needed.size();){
+                check();progress.update("source-read",completed,total);
+                int end=offset;
+                while(batchSupported&&end<needed.size()&&end-offset<4&&NativeSyncPolicy.strongEtag(needed.get(end).etag))end++;
+                if(end-offset>1){
+                    batchSupported=readBatch(collection,needed.subList(offset,end));
+                    if(batchSupported){offset=end;continue;}
+                }
+                var resource=needed.get(offset++);
+                var headers=NativeSyncPolicy.strongEtag(resource.etag)?Map.of("If-Match",List.of(resource.etag)):Map.<String,List<String>>of();
+                saveBody(resource,request(resource.locator.href(),"GET",headers,null,NativeSyncPolicy.DAV_BYTES));
             }
             var proof=cache.prepareInventory(collection,properties,tokenKind,token,inventory.stream().map(item->new NativeResourceCache.Metadata(item.locator.href(),item.etag)).toList());
             if(proof!=null)pendingInventories.add(proof);
         }
+        return false;
+    }
+    static String foregroundDiscoveryStamp(List<String> discovery) throws Exception {
+        return NativeLoginFlow.digest(String.join("\n",discovery.stream().sorted().toList()));
+    }
+    private static boolean projectedCalendar(String collection, Element supported) throws Exception {
+        // Deck's generated calendar duplicates the native board source. The foreground
+        // excludes it, so it has neither a display projection nor a reusable bookmark.
+        String path = new URI(collection).getPath();
+        if (path.matches("(?i).*/app-generated--deck--[^/]+/?$")) return false;
+        if (supported == null) return false;
+        var components = supported.getElementsByTagNameNS("urn:ietf:params:xml:ns:caldav","comp");
+        for (int i=0; i<components.getLength(); i++) {
+            String name = ((Element)components.item(i)).getAttribute("name");
+            if ("VEVENT".equals(name) || "VTODO".equals(name)) return true;
+        }
+        return false;
+    }
+    private void saveBody(DavResource resource,Reply reply)throws Exception {
+        if(reply.status()==403){deniedCollection=resource.locator.collection();cache.remove(resource.locator);}
+        success(reply);
+        String etag=reply.headers().getOrDefault("etag","");
+        if(NativeSyncPolicy.strongEtag(resource.etag)&&!etag.isEmpty()&&!etag.equals(resource.etag))throw NativeSyncPolicy.failure("CONFLICT","A calendar resource changed during the check. Retry to read its current version.");
+        if(reply.body().isEmpty())throw NativeSyncPolicy.failure("FORMAT","Nextcloud returned an empty calendar resource.");
+        check();
+        String cacheEtag=etag.isEmpty()?resource.etag:etag;
+        if(NativeSyncPolicy.cacheEtag("dav",cacheEtag))cache.put(new NativeSyncPolicy.Entry(1,"dav",resource.locator.collection(),resource.locator.href(),cacheEtag,reply.body(),reply.body().getBytes(StandardCharsets.UTF_8).length));
+        else cache.remove(resource.locator);
+        downloadedBodies++;completed++;
+    }
+
+    private boolean readBatch(String collection,List<DavResource> requested)throws Exception{
+        StringBuilder query=new StringBuilder("<c:calendar-multiget xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\"><d:prop><d:getetag/><c:calendar-data/></d:prop>");
+        for(var item:requested)query.append("<d:href>").append(escaped(new URI(item.locator.href()).getRawPath())).append("</d:href>");
+        query.append("</c:calendar-multiget>");
+        var reply=request(collection,"REPORT",Map.of("Depth",List.of("1"),"Content-Type",List.of("application/xml; charset=utf-8")),query.toString(),NativeSyncPolicy.RESPONSE_BYTES);
+        if(reply.status()==405||reply.status()==501)return false;
+        if(reply.status()==403)deniedCollection=collection;
+        success(reply);
+        Map<String,DavRow> rows=new HashMap<>();
+        for(var row:parseDav(reply.body())){
+            String href=url(row.href);
+            if(rows.put(href,row)!=null)throw NativeSyncPolicy.failure("FORMAT","Calendar multiget returned duplicate members.");
+        }
+        if(rows.size()!=requested.size())throw NativeSyncPolicy.failure("FORMAT","Calendar multiget returned an incomplete result.");
+        for(var item:requested){
+            var row=rows.get(item.locator.href());
+            if(row==null)throw NativeSyncPolicy.failure("FORMAT","Calendar multiget returned unexpected members.");
+            if(row.status==401)throw NativeSyncPolicy.failure("AUTH","Nextcloud authorization expired.");
+            if(row.status!=200){if(row.status==403)deniedCollection=collection;success(new Reply(row.status,Map.of(),""));throw NativeSyncPolicy.failure("FORMAT","Calendar multiget returned an incomplete resource.");}
+            var tag=row.props.get("getetag");var data=row.props.get("calendar-data");
+            if(tag==null||!NativeSyncPolicy.strongEtag(tag.getTextContent())||data==null||!"urn:ietf:params:xml:ns:caldav".equals(data.getNamespaceURI()))throw NativeSyncPolicy.failure("FORMAT","Calendar multiget returned an incomplete resource.");
+            saveBody(item,new Reply(200,Map.of("etag",tag.getTextContent()),data.getTextContent()));
+        }
+        return true;
+    }
+    private List<DavResource> listResources(String collection)throws Exception{
+        fullListings++;
+        var resources=propfind(collection, "<d:getetag/><d:resourcetype/>", 1);
+        requireCompleteInventory(resources, collection);
+        List<DavResource> inventory=new ArrayList<>();Set<String> hrefs=new HashSet<>();
+        for(var row:resources) {
+            String href=url(row.href);
+            if(href.equals(collection)||(href+"/").equals(collection))continue;
+            if(row.props.get("resourcetype").getElementsByTagNameNS("DAV:","collection").getLength()>0)throw NativeSyncPolicy.failure("FORMAT","A calendar listing unexpectedly contained a nested collection.");
+            var locator=new NativeSyncPolicy.Locator("dav",collection,href);NativeSyncPolicy.locator(base,locator);
+            if(!hrefs.add(href))throw NativeSyncPolicy.failure("FORMAT","Nextcloud returned duplicate calendar resources.");
+            var etag=row.props.get("getetag");inventory.add(new DavResource(locator,etag==null?"":etag.getTextContent()));
+        }
+        return inventory;
+    }
+    private record Delta(List<DavResource> members,List<DavResource> changed,List<NativeSyncPolicy.Locator> removed) {}
+    private Delta readDelta(String collection,NativeResourceCache.InventoryProof previous,String discoveredToken)throws Exception{
+        deltaReports++;
+        String query="<d:sync-collection xmlns:d=\"DAV:\"><d:sync-token>"+escaped(previous.token())+
+                "</d:sync-token><d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>";
+        Reply reply=request(collection,"REPORT",Map.of("Depth",List.of("0"),"Content-Type",List.of("application/xml; charset=utf-8")),query,NativeSyncPolicy.RESPONSE_BYTES);
+        if(Set.of(404,405,501).contains(reply.status()))return null;
+        if(reply.status()==403){
+            Element error=null;
+            try{error=parseRoot(reply.body());}catch(Exception malformed){/* An unrecognized denial is an access failure. */}
+            if(error!=null && "DAV:".equals(error.getNamespaceURI()) && "error".equals(error.getLocalName()) && children(error,"valid-sync-token").size()==1)return null;
+        }
+        success(reply);
+        Element document=parseRoot(reply.body());
+        var changes=parseRows(document);var tokens=children(document,"sync-token");
+        if(tokens.size()!=1||!discoveredToken.equals(tokens.get(0).getTextContent()))return null;
+        Map<String,DavResource> merged=new LinkedHashMap<>();
+        for(var resource:previous.resources())merged.put(resource.href(),new DavResource(new NativeSyncPolicy.Locator("dav",collection,resource.href()),resource.etag()));
+        Set<String> seen=new HashSet<>();
+        List<DavResource> changed=new ArrayList<>();
+        List<NativeSyncPolicy.Locator> removed=new ArrayList<>();
+        for(var row:changes){
+            if(row.status==403||row.status==401)throw NativeSyncPolicy.failure(row.status==401?"AUTH":"PERMISSION","Nextcloud rejected access to this calendar.");
+            String href=url(row.href);
+            if(href.replaceAll("/+$","").equals(collection.replaceAll("/+$","")))return null;
+            var locator=new NativeSyncPolicy.Locator("dav",collection,href);NativeSyncPolicy.locator(base,locator);
+            if(!seen.add(href))throw NativeSyncPolicy.failure("FORMAT","Calendar changes contained duplicate members.");
+            if(row.status==404){if(merged.remove(href)!=null)removed.add(locator);continue;}
+            var tag=row.props.get("getetag");
+            if(row.status!=200||tag==null||!NativeSyncPolicy.strongEtag(tag.getTextContent()))return null;
+            var item=new DavResource(locator,tag.getTextContent());
+            var old=merged.put(href,item);
+            if(old==null||!old.etag.equals(item.etag))changed.add(item);
+        }
+        if(merged.size()>10000)throw NativeSyncPolicy.failure("LIMIT","Calendar inventory exceeds the background limit.");
+        // The shared projector consumes the same verified membership as a Files listing.
+        var members=new ArrayList<>(merged.values());
+        listing(collection,()->inventoryXml(collection,members));
+        return new Delta(members,changed,removed);
     }
     private static String escaped(String value){return value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;").replace("\"","&quot;");}
     private static String inventoryXml(NativeResourceCache.InventoryProof proof){
-        StringBuilder xml=new StringBuilder("<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>").append(escaped(proof.collection())).append("</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
-        for(var resource:proof.resources())xml.append("<d:response><d:href>").append(escaped(resource.href())).append("</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>").append(escaped(resource.etag())).append("</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
+        return inventoryXml(proof.collection(),proof.resources().stream().map(r->new DavResource(new NativeSyncPolicy.Locator("dav",proof.collection(),r.href()),r.etag())).toList());
+    }
+    private static String inventoryXml(String collection,Iterable<DavResource> resources){
+        StringBuilder xml=new StringBuilder("<d:multistatus xmlns:d=\"DAV:\"><d:response><d:href>").append(escaped(collection)).append("</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
+        for(var resource:resources)xml.append("<d:response><d:href>").append(escaped(resource.locator.href())).append("</d:href><d:propstat><d:prop><d:resourcetype/><d:getetag>").append(escaped(resource.etag())).append("</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>");
         return xml.append("</d:multistatus>").toString();
     }
     private static String properties(DavRow row)throws Exception{
@@ -209,13 +380,21 @@ final class NativeSyncEngine {
         if (!self) throw NativeSyncPolicy.failure("FORMAT", "Calendar inventory omitted its collection resource. Existing cached resources were retained.");
     }
     static List<DavRow> parseDav(String xml) throws Exception {
+        return parseRows(parseRoot(xml));
+    }
+    private static Element parseRoot(String xml) throws Exception {
         try {
             if (xml == null || xml.contains("<!DOCTYPE") || xml.contains("<!ENTITY")) throw new IllegalArgumentException();
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance(); factory.setNamespaceAware(true);
-            factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-            factory.setFeature("http://xml.org/sax/features/external-general-entities", false); factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-            var builder = factory.newDocumentBuilder(); builder.setErrorHandler(new DefaultHandler());
-            Element root = builder.parse(new InputSource(new StringReader(xml))).getDocumentElement();
+            factory.setExpandEntityReferences(false);
+            var builder = factory.newDocumentBuilder();
+            builder.setEntityResolver((publicId,systemId)->{throw new org.xml.sax.SAXException("External XML entities are unavailable.");});
+            builder.setErrorHandler(new DefaultHandler());
+            return builder.parse(new InputSource(new StringReader(xml))).getDocumentElement();
+        } catch (Exception error) { throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned malformed calendar XML."); }
+    }
+    private static List<DavRow> parseRows(Element root)throws Exception {
+        try {
             if (!"multistatus".equals(root.getLocalName()) || !"DAV:".equals(root.getNamespaceURI())) throw new IllegalArgumentException();
             List<DavRow> result = new ArrayList<>();
             for (Element response : children(root, "response")) {

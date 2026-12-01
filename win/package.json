@@ -1,6 +1,6 @@
 {
   "name": "@nextspace/windows",
-  "version": "0.6.42",
+  "version": "0.6.56",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -24,6 +24,7 @@
     "@nextspace/contracts": "workspace:*",
     "vue": "^3.5.0",
     "@vitejs/plugin-vue": "^6.0.0",
+    "lucide-vue-next": "0.468.0",
     "vite": "^7.3.0",
     "typescript": "^5.9.0",
     "vue-tsc": "^3.1.0",
@@ -33,7 +34,7 @@
   "build": {
     "appId": "local.nextspace.workspace",
     "productName": "NextGlance",
-    "buildVersion": "0.6.42.44",
+    "buildVersion": "0.6.56.58",
     "directories": {
       "output": "release"
     },

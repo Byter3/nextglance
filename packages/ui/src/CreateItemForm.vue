@@ -29,6 +29,7 @@ const props=withDefaults(defineProps<{
   tagCollections?:Collection[]
   deckDependencies?:boolean
   canSubmit?: (type:CreateItemKind, collectionId:string, stackId:string, needsServer:boolean)=>boolean
+  unavailableHint?: (type:CreateItemKind, collectionId:string)=>string
   busy?:boolean
   error?:string
 }>(),{initialType:'task',availableTypes:()=>['task','card','event','note'],destinations:()=>({}),busy:false,error:''})
@@ -144,7 +145,7 @@ function submit(){
           <ul v-if="links.length"><li v-for="(link,index) in links" :key="link.targetId+link.direction"><span><small>{{link.direction==='incoming'?'Waits for':'Needed by'}}</small>{{dependencyTitles.get(link.targetId)||'Unavailable item'}}</span><button type="button" class="icon-button" :aria-label="'Remove dependency on '+(dependencyTitles.get(link.targetId)||'item')" @click="links.splice(index,1)"><X :size="16"/></button></li></ul>
         </section>
       </fieldset>
-      <p v-if="!destinationReady" class="field-hint" role="status">You can prepare the draft now. Creation needs a writable Nextcloud destination.</p>
+      <p v-if="!destinationReady" class="field-hint" role="status">{{unavailableHint?.(type,collectionId)||'You can prepare the draft now. Creation needs a writable Nextcloud destination.'}}</p>
       <p v-if="validation||error" role="alert" class="inline-error">{{validation||error}}</p>
       <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||!destinationReady||type==='event'&&attendeePending||!title.trim()||!hasDestination||type==='card'&&!stackId">{{busy?'Creating…':`Create ${type==='card'?'card':type}`}}</button></div>
     </form>

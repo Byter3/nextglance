@@ -48,7 +48,7 @@ function fixture({stale = false} = {}) {
   const records = seed.calendarRecords(raw, `${CALENDAR}saved-task.ics`, '"saved-1"', collections[0], new Date(NOW - 86_400_000), new Date(NOW + 86_400_000));
   assert.equal(records.length, 1);
   const statuses = SOURCES.map(source => {
-    const ageMinutes = source === 'notes' ? 16 : stale && ['tasks', 'calendar'].includes(source) ? 61 : 1;
+    const ageMinutes = source === 'notes' ? 16 : stale && ['tasks', 'calendar'].includes(source) ? 361 : 1;
     return {source, state: 'connected', count: source === 'tasks' ? 1 : 0, lastSyncedAt: new Date(NOW - ageMinutes * 60_000).toISOString()};
   });
   const values = new Map([[cacheKey(ACCOUNT), compactSourceCache({version: 1, accountKey: cacheKey(ACCOUNT), records, collections, statuses, calendarHistoryDays: null})]]);

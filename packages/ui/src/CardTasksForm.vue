@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import {computed,onMounted,ref,toRaw,watch} from 'vue'
-import type {Collection,Relation,Workspace,WorkspaceRecord} from '@nextspace/contracts'
+import type {Collection,PendingNativeEdit,Relation,Workspace,WorkspaceRecord} from '@nextspace/contracts'
 import {checklistTaskCandidates,pendingManualCardTaskEntries,prepareCardTask,readCardTaskEntry} from '@nextspace/core/card-tasks.mjs'
-import type {CardTaskEntry,ChecklistTaskCandidate} from '@nextspace/core/card-tasks.mjs'
+import type {CardTaskEntry,ChecklistTaskCandidate,createCardTaskLookup} from '@nextspace/core/card-tasks.mjs'
 import {creationDateInputs,creationDatePayload,creationRangeFromInputs} from '@nextspace/core/creation-dates.mjs'
 import {inheritedCalDavTags} from '@nextspace/core/known-tags.mjs'
 import CreationTagsField from './CreationTagsField.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import SchedulingWeek from './SchedulingWeek.vue'
-const props=defineProps<{card:WorkspaceRecord;workspace:Workspace;records:WorkspaceRecord[];relations:Relation[];collections:Collection[];calendarCollections?:Collection[];destination:string;mode:'create'|'checklist';busy:boolean;error:string;progress?:string}>()
+const props=defineProps<{card:WorkspaceRecord;workspace:Workspace;records:WorkspaceRecord[];relations:Relation[];pendingEdits?:PendingNativeEdit[];backgroundChecklist?:boolean;lookup?:()=>ReturnType<typeof createCardTaskLookup>|undefined;collections:Collection[];calendarCollections?:Collection[];destination:string;mode:'create'|'checklist';busy:boolean;error:string;progress?:string}>()
 const emit=defineEmits<{submit:[entries:CardTaskEntry[]];cancel:[];dirty:[value:boolean];link:[url:string]}>()
 const collectionId=ref(props.destination),title=ref(''),description=ref(''),dates=ref({...creationDateInputs(undefined,'task'),allDay:false})
 const initialTags=inheritedCalDavTags(props.card),tags=ref([...initialTags])
@@ -16,15 +16,16 @@ const candidates=ref<ChecklistTaskCandidate[]>([]),chosen=ref<string[]>([]),load
 const editing=ref(props.mode==='create'),titles=ref<Record<string,string>>({}),visualDates=ref(false)
 const datePreview=computed(()=>creationRangeFromInputs('task',dates.value))
 const locked=computed(()=>props.busy||prepared.value.length>0)
-const validDestination=computed(()=>props.collections.some(c=>c.id===collectionId.value&&!c.readonly&&c.source==='tasks'))
+const validDestination=computed(()=>props.collections.some(c=>c.id===collectionId.value&&c.source==='tasks'&&(!c.readonly||props.mode==='checklist'&&c.localEdit)))
 const selected=computed(()=>candidates.value.filter(row=>chosen.value.includes(row.key)))
 const savedEntry=(key:string)=>readCardTaskEntry(props.workspace,props.card.id,key)
+const firstTimeMatch=computed(()=>props.backgroundChecklist&&selected.value.some(row=>row.state==='existing'&&!savedEntry(row.key)?.receipt.taskIdentityKey))
 const pendingManual=computed(()=>props.mode==='create'?pendingManualCardTaskEntries(props.workspace,props.card.id):[])
 const hasNewTasks=computed(()=>props.mode==='create'||selected.value.some(row=>row.state==='new'&&!savedEntry(row.key)))
 const signature=()=>JSON.stringify([title.value,titles.value,description.value,dates.value,collectionId.value,chosen.value,prepared.value,tags.value])
 const initialDraft=signature()
 watch(signature,value=>emit('dirty',value!==initialDraft))
-onMounted(async()=>{if(props.mode!=='checklist')return;try{candidates.value=await checklistTaskCandidates({card:props.card,workspace:props.workspace,records:props.records,relations:props.relations})}catch(reason){validation.value=reason instanceof Error?reason.message:String(reason)}finally{loading.value=false}})
+onMounted(async()=>{if(props.mode!=='checklist')return;try{candidates.value=await checklistTaskCandidates({card:toRaw(props.card),workspace:props.workspace,records:props.records,relations:props.relations,pendingEdits:props.pendingEdits,lookup:props.lookup?.()})}catch(reason){validation.value=reason instanceof Error?reason.message:String(reason)}finally{loading.value=false}})
 function editSelection(){if(!selected.value.length)return;for(const row of selected.value)titles.value[row.key]??=savedEntry(row.key)?.receipt.title??row.title;editing.value=true;validation.value=''}
 function chooseSlot(slot:{start:string;end:string;allDay:boolean}){dates.value=creationDateInputs(slot,'task')}
 async function submit(){
@@ -56,10 +57,10 @@ async function submit(){
         <label v-if="editing">Task list<select v-model="collectionId" aria-label="Task list" required><option value="" disabled>Choose a task list</option><option v-for="list in collections" :key="list.id" :value="list.id">{{list.title}}</option></select></label>
         <p v-if="!collections.length" class="field-hint">No writable task lists in this Space. Add a task source to the Space or choose My overview.</p>
         <template v-if="mode==='checklist'&&!editing">
-          <p class="field-hint">Choose checklist items. Checked items create completed tasks; existing tasks are reused.</p>
+          <p class="field-hint">Choose checklist rows to create subtasks under this card. Checked rows create completed tasks.</p>
           <div class="checklist-selection-actions"><button type="button" class="text-button" @click="chosen=candidates.filter(row=>row.state==='new').map(row=>row.key)">Select new tasks</button><button type="button" class="text-button" @click="chosen=[]">Clear selection</button></div><p v-if="loading" role="status">Reading checklist…</p>
           <div v-else class="checklist-candidates">
-            <label v-for="row in candidates" :key="row.key" class="checklist-candidate"><input v-model="chosen" type="checkbox" :value="row.key" :disabled="!['new','existing'].includes(row.state)" :aria-label="'Use '+row.title"/><span><strong :class="{completed:row.completed}">{{row.title}}</strong><small>{{row.completed?'Completed · ':''}}{{row.message||'New task'}}</small></span></label>
+            <label v-for="row in candidates" :key="row.key" class="checklist-candidate"><input v-model="chosen" type="checkbox" :value="row.key" :disabled="!['new','existing'].includes(row.state)" :aria-label="'Use '+row.title" :aria-describedby="row.key+'-hint'"/><span><strong :class="{completed:row.completed}">{{row.title}}</strong><small :id="row.key+'-hint'">{{row.message||(row.completed?'New completed subtask':'New subtask')}}</small></span></label>
             <p v-if="!candidates.length" class="field-hint">This card has no Markdown checklist items.</p>
           </div>
         </template>
@@ -69,9 +70,8 @@ async function submit(){
             <label v-for="(row,index) in selected" :key="row.key">
               Task {{index+1}}
               <input v-model="titles[row.key]" :aria-label="'Task title '+(index+1)" :readonly="row.state==='existing'||Boolean(savedEntry(row.key))" maxlength="500" required/>
-              <small v-if="row.completed">Will be completed</small>
-              <small v-if="row.state==='existing'">Existing task · kept unchanged</small>
-              <small v-else-if="savedEntry(row.key)">Saved tags · {{savedEntry(row.key)?.tags?.join(', ')||'None'}}</small>
+              <small>{{row.message||(row.completed?'New completed subtask':'New subtask')}}</small>
+              <small v-if="row.state==='new'&&savedEntry(row.key)">Saved tags · {{savedEntry(row.key)?.tags?.join(', ')||'None'}}</small>
             </label>
           </div>
           <CreationTagsField v-if="hasNewTasks" v-model="tags" :records="records" :collections="calendarCollections||collections" :disabled="locked"/>
@@ -82,7 +82,8 @@ async function submit(){
           <MarkdownEditor v-model="description" label="Description" :disabled="locked" :rows="4" @link="emit('link',$event)"/>
         </template>
       </fieldset>
-      <p v-if="editing" class="field-hint">The card waits for these tasks. Completing a task does not complete the card.</p>
+      <p v-if="editing&&mode==='create'" class="field-hint">The card waits for this task. Each keeps its own status.</p>
+      <p v-if="firstTimeMatch" class="field-hint">This selection includes a first-time match to an existing task. Keep NextGlance open until it confirms the links.</p>
       <p v-if="prepared.length&&!busy" class="field-hint">Retry uses the same destination, dates and tags to avoid duplicate tasks.</p>
       <p v-if="progress&&busy" role="status">{{progress}}</p><p v-if="validation||error" role="alert" class="inline-error">{{validation||error}}</p>
       <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||loading||!prepared.length&&(editing&&!validDestination||mode==='create'&&!title.trim()||mode==='checklist'&&!selected.length)">{{busy?'Saving…':prepared.length?'Retry saved request':!editing?'Continue':mode==='checklist'?'Create / link selected tasks':'Create task'}}</button></div>

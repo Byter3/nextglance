@@ -66,10 +66,10 @@ public class NativeBackgroundStatusTest {
         assertTrue(source.get("message").getAsString().contains("paused"));assertFalse(source.has("error"));assertEquals("2026-11-22T08:00:00Z",source.get("readGenerationAt").getAsString());
     }
     @Test public void hourlyFallbackDoesNotMigrateExplicitShortOrManualIntervals()throws Exception{
-        assertEquals(new NativeSyncPolicy.Settings(60,60,false),NativeSyncPolicy.Settings.defaults());
+        assertEquals(new NativeSyncPolicy.Settings(360,360,false),NativeSyncPolicy.Settings.defaults());
         var valid=com.google.gson.JsonParser.parseString("{\"caldavMinutes\":0,\"deckMinutes\":15,\"wifiOnly\":true}").getAsJsonObject();
         assertEquals(new NativeSyncPolicy.Settings(0,15,true),NativeSyncPolicy.settings(valid,false));
-        assertEquals(new NativeSyncPolicy.Settings(60,60,false),NativeSyncPolicy.settings(new JsonObject(),false));
+        assertEquals(new NativeSyncPolicy.Settings(360,360,false),NativeSyncPolicy.settings(new JsonObject(),false));
         assertEquals(90_000,NativeSyncPolicy.JOB_MILLIS);
     }
 }

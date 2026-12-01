@@ -15,6 +15,8 @@ public final class NativeDurableEditJobService extends JobService {
     private final class Attempt implements Runnable {
         final JobParameters parameters;
         final AtomicBoolean stopped = new AtomicBoolean();
+        final AtomicBoolean progress = new AtomicBoolean();
+        NativeSyncRuntime.Session session;
         volatile Future<?> work;
 
         Attempt(JobParameters parameters) { this.parameters = parameters; }
@@ -23,13 +25,13 @@ public final class NativeDurableEditJobService extends JobService {
             boolean reschedule = false;
             try {
                 var extras = parameters.getExtras();
-                var session = NativeSyncRuntime.session(getApplicationContext(), extras.getString("accountName"));
+                session = NativeSyncRuntime.session(getApplicationContext(), extras.getString("accountName"));
                 boolean wifiOnly = NativeSyncRuntime.savedSettings(session).wifiOnly();
                 if (!NativeDurableEdits.matches(extras, session, wifiOnly)) return;
                 reschedule = NativeDurableEdits.run(session, () -> {
                     if (stopped.get())
                         throw NativeSyncPolicy.failure("CANCELLED", "Android stopped the edit sync.");
-                });
+                }, progress);
             } catch (Exception failure) {
                 reschedule = !"CANCELLED".equals(NativeDurableEditRunner.failureCode(failure));
             } finally {
@@ -68,7 +70,12 @@ public final class NativeDurableEditJobService extends JobService {
     }
 
     private void finish(Attempt attempt, boolean retry) {
-        if (attempts.remove(attempt.parameters.getJobId(), attempt)) jobFinished(attempt.parameters, retry);
+        if (!attempts.remove(attempt.parameters.getJobId(), attempt)) return;
+        jobFinished(attempt.parameters, retry);
+        if (attempt.progress.get() && !attempt.stopped.get()) {
+            try { NativeDurableEdits.continueUpload(attempt.session); }
+            catch (Exception unavailable) { /* The existing scheduler retry and recovery job remain armed. */ }
+        }
     }
 
     @Override public void onDestroy() {

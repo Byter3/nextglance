@@ -39,9 +39,11 @@
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
         <receiver android:name=".NativeWidgetProvider" android:exported="false" android:label="@string/app_name">
-            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/><action android:name="android.intent.action.DATE_CHANGED"/><action android:name="android.intent.action.TIME_SET"/><action android:name="android.intent.action.TIMEZONE_CHANGED"/><action android:name="android.intent.action.LOCALE_CHANGED"/></intent-filter>
+            <intent-filter><action android:name="android.appwidget.action.APPWIDGET_UPDATE"/><action android:name="android.intent.action.MY_PACKAGE_REPLACED"/><action android:name="android.intent.action.DATE_CHANGED"/><action android:name="android.intent.action.TIME_SET"/><action android:name="android.intent.action.TIMEZONE_CHANGED"/><action android:name="android.intent.action.LOCALE_CHANGED"/></intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/nextglance_widget"/>
         </receiver>
+        <activity android:name=".NativeWidgetRowActionActivity" android:exported="false" android:noHistory="true"
+            android:excludeFromRecents="true" android:taskAffinity="" android:theme="@android:style/Theme.NoDisplay" />
         <activity android:name=".NativeWidgetConfigurationActivity" android:exported="true" android:theme="@style/AppTheme.NoActionBar" android:label="@string/widget_settings">
             <intent-filter><action android:name="android.appwidget.action.APPWIDGET_CONFIGURE"/></intent-filter>
         </activity>

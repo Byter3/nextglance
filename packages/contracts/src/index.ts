@@ -7,13 +7,16 @@ export interface ViewPageFilters {
 export interface ViewPreferences {format:'nextspace-view-preferences';version:1;scopes:Record<string,{pages:Partial<Record<PlannerView,ViewPageFilters>>}>}
 export interface ViewPreferencesState {preferences:ViewPreferences;etag:string|null}
 export interface ViewPreferencesInput extends ViewPreferencesState {base:ViewPreferences}
-export type RelationType = 'depends_on' | 'for_event' | 'scheduled_during' | 'reference' | 'related'
+export type RelationType = 'depends_on' | 'for_event' | 'scheduled_during' | 'reference' | 'related' | 'subtask_of'
 export type WorkflowColumn = 'inbox' | 'planned' | 'doing' | 'done'
 export interface NativeIdentity { source: Source; key: string; locator?: string; aliases?: string[] }
 export interface RecordTag { id: string; title: string; color?: string }
 export interface FileTag extends RecordTag { assignable: boolean }
 export interface CloudFile { id: string; name: string; path: string; directory: boolean; size?: number; mimeType?: string }
 export interface DeckAttachment { id: string; type: string; name: string; fileId?: string; path?: string; url: string; size?: number; mimeType?: string }
+export interface DeckCommentText { id: string; author: string; createdAt: string; message: string }
+export interface DeckComment extends DeckCommentText { replyTo?: DeckCommentText }
+export interface DeckCommentPage { comments: DeckComment[]; nextOffset: number | null }
 export interface RelatedResource { providerId: string; itemId: string; title: string; subtitle?: string; url: string }
 export interface StatusMappingColumn { id: string; title: string; color: string }
 export interface StatusMapping { columns: StatusMappingColumn[]; assignments: Record<string,string> }
@@ -78,7 +81,10 @@ export interface ScheduleRequest {
   requestId: string; recordId: string; title: string; collectionId: string; start: string; end: string
   allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; repeat?: EventRepeat; tags?: string[]
 }
-export interface DeviceSyncSettings {caldavMinutes:0|15|30|60|240;deckMinutes:0|15|30|60|240;wifiOnly:boolean}
+export interface CardTaskReceipt {version:1;requestId:string;collectionId:string;title:string;description:string;completed:boolean;start?:string;due?:string;checklist?:{text:string;occurrence:number};taskIdentityKey?:string}
+export interface CardTaskEntry {key:string;receipt:CardTaskReceipt;tags?:string[];subtask?:true}
+export interface DeviceSyncSettings {caldavMinutes:0|15|30|60|240|360;deckMinutes:0|15|30|60|240|360;wifiOnly:boolean}
+export interface TimelineReadScope {from:number;to:number;collectionIds:string[]|null}
 export interface BackgroundSourceSync {
   enabled:boolean; scheduled:boolean; lastAttemptAt?:string; downloadedAt?:string; readGenerationAt?:string
   projection?:'pending'|'ready'|'unavailable'|'incomplete'; message?:string; error?:string
@@ -100,7 +106,7 @@ export interface PlannerConflict {
   dependencyChoice?: boolean
 }
 export type PlannerConflictChoice = 'local'|'remote'
-export interface PendingNativeEdit {id:string; recordId?:string; operation:string; status:'pending'|'sending'|'waiting'|'review'; message?:string; title?:string; conflicts?:{field:string;local:string;remote:string}[]}
+export interface PendingNativeEdit {id:string; recordId?:string; operation:string; status:'pending'|'sending'|'waiting'|'review'; message?:string; title?:string; checklistCardId?:string; checklistKey?:string; conflicts?:{field:string;local:string;remote:string}[]}
 export interface State {
   calendarHistoryDays?: number | null
   plannerConflict?: PlannerConflict
@@ -132,6 +138,8 @@ export interface PlannerModel {
 }
 export interface DiagnosticSummary {recording:boolean;elapsedMs:number;eventCount:number;dropped:number;canSaveFile:boolean;stopReason?:'manual'|'duration'|'background'|'account-change'}
 export interface DiagnosticInput {
+  trigger?:'manual'|'open'|'resume'|'timer'|'online'|'continuation'|'background'
+  checkpointReason?:'missing'|'rejected'|'access-changed'|'restored'|'membership-checked'|'revision-changed'|'expired-token'|'unsupported-report'|'change-report'|'coverage-changed'|'inventory-list'
   kind:'authorization'|'source'|'request'|'cache'|'projection'|'planner'|'restore'|'ui'
   source?:'tasks'|'calendar'|'deck'|'notes'|'collectives'|'caldav'|'planner'
   stage?:'start'|'finish'|'error'|'discovery'|'cache-read'|'cache-write'|'download'|'projection'|'local-cache'|'authorization'|'planner-read'|'planner-write'|'page'|'panel'|'frame'|'scroll'|'worker-ready'|'first-checkpoint'|'full-restore'|'publication'|'lifecycle-resume'|'lifecycle-background'|'mutation-queue'|'native-write'|'confirmation'|'local-adopt'|'attachment-picker'|'attachment-share'|'attachment-upload'|'attachment-verify'|'attachment-adopt'|'process-restart'|'activity-start'|'bridge-ready'|'worker-crash'|'request-queue'|'recording-checkpoint'|'planner-restore'|'source-restore'|'resume-decision'|'job-start'|'job-finish'
@@ -139,9 +147,36 @@ export interface DiagnosticInput {
   method?:'GET'|'HEAD'|'PROPFIND'|'REPORT'|'PUT'|'POST'|'DELETE'|'MKCOL'
   code?:string;durationMs?:number;count?:number;bytes?:number;completed?:number;total?:number;cacheHits?:number;cacheMisses?:number;downloads?:number;frames?:number;maxDelayMs?:number;status?:number;success?:boolean
 }
+export interface FloatingWindowOptions {
+  sourceMode?:'all'|'selected';collectionIds?:string[];kinds?:('event'|'task'|'card')[];statusIds?:string[];projectIds?:string[];tagNames?:string[]
+  assignment?:'all'|'me';includeUnassigned?:boolean;showCompleted?:boolean;query?:string;dateRange?:'all'|'today'|'week'|'month'|'overdue'
+  hideUnscheduled?:boolean;groupLinkedTasks?:boolean;groupBy?:'date'|'source'|'project'|'status'|'none'|'planner';sort?:'date'|'title'
+  boardMode?:'auto'|'native'|'unified';calendarLayout?:'agenda'|'day'|'week'|'month';density?:'compact'|'comfortable';theme?:'system'|'light'|'dark';transparency?:number
+  creationDefaults?:Partial<Record<'event'|'task'|'card',{collectionId:string;stackId?:string}>>
+}
+export interface FloatingWindowCatalog {
+  spaces:{id:string;title:string}[]
+  sources:{id:string;title:string;source:string;kind:string;color:string;readonly:boolean;scopeIds:string[];stacks?:{id:string;title:string}[]}[]
+  statuses:{id:string;title:string;color:string;scopeId:string}[];tags:{title:string;color?:string}[]
+  projects:{id:string;title:string;spaceId:string}[]
+}
+export interface FloatingWindowDraft {title:string;page:PlannerView;scopeId:string;options?:FloatingWindowOptions}
+export interface FloatingWindowDefinition extends FloatingWindowDraft {id:string;open:boolean}
 export interface WorkspaceApi {
+  listFloatingWindows?():Promise<FloatingWindowDefinition[]>
+  listFloatingWindowOptions?():Promise<FloatingWindowCatalog>
+  updateFloatingWindow?(id:string,input:FloatingWindowDraft):Promise<FloatingWindowDefinition[]>
+  createFloatingWindow?(input:FloatingWindowDraft):Promise<FloatingWindowDefinition[]>
+  openFloatingWindow?(id:string):Promise<FloatingWindowDefinition[]>
+  openItemWindow?(recordId:string,account:string):Promise<void>
+  takeItemWindowNavigation?():Promise<{recordId:string;account:string}|null>
+  removeFloatingWindow?(id:string):Promise<FloatingWindowDefinition[]>
   setCalendarHistoryDays?(days:number|null):Promise<State>
   readCalendarWindow?(window:{from:number;to:number}):Promise<State>
+  readSavedCalendarWindow?(window:{from:number;to:number;scopeId?:string;view?:PlannerView}):Promise<State|null>
+  readSavedRecordDetails?(input:{id:string}):Promise<State|null>
+  checkTimeline?(scope:TimelineReadScope):Promise<string|null>
+  refreshTimeline?(scope:TimelineReadScope):Promise<State>
   getViewPreferences?():Promise<ViewPreferencesState>
   saveViewPreferences?(input:ViewPreferencesInput):Promise<ViewPreferencesState>
   startDiagnostics?():DiagnosticSummary;stopDiagnostics?():DiagnosticSummary;getDiagnostics?():DiagnosticSummary;clearDiagnostics?():DiagnosticSummary
@@ -156,6 +191,7 @@ export interface WorkspaceApi {
   resumeSync?(reason:'open'|'resume'|'timer'|'online'):Promise<State>
   setAppActive?(active:boolean):Promise<void>
   subscribeSync?(listener:(sync:DeviceSync)=>void):()=>void
+  subscribeNativeQueue?(listener:(event:{expectedAccount:{serverUrl:string;username:string};pendingNativeEdits:NonNullable<State['pendingNativeEdits']>})=>void):()=>void
   saveWorkspace(workspace: Workspace, expectedRevision: number, expectedAccount?: {serverUrl: string; username: string}, options?: {coalesceLaunch?: boolean}): Promise<{workspace: Workspace; revision: number; storage: State['storage']}>
   beginLogin(serverUrl: string, options?: {sameAccount?: true}): Promise<{flowId: string; loginUrl: string}>
   pollLogin(flowId: string): Promise<{pending: true}|{pending: false; state: State}>
@@ -170,6 +206,7 @@ export interface WorkspaceApi {
   createDeckLabel?(input: {collectionId: string; title: string; color?: string}): Promise<{label: RecordTag; state: State}>
   listFiles?(input: {path?: string}): Promise<{path: string; files: CloudFile[]}>
   readDeckAttachments?(input: {id: string}): Promise<{attachments: DeckAttachment[]}>
+  readDeckComments?(input: {id: string; offset?: number}): Promise<DeckCommentPage>
   attachDeckFile?(input: {id: string; path?: string; noteId?: string}): Promise<{attachments: DeckAttachment[]}>
   removeDeckAttachment?(input: {id: string; attachmentId: string}): Promise<{attachments: DeckAttachment[]}>
   uploadDeckAttachment?(input: {id: string}): Promise<{attachments: DeckAttachment[]; cancelled?: boolean}>
@@ -180,6 +217,7 @@ export interface WorkspaceApi {
   updateRecordAppearance?(input: {id: string; color?: string; tags?: string[]; tagIds?: string[]; etag?: string}): Promise<State>
   updateTaskStatus?(input: {id: string; status: string; etag?: string}): Promise<State>
   createTask(input: {title: string; collectionId: string; start?: string; due?: string; description?: string; requestId?: string; completed?: boolean; tags?: string[]; expectedAccount?: {serverUrl: string; username: string}; requireRemote?: boolean}): Promise<State>
+  queueCardTasks?(input: {cardId:string;entries:CardTaskEntry[];expectedAccount:{serverUrl:string;username:string}}): Promise<State>
   createCard?(input: {title: string; collectionId: string; stackId: string; start?: string; due?: string; description?: string; assignToMe?: boolean; requireRemote?: boolean}): Promise<State>
   setTaskCompleted(input: {id: string; completed: boolean}): Promise<State>
   setTaskDue?(input: {id: string; due?: string}): Promise<State>
@@ -194,6 +232,6 @@ export interface WorkspaceApi {
   setDeckDependency?(input: {fromId: string; toId: string; remove?: boolean}): Promise<State>
   readPage(input: {id: string}): Promise<{body: string; etag?: string}>
   readPageAsset?(input: {id: string; path: string}): Promise<{dataUrl: string}>
-  syncWorkspace(): Promise<State>; exportWorkspace(): Promise<{path?: string; exported: boolean}>
+  syncWorkspace(expectedAccount?:{serverUrl:string;username:string}): Promise<State>; exportWorkspace(): Promise<{path?: string; exported: boolean}>
   openExternal(url: string): Promise<void>
 }

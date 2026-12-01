@@ -12,6 +12,13 @@ import './glass-surfaces.css'
 import './compact-layout.css'
 import './weekend-days.css'
 
+export interface SourceFreshnessUpdate {
+  connection: Pick<State['connection'], 'serverUrl' | 'username'>
+  revision: number
+  statuses: State['statuses']
+  deviceSync?: State['deviceSync']
+}
+
 /** Hosts own authentication, storage, networking and native dialogs. */
 export interface NextspaceHostOptions {
   /** Embedded Nextcloud session: host owns auth, theme, and private storage. */
@@ -24,6 +31,7 @@ export interface NextspaceHostOptions {
   manualConnection?: boolean
   canMutateNative?: boolean
   nativeOperations?: readonly (keyof WorkspaceApi)[]
+  calendarResize?: boolean
   deckDescriptionBaseline?: boolean
   canExportWorkspace?: boolean
   mobileHost?: boolean
@@ -31,7 +39,7 @@ export interface NextspaceHostOptions {
   systemAppearance?: {read: () => Promise<boolean>; subscribe: (listener: (dark: boolean) => void) => () => void}
   weekendPreferences?: WeekendPreferencesPort
   selectAccount?: () => Promise<State>
-  subscribe?: (listener: (state: State) => void) => () => void
+  subscribe?: (listener: (state: State) => void, onFreshness?: (update: SourceFreshnessUpdate) => boolean) => () => void
   /** Native widgets supply a validated planner destination and optional composer defaults. */
   takeWidgetAction?: () => Promise<{action:WidgetIntent;config:WidgetConfig;accountKey:string;state?:State}|null>
 }

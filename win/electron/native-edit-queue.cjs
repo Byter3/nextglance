@@ -102,7 +102,9 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
         if (!target) return
         const sending = {...target,status:'sending', attempts:Math.min(Number.MAX_SAFE_INTEGER, target.attempts + 1)}
         await persist(session, session.entries.map(entry => entry.id === target.id ? sending : entry))
-        if (current(session)) changed()
+        // This transition changes progress only. The provisional record and
+        // all edit authority are unchanged, so publish the queue indicator alone.
+        if (current(session)) changed('status')
         return sending
       })
       if (!attempt || !current(session)) return
@@ -179,6 +181,12 @@ const messages = {
   VALIDATION:'This saved change needs review before it can be sent.',
 }
 
+function publicNativeEditStatus(entries, resolveRecordId) {
+  return entries.map(entry=>({id:entry.id,operation:entry.operation,recordId:entry.recordId?resolveRecordId(entry.recordId):`pending:${entry.id}`,title:entry.title,status:entry.status,
+    ...(messages[entry.code]?{message:messages[entry.code]}:{}),
+    ...(entry.remoteDescription!==undefined?{conflicts:[{field:'body',local:entry.description.slice(0,16000),remote:entry.remoteDescription}]}:{})}))
+}
+
 function projectNativeEdits(entries, records, collections, {canEdit, collectionAllowed, recordAllowed, resolveRecordId}) {
   const pending = new Map(entries.filter(entry=>entry.operation==='updateDescription').map(entry=>[resolveRecordId(entry.recordId),entry]))
   const visibleRecords = records.map(record => {
@@ -195,11 +203,8 @@ function projectNativeEdits(entries, records, collections, {canEdit, collectionA
     visibleRecords.push({id:`pending:${entry.id}`,source:'tasks',kind:'task',collectionId:collection.id,collectionTitle:collection.title,title:entry.title,body:description,
       readonly:true,completed:Boolean(completed),status:completed?'COMPLETED':'NEEDS-ACTION',start,due,tags})
   }
-  const pendingNativeEdits = entries.map(entry=>({id:entry.id,operation:entry.operation,recordId:entry.recordId?resolveRecordId(entry.recordId):`pending:${entry.id}`,title:entry.title,status:entry.status,
-    ...(messages[entry.code]?{message:messages[entry.code]}:{}),
-    ...(entry.remoteDescription!==undefined?{conflicts:[{field:'body',local:entry.description.slice(0,16000),remote:entry.remoteDescription}]}:{})}))
   return {records:visibleRecords, collections:collections.map(collection=>canEdit&&collection.source==='tasks'&&collectionAllowed(collection.id)?{...collection,localEdit:true}:collection),
-    queuedNativeOperations:canEdit ? [...QUEUED_OPERATIONS] : [],pendingNativeEdits}
+    queuedNativeOperations:canEdit ? [...QUEUED_OPERATIONS] : [],pendingNativeEdits:publicNativeEditStatus(entries,resolveRecordId)}
 }
 
-module.exports = {createNativeEditQueue, projectNativeEdits, QUEUED_OPERATIONS}
+module.exports = {createNativeEditQueue, projectNativeEdits, publicNativeEditStatus, QUEUED_OPERATIONS}

@@ -1,6 +1,6 @@
 # NextGlance: a practical guide
 
-Covers **Android 0.6.32** and **Windows and Nextcloud 0.6.31**. Screenshots show the interface with fictional test data.
+Updated for **NextGlance 0.6.56** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Download the apps](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 ## Start here
 
@@ -60,6 +60,14 @@ Tasks peek out from behind the card until you hover or select it; the stack then
 
 ## Everyday planning
 
+**Adjust a Calendar item on Windows.** To finish a booking at 16:00 while keeping its start at 14:00, drag its bottom edge to 16:00 and release. Drag its top edge to adjust the start. In the all-day lane or Month view, use the left and right edges to change dates. Drag the middle to move the whole interval. Press Escape before releasing to cancel. A single-date deadline has no duration to resize.
+
+**Find information about an item.** Open it and choose a tab by its icon and name. **Details** shows the item's fields, **Schedule** covers dates and bookings, **Links** shows relationships, and **Attachments** lists attached files where supported. Open **Comments** on a Deck card to read its discussion. On narrow screens you can scroll the tabs horizontally.
+
+**Organize tasks.** In Timeline, expand a card to see its explicit subtasks. Use **From checklist** to create subtasks from selected checklist entries. Use **Waits for** or **Needed by** when an item depends on another stage, such as a client approval. A dependency can connect items anywhere on the Timeline. In List, group items by due date and collapse any group by selecting its heading.
+
+**Keep a view close by.** On Windows, choose **Floating windows** from navigation to save a view, or pop out an individual item from its inspector. The tray menu can reopen saved windows. On Android, add a NextGlance widget from your launcher's widget picker. Choose its Space, sources and layout. Calendar widgets offer agenda, day, week and month views.
+
 - **Choose a page:** Overview combines a work timeline and calendar; Calendar offers **Day / Week / Month**; Timeline shows work ranges and dependencies; Board uses status columns; List gives a compact item list. On phones, tap the current page name to switch.
 - **Calendar history:** Windows and Android default to **All history** under **Settings & connection → Calendar sync → Calendar history**. You can set a past-day limit there. In the Nextcloud app, pick an earlier date to load that part of the calendar when you need it. [DAVx⁵ past event limit](https://manual.davx5.com/settings.html#past-event-time-limit)
 - **Unscheduled work:** open **Not scheduled** on Overview, Calendar or Timeline. Hide the sidebar with its header button or drag its left edge to resize. On Timeline, **Hide unscheduled items in timeline** controls chart rows independently of the sidebar. Calendar and Overview’s dated panes already omit undated work.
@@ -79,8 +87,8 @@ Tap the **cloud icon** to check source and planner status and retry a failed syn
 
 On Android, **New item** opens while saved destinations are being checked. Fill in a draft and choose a destination. Create becomes available when NextGlance verifies that it can write to that destination. If a task or Deck edit reports a version conflict, **Retry edit** checks the current item. When changes overlap, use **Review item** to see the current version. You can then discard the failed attempt and make a replacement edit.
 
-With a direct Android connection, saved planner changes such as dependencies and Space settings can sync after you leave the app. Android schedules the work when its network and battery conditions allow.
+On Android with a direct connection, **Saved on this device** means an eligible edit is in the durable upload queue. NextGlance attempts the upload promptly and can resume after the app closes. Tap the **cloud icon** to see how many uploads are pending and review any failed edit. Invitations, recurring events and attachments can require a live connection. The six-hour default is for periodic background checks. Android schedules those checks according to network and battery conditions.
 
-Android 0.6.38 rebuilds its saved data from Nextcloud on first launch. Once the relevant sources are loaded, **Saved on this device** means a supported item edit is in the durable upload queue. Expand the pending edits above the planner to check a conflict, retry a recoverable edit or discard it. The queue resumes when Android can run sync. Invitations, recurring events and attachments still require a live operation.
+An ordinary refresh checks each saved calendar for changes. A first sync, a change in permissions or an expired checkpoint can require more work. The saved view remains available during that check.
 
 For Web installation, use the [manual deployment guide](../web/DEPLOYMENT.md). Current platform limits and unverified device/server behavior are recorded in the [parity ledger](../specs/FEATURE_PARITY.md).

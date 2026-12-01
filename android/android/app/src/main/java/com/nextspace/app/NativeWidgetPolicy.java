@@ -11,7 +11,11 @@ final class NativeWidgetPolicy {
     static boolean flag(JsonObject value,String key,boolean fallback){try{return value.get(key).getAsBoolean();}catch(Exception error){return fallback;}}
     static JsonArray array(JsonObject value,String key){return value.has(key)&&value.get(key).isJsonArray()?value.getAsJsonArray(key):new JsonArray();}
     static JsonObject object(JsonObject value,String key){return value.has(key)&&value.get(key).isJsonObject()?value.getAsJsonObject(key):new JsonObject();}
-    static boolean showMonthGrid(int widthDp,int heightDp){return widthDp>=340&&heightDp>=450;}
+    static boolean showMonthGrid(int widthDp,int heightDp){return widthDp>=180&&heightDp>=220;}
+    static boolean verifiedSourceScope(JsonObject snapshot,JsonObject config){
+        return number(snapshot,"sourceScopeVersion",0)>=1 ||
+            (!"selected".equals(text(config,"sourceMode","all")) && array(config,"collectionIds").isEmpty());
+    }
     static void requireUnchangedAccess(String preparedDenials,JsonArray currentDenials){if(!currentDenials.toString().equals(preparedDenials))throw new IllegalStateException("Source access changed while preparing the widget.");}
     static JsonObject sealProjection(JsonObject data,String accessProof){if(!accessProof.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("Invalid widget access proof.");JsonObject value=new JsonObject();value.addProperty("version",1);value.addProperty("accessProof",accessProof);value.add("data",data.deepCopy());return value;}
     static JsonObject openProjection(JsonObject value,String currentAccessProof){return number(value,"version",0)==1&&currentAccessProof.matches("[a-f0-9]{64}")&&currentAccessProof.equals(text(value,"accessProof",""))?object(value,"data").deepCopy():new JsonObject();}

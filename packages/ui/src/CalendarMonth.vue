@@ -4,7 +4,8 @@ import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {CalendarDays,CircleCheck,PanelsTopLeft} from 'lucide-vue-next'
 import type {PlanSession,RecordTag,Relation,WorkspaceRecord} from '@nextspace/contracts'
 import {calendarMonthWeeks,calendarPeriod,calendarPeriodDays,monthGridZoom,type MonthSegment} from '@nextspace/core/calendar-period.mjs'
-import {calendarMoveEdit,calendarPlanMove} from '@nextspace/core/calendar-edit.mjs'
+import CalendarResizeGrips from './CalendarResizeGrips.vue'
+import {calendarCanResize,calendarMoveEdit,calendarPlanMove,type CalendarDragEdge} from '@nextspace/core/calendar-edit.mjs'
 import {creationSelection,type CreationRange,type CreationSelection} from '@nextspace/core/range-selection.mjs'
 import {unscheduledRecords} from '@nextspace/core/unscheduled.mjs'
 import UnscheduledTray from './UnscheduledTray.vue'
@@ -18,7 +19,7 @@ import RecordTagMarkers from './RecordTagMarkers.vue'
 import './calendar-density.css'
 
 const isWeekend=useIsWeekend()
-const props=withDefaults(defineProps<{records:WorkspaceRecord[];plans:PlanSession[];anchor:Date;scopeId:string;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];relations?:Relation[];contextRecordIds?:string[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;preferenceKey?:string;persistPresentation?:boolean}>(),{relations:()=>[],contextRecordIds:()=>[]})
+const props=withDefaults(defineProps<{resizeIntervals?:boolean;records:WorkspaceRecord[];plans:PlanSession[];anchor:Date;scopeId:string;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];relations?:Relation[];contextRecordIds?:string[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;preferenceKey?:string;persistPresentation?:boolean}>(),{relations:()=>[],contextRecordIds:()=>[]})
 const emit=defineEmits<{open:[record:WorkspaceRecord];openDay:[day:string];create:[range:CreationRange];dateEdit:[edit:TimelineDateEdit];planEdit:[edit:{id:string;start:string;end:string}]}>()
 const root=ref<HTMLElement>(),viewport=ref<HTMLElement>()
 const density=ref({dayWidth:100,weekHeight:126}),hoverId=ref<string|null>(null),focusId=ref<string|null>(null)
@@ -35,7 +36,7 @@ const today=ref(dayKey(new Date()))
 let clockTimer:ReturnType<typeof setInterval>|undefined,suppressClickUntil=0,sizeObserver:ResizeObserver|undefined
 const pinnedLabels=usePinnedItemLabels(()=>[{viewport:viewport.value,selector:'.month-item',gutter:0}])
 const pinSourceEdges=pinnedLabels.update
-type Move={pointerId:number;item:MonthSegment;plan?:PlanSession;from:number;clientX:number;clientY:number;originX:number;originY:number;moved:boolean;valid:boolean;dateEdit?:TimelineDateEdit|null;planEdit?:{id:string;start:string;end:string}|null}
+type Move={edge:CalendarDragEdge;pointerId:number;item:MonthSegment;plan?:PlanSession;from:number;clientX:number;clientY:number;originX:number;originY:number;moved:boolean;valid:boolean;dateEdit?:TimelineDateEdit|null;planEdit?:{id:string;start:string;end:string}|null}
 type NewRange={pointerId:number;from:number;originX:number;originY:number;moved:boolean;selection:CreationSelection}
 const drag=ref<Move|null>(null),newRange=ref<NewRange|null>(null)
 const previewRecords=computed(()=>drag.value?.valid&&drag.value.dateEdit?props.records.map(record=>record.id===drag.value!.dateEdit!.id?{...record,...drag.value!.dateEdit}:record):props.records)
@@ -71,29 +72,34 @@ function beginCreation(event:PointerEvent){
   if(event.pointerType==='touch'){touch.tap(event,()=>{if(props.canCreate)emit('create',creationSelection(period.value.gridStart,from,from,{daysCount:period.value.dayCount,origin:'calendar'}).range)});return}
   event.preventDefault();newRange.value={pointerId:event.pointerId,from,originX:event.clientX,originY:event.clientY,moved:false,selection:creationSelection(period.value.gridStart,from,from,{daysCount:period.value.dayCount,origin:'calendar'})};root.value?.setPointerCapture(event.pointerId)
 }
-function beginMove(event:PointerEvent,item:MonthSegment,armed=false){
+function beginMove(event:PointerEvent,item:MonthSegment,edge:CalendarDragEdge='move',armed=false){
   if(event.button!==0||drag.value||newRange.value||!canMove(item))return
-  if(event.pointerType==='touch'&&!armed){touch.edit(event,{target:event.currentTarget as HTMLElement,eligible:()=>{const latest=props.records.find(record=>record.id===item.record.id);return Boolean(latest&&canMove({...item,record:latest}))},arm:()=>beginMove(event,item,true),move:movePointer,end:finishPointer,cancel:cancelPointer});return}
+  if(event.pointerType==='touch'&&!armed){touch.edit(event,{target:event.currentTarget as HTMLElement,eligible:()=>{const latest=props.records.find(record=>record.id===item.record.id);return Boolean(latest&&canMove({...item,record:latest}))},arm:()=>beginMove(event,item,edge,true),move:movePointer,end:finishPointer,cancel:cancelPointer});return}
   const from=offsetAt(event);if(from===null)return
   event.preventDefault();event.stopPropagation();const plan=item.planned?props.plans.find(plan=>plan.id===item.id):undefined
-  drag.value={pointerId:event.pointerId,item:{...item,record:{...item.record}},plan:plan?{...plan}:undefined,from,originX:event.clientX,originY:event.clientY,clientX:event.clientX,clientY:event.clientY,moved:false,valid:false};root.value?.setPointerCapture(event.pointerId)
+  drag.value={edge,pointerId:event.pointerId,item:{...item,record:{...item.record}},plan:plan?{...plan}:undefined,from,originX:event.clientX,originY:event.clientY,clientX:event.clientX,clientY:event.clientY,moved:false,valid:false};root.value?.setPointerCapture(event.pointerId)
 }
 function movePointer(event:PointerEvent){
   const current=drag.value||newRange.value;if(!current||current.pointerId!==event.pointerId)return
   const moved=current.moved||Math.hypot(event.clientX-current.originX,event.clientY-current.originY)>=4
   if(!moved)return
   event.preventDefault();const to=offsetAt(event)
-  if(drag.value){const current=drag.value,delta=to===null?0:to-current.from,dateEdit=current.plan?undefined:calendarMoveEdit(current.item.record,delta),planEdit=current.plan?calendarPlanMove(current.plan,delta):undefined;drag.value={...current,clientX:event.clientX,clientY:event.clientY,moved,valid:to!==null&&Boolean(dateEdit||planEdit),dateEdit,planEdit}}
-  else if(newRange.value&&to!==null)newRange.value={...newRange.value,moved,selection:creationSelection(period.value.gridStart,newRange.value.from,to,{daysCount:period.value.dayCount,dragged:true,origin:'calendar'})}
+  if(drag.value){
+    const current=drag.value,delta=to===null?0:to-current.from
+    const dateEdit=current.plan?undefined:calendarMoveEdit(current.item.record,delta,0,current.edge)
+    const planEdit=current.plan?calendarPlanMove(current.plan,delta,0,current.edge):undefined
+    drag.value={...current,clientX:event.clientX,clientY:event.clientY,moved,valid:to!==null&&Boolean(dateEdit||planEdit),dateEdit,planEdit}
+  }else if(newRange.value&&to!==null)newRange.value={...newRange.value,moved,selection:creationSelection(period.value.gridStart,newRange.value.from,to,{daysCount:period.value.dayCount,dragged:true,origin:'calendar'})}
 }
-function cancelPointer(){const current=drag.value||newRange.value;if(current?.moved)suppressClickUntil=Date.now()+400;drag.value=null;newRange.value=null;if(current&&root.value?.hasPointerCapture(current.pointerId))root.value.releasePointerCapture(current.pointerId)}
+function cancelPointer(){const current=drag.value||newRange.value;if(current?.moved||(drag.value&&drag.value.edge!=='move'))suppressClickUntil=Date.now()+400;drag.value=null;newRange.value=null;if(current&&root.value?.hasPointerCapture(current.pointerId))root.value.releasePointerCapture(current.pointerId)}
 function finishPointer(event:PointerEvent){
+  if(drag.value&&drag.value.edge!=='move')movePointer(event)
   const moving=drag.value,creating=newRange.value,current=moving||creating;if(!current||current.pointerId!==event.pointerId)return
   event.preventDefault();event.stopPropagation();cancelPointer()
   if(creating){if(props.canCreate&&offsetAt(event)!==null)emit('create',creating.selection.range);return}
   if(!moving)return
   suppressClickUntil=Date.now()+400
-  if(!moving.moved){emit('open',moving.item.record);return}
+  if(!moving.moved){if(moving.edge==='move')emit('open',moving.item.record);return}
   if(!moving.valid)return
   const latest=props.records.find(record=>record.id===moving.item.record.id),latestPlan=moving.plan&&props.plans.find(plan=>plan.id===moving.plan!.id)
   if(moving.planEdit&&props.canEditPlans&&latestPlan&&latestPlan.start===moving.plan?.start&&latestPlan.end===moving.plan?.end)emit('planEdit',moving.planEdit)
@@ -139,12 +145,12 @@ defineExpose({changeDensity,resetDensity,revealRecord})
           <div v-for="(week,index) in weeks" :key="week.start" class="month-week" :style="{gridTemplateRows:`30px repeat(${week.lanes}, 29px) minmax(8px,1fr)`}" @pointerdown="beginCreation">
             <div v-for="(date,dayIndex) in week.days" :key="dayKey(date)" class="month-cell" :class="{weekend:isWeekend(date),outside:dayKey(date)<period.start||dayKey(date)>=period.end,today:dayKey(date)===today,'range-selected':selectedCell(index*7+dayIndex)}" :style="{gridColumn:dayIndex+1}" :data-date="dayKey(date)"></div>
             <button v-for="(date,dayIndex) in week.days" :key="'date-'+dayKey(date)" class="month-day-number" :class="{outside:dayKey(date)<period.start||dayKey(date)>=period.end,today:dayKey(date)===today}" :style="{gridColumn:dayIndex+1,gridRow:1}" :aria-label="'Open day '+dateLabels.get(+date)?.full" @click="emit('openDay',dayKey(date))">{{date.getDate()}}<span v-if="date.getDate()===1">{{dateLabels.get(+date)?.month}}</span></button>
-            <button v-for="item in week.items" :key="item.id" class="month-item all-day-event" :class="{selected:item.record.id===selectedId,related:selectedLinks.has(item.record.id),'hover-linked':linkedIds.has(item.record.id),hovered:item.record.id===activeId,'can-move':canMove(item),moving:drag?.moved&&drag.item.id===item.id,planned:item.planned,'continues-before':item.continuesBefore,'continues-after':item.continuesAfter}" :style="segmentStyle(item)" :title="title(item)" :aria-label="title(item)" :data-record-id="item.record.id" @pointerenter="hoverId=item.record.id" @pointerleave="hoverId=null" @focus="focusId=item.record.id" @blur="focusId=null" @pointerdown.stop="beginMove($event,item)" @click="openItem(item.record)"><span class="month-source-edge" aria-hidden="true"></span><span class="month-pinned-label"><component :is="icon(item.record)" :size="12"/><span v-if="!item.allDay" class="month-item-time">{{itemPresentation.get(item)?.time}}</span><span v-else-if="item.point" class="month-item-kind">{{item.label}}</span><span class="month-item-title">{{item.record.title}}</span><RecordTagMarkers :tags="tags(item.record)" :compact="true" :limit="2"/></span></button>
+            <button v-for="item in week.items" :key="item.id" class="month-item all-day-event" :class="{selected:item.record.id===selectedId,related:selectedLinks.has(item.record.id),'hover-linked':linkedIds.has(item.record.id),hovered:item.record.id===activeId,'can-move':canMove(item),moving:drag?.moved&&drag.item.id===item.id,planned:item.planned,'continues-before':item.continuesBefore,'continues-after':item.continuesAfter}" :style="segmentStyle(item)" :title="title(item)" :aria-label="title(item)" :data-record-id="item.record.id" @pointerenter="hoverId=item.record.id" @pointerleave="hoverId=null" @focus="focusId=item.record.id" @blur="focusId=null" @pointerdown.stop="beginMove($event,item)" @click="openItem(item.record)"><CalendarResizeGrips v-if="resizeIntervals&&canMove(item)&&(item.planned||calendarCanResize(item.record))" :start="!item.continuesBefore" :end="!item.continuesAfter" @begin="(event,edge)=>beginMove(event,item,edge)"/><span class="month-source-edge" aria-hidden="true"></span><span class="month-pinned-label"><component :is="icon(item.record)" :size="12"/><span v-if="!item.allDay" class="month-item-time">{{itemPresentation.get(item)?.time}}</span><span v-else-if="item.point" class="month-item-kind">{{item.label}}</span><span class="month-item-title">{{item.record.title}}</span><RecordTagMarkers :tags="tags(item.record)" :compact="true" :limit="2"/></span></button>
           </div>
         </div>
       </div>
     </UnscheduledTray>
-    <div v-if="drag?.moved" class="month-drag-hint" role="status">{{drag.valid?'Release to move · Esc to cancel':'Drop inside a date cell · Esc to cancel'}}</div>
+    <div v-if="drag?.moved" class="month-drag-hint" role="status">{{drag.valid?`Release to ${drag.edge==='move'?'move':'resize'} · Esc to cancel`:'Drop inside a date cell · Esc to cancel'}}</div>
     <div v-if="newRange" class="month-drag-hint" role="status">{{newRange.selection.range.start}} → {{newRange.selection.range.end}} · Release to create</div>
   </section>
 </template>

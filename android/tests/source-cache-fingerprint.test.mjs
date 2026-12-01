@@ -1,9 +1,21 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createSlotCache} from '../src/cache.mjs'
-import {compactSourceCache, checkedSourceCache, sourceCacheFingerprint, sourceCacheValidator} from '../src/foundation.mjs'
+import {compactSourceCache, checkedSourceCache, sourceCacheFingerprint, sourceCacheValidator, retainedArchiveCheckpoint} from '../src/foundation.mjs'
 
 const key='b'.repeat(64)
+test('a partial foreground publication retains a DAV checkpoint only over identical authorized rows and history',()=>{
+  const href='https://cloud.example.test/remote.php/dav/calendars/user/work/'
+  const prior={accountKey:key,calendarHistoryDays:30,collections:[{source:'calendar',id:'work',remote:{href}}],
+    records:[{id:'event',source:'calendar',collectionId:'work',title:'Fixture event'}],statuses:[{source:'calendar',state:'connected'}],
+    davCheckpoint:{accountKey:key,projectionVersion:1,collections:[{href,resources:[]}]}}
+  const live={...prior.davCheckpoint,collections:[]}, next={...structuredClone(prior),davCheckpoint:live}
+  assert.deepEqual(retainedArchiveCheckpoint(prior,next),prior.davCheckpoint)
+  assert.deepEqual(retainedArchiveCheckpoint(prior,{...next,statuses:[{source:'calendar',state:'error',errorCode:'PERMISSION',revokedCollectionIds:['a-different-calendar']}]}),prior.davCheckpoint)
+  for (const change of [{accountKey:'a'.repeat(64)},{calendarHistoryDays:null},{records:[{...prior.records[0],title:'New version'}]},
+    {statuses:[{source:'calendar',revokedCollectionIds:['work']}]},{collections:[{...prior.collections[0],readonly:true}]}])
+    assert.deepEqual(retainedArchiveCheckpoint(prior,{...next,...change}),live)
+})
 const saved = () => ({version:1,accountKey:key,acknowledgedSequence:7,records:[{id:'fixture-task',source:'tasks',kind:'task',title:'Fixture task',collectionId:'tasks',remote:{href:'https://cloud.example.test/remote.php/dav/calendars/user/work/task.ics',raw:'BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n'}}],collections:[{id:'tasks',source:'tasks',title:'Tasks'}],statuses:[{source:'tasks',state:'connected',count:1,lastSyncedAt:'2026-11-14T10:00:00Z'}]})
 
 test('validated compact and expanded cache compute the same change identity including acknowledged watermark',()=>{

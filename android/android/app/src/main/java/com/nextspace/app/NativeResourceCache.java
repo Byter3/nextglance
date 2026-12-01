@@ -45,31 +45,44 @@ final class NativeResourceCache {
     }
     private File file(NativeSyncPolicy.Locator key) throws Exception {
         NativeSyncPolicy.locator(base, key);
+        return validatedFile(key);
+    }
+    // Call only for locators already validated in this account's private index.
+    private File validatedFile(NativeSyncPolicy.Locator key) throws Exception {
         return new File(directory, NativeLoginFlow.digest(key.kind() + "\0" + key.collection() + "\0" + key.href()) + ".json");
     }
     NativeSyncPolicy.Entry get(NativeSyncPolicy.Locator key) throws Exception {
-        return locked(() -> {
-            guard.check(); File file = file(key);
-            if (!file.isFile()) return null;
-            NativeSyncPolicy.Entry entry;
-            try {
-                if (file.length() > NativeSyncPolicy.RESPONSE_BYTES * 6L + 65536) throw new IllegalArgumentException();
-                rawBodyReads++;try (InputStreamReader reader = new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8)) { entry = NativeSyncPolicy.parseEntry(com.google.gson.JsonParser.parseReader(reader).getAsJsonObject()); }
-                NativeSyncPolicy.entry(base, entry);
-                if (!entry.locator().equals(key)) throw new IllegalArgumentException();
-            } catch (NativeLoginFlow.Failure error) {
-                if ("CANCELLED".equals(error.code)) throw error;
-                delete(file); return null;
-            } catch (Exception corrupt) { delete(file); return null; }
-            guard.check(); return entry;
-        });
+        return locked(() -> readEntry(key, file(key)));
+    }
+    // file(key) validates the locator before deriving its private filename.
+    // Comparing the stored locator to that exact key avoids reparsing both URLs.
+    private NativeSyncPolicy.Entry readEntry(NativeSyncPolicy.Locator key, File file) throws Exception {
+        guard.check();
+        if (!file.isFile()) return null;
+        NativeSyncPolicy.Entry entry;
+        try {
+            if (file.length() > NativeSyncPolicy.RESPONSE_BYTES * 6L + 65536) throw new IllegalArgumentException();
+            rawBodyReads++;
+            try (var reader = new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8)) {
+                entry = NativeSyncPolicy.parseEntry(com.google.gson.JsonParser.parseReader(reader).getAsJsonObject());
+            }
+            if (!entry.locator().equals(key)) throw new IllegalArgumentException();
+            NativeSyncPolicy.checkBody(entry);
+        } catch (NativeLoginFlow.Failure error) {
+            if ("CANCELLED".equals(error.code)) throw error;
+            delete(file); return null;
+        } catch (Exception corrupt) { delete(file); return null; }
+        guard.check();
+        return entry;
     }
     List<NativeSyncPolicy.Entry> getMany(List<NativeSyncPolicy.Locator> keys) throws Exception {
         if(keys==null||keys.size()>32)throw NativeSyncPolicy.failure("VALIDATION","A cache lookup may contain at most 32 resources.");
-        for(var key:keys)NativeSyncPolicy.locator(base,key);
+        List<File> files=new ArrayList<>(keys.size());
+        for (var key : keys) files.add(file(key));
         return locked(()->{
             List<NativeSyncPolicy.Entry> result=new ArrayList<>();long bytes=0;
-            for(var key:keys){guard.check();var entry=get(key);
+            for (int index=0; index<keys.size(); index++) {
+                var entry=readEntry(keys.get(index), files.get(index));
                 if(entry!=null&&bytes+entry.bytes()>4*1024*1024)break;
                 result.add(entry);if(entry!=null)bytes+=entry.bytes();
             }
@@ -81,26 +94,30 @@ final class NativeResourceCache {
         NativeSyncPolicy.locator(base,new NativeSyncPolicy.Locator(kind,collection,collection+"validation.ics"));
         return locked(()->{
             List<Metadata> result=new ArrayList<>();
-            for(var entry:entries()){
+            for(var indexed : new ArrayList<>(entries().entrySet())){
+                var entry=indexed.getValue();
                 guard.check();if(!kind.equals(entry.kind())||!collection.equals(entry.collection()))continue;
-                File source=file(entry);if(!source.isFile()){delete(source);continue;}
+                File source=new File(indexed.getKey());if(!source.isFile()){delete(source);continue;}
                 String etag=VALIDATORS.getOrDefault(directory.getAbsolutePath(),Map.of()).get(source.getAbsolutePath());
                 if(NativeSyncPolicy.strongEtag(etag)){if(result.size()>=10000)throw NativeSyncPolicy.failure("LIMIT","The calendar cache inventory exceeds its limit.");result.add(new Metadata(entry.href(),etag));}
             }
             return result;
         });
     }
-    List<NativeSyncPolicy.Entry> snapshot(String kind, Set<String> freshUrls) throws Exception {
-        return locked(() -> {
-            List<NativeSyncPolicy.Entry> result = new ArrayList<>(); long bytes = 0;
-            for (var locator : entries()) {
+    interface SnapshotEntry { void accept(NativeSyncPolicy.Entry entry) throws Exception; }
+    void visitSnapshot(String kind, Set<String> freshUrls, SnapshotEntry visitor) throws Exception {
+        locked(() -> {
+            long bytes = 0;
+            int count = 0;
+            for (var indexed : new ArrayList<>(entries().entrySet())) {
+                var locator = indexed.getValue();
                 guard.check(); if (!kind.equals(locator.kind()) || freshUrls.contains(locator.href())) continue;
-                var entry = get(locator); if (entry == null) continue;
+                var entry = readEntry(locator,new File(indexed.getKey())); if (entry == null) continue;
                 bytes += entry.bytes();
-                if (bytes > 64 * 1024 * 1024 || result.size() >= 10000) throw NativeSyncPolicy.failure("LIMIT", "Background projection reached its bounded resource limit.");
-                result.add(entry);
+                if (bytes > 64 * 1024 * 1024 || ++count > 10000) throw NativeSyncPolicy.failure("LIMIT", "Background projection reached its bounded resource limit.");
+                visitor.accept(entry);
             }
-            return result;
+            return null;
         });
     }
     void put(NativeSyncPolicy.Entry entry) throws Exception {
@@ -134,11 +151,16 @@ final class NativeResourceCache {
     }
     void remove(NativeSyncPolicy.Locator key) throws Exception { locked(() -> { guard.check(); if("dav".equals(key.kind()))invalidateInventory(key.collection());delete(file(key)); return null; }); }
     void prune(String kind, String collection, Set<String> hrefs) throws Exception {
-        locked(() -> { for (NativeSyncPolicy.Locator entry : entries()) { guard.check(); if (kind.equals(entry.kind()) && collection.equals(entry.collection()) && !hrefs.contains(entry.href())) delete(file(entry)); } return null; });
+        locked(() -> { for (var indexed : new ArrayList<>(entries().entrySet())) { guard.check(); var entry=indexed.getValue(); if (kind.equals(entry.kind()) && collection.equals(entry.collection()) && !hrefs.contains(entry.href())) delete(new File(indexed.getKey())); } return null; });
     }
     void retain(String kind, Set<String> collections) throws Exception {
-        locked(() -> { for (NativeSyncPolicy.Locator entry : entries()) { guard.check(); if (kind.equals(entry.kind()) && !collections.contains(entry.collection())) delete(file(entry)); }
-            if("dav".equals(kind)){File[] proofs=directory.listFiles(value->value.getName().endsWith(".inventory.json"));if(proofs!=null)for(File proof:proofs){guard.check();try{InventoryProof value=readInventory(proof);if(!collections.contains(value.collection()))delete(proof);}catch(Exception invalid){if(invalid instanceof NativeLoginFlow.Failure known&&"CANCELLED".equals(known.code))throw invalid;delete(proof);}}}
+        locked(() -> { for (var indexed : new ArrayList<>(entries().entrySet())) { guard.check(); var entry=indexed.getValue(); if (kind.equals(entry.kind()) && !collections.contains(entry.collection())) delete(new File(indexed.getKey())); }
+            if("dav".equals(kind)){
+                Set<File> allowed=new java.util.HashSet<>();
+                for(String collection:collections)allowed.add(inventoryFile(collection));
+                File[] proofs=directory.listFiles(value->value.getName().endsWith(".inventory.json"));
+                if(proofs!=null)for(File proof:proofs){guard.check();if(!allowed.contains(proof))delete(proof);}
+            }
             return null; });
     }
     private File inventoryFile(String collection)throws Exception{
@@ -153,7 +175,9 @@ final class NativeResourceCache {
         locked(()->{guard.check();String prefix=directory.getAbsolutePath()+"\0";for(String key:new ArrayList<>(MUTATIONS.keySet()))if(key.startsWith(prefix))MUTATIONS.merge(key,1L,Long::sum);
             File[] proofs=directory.listFiles(file->file.getName().endsWith(".inventory.json"));if(proofs!=null)for(File proof:proofs)delete(proof);return null;});
     }
-    private String resourceRevision(File value){return value.isFile()?value.lastModified()+":"+value.length():"missing";}
+    private int revisionChecks;
+    int revisionChecks(){return revisionChecks;}
+    private String resourceRevision(File value){revisionChecks++;return value.isFile()?value.lastModified()+":"+value.length():"missing";}
     private InventoryProof readInventory(File source)throws Exception{
         if(!source.isFile()||source.length()>INVENTORY_BYTES)throw new IllegalArgumentException();
         InventoryProof value;try(InputStreamReader reader=new InputStreamReader(new FileInputStream(source),StandardCharsets.UTF_8)){value=gson.fromJson(reader,InventoryProof.class);}
@@ -169,18 +193,22 @@ final class NativeResourceCache {
         // changing a resource. A certified inventory can therefore check exact file
         // revisions without opening every resource's JSON prefix in a cold process.
         for(var resource:value.resources()){
-            guard.check();File source=file(new NativeSyncPolicy.Locator("dav",value.collection(),resource.href()));
+            guard.check();File source=validatedFile(new NativeSyncPolicy.Locator("dav",value.collection(),resource.href()));
             if(!resource.revision().equals(resourceRevision(source)))return false;
         }
         return true;
     }
-    InventoryProof reuseInventory(String collection,String properties,String tokenKind,String token)throws Exception{
+    InventoryProof verifiedInventory(String collection)throws Exception{
         return locked(()->{
             guard.check();File source=inventoryFile(collection);if(!source.exists())return null;
-            try{InventoryProof value=readInventory(source);if(value.properties().equals(properties)&&value.tokenKind().equals(tokenKind)&&value.token().equals(token)&&exactResources(value))return value;}
+            try{InventoryProof value=readInventory(source);if(exactResources(value))return value;}
             catch(Exception invalid){if(invalid instanceof NativeLoginFlow.Failure known&&"CANCELLED".equals(known.code))throw invalid;}
             delete(source);return null;
         });
+    }
+    InventoryProof reuseInventory(String collection,String properties,String tokenKind,String token)throws Exception{
+        InventoryProof value=verifiedInventory(collection);
+        return value!=null&&value.properties().equals(properties)&&value.tokenKind().equals(tokenKind)&&value.token().equals(token)?value:null;
     }
     InventoryProof prepareInventory(String collection,String properties,String tokenKind,String token,List<Metadata> inventory)throws Exception{
         return locked(()->{
@@ -188,19 +216,21 @@ final class NativeResourceCache {
             List<ResourceProof> resources=new ArrayList<>();Set<String> seen=new java.util.HashSet<>();
             // This is only a pending proof. Shared headless publication must validate the
             // actual bodies before commit; do not parse every raw body twice here.
-            for(var item:inventory){guard.check();var key=new NativeSyncPolicy.Locator("dav",collection,item.href());String revision=resourceRevision(file(key));
-                if(!seen.add(item.href())||!NativeSyncPolicy.strongEtag(item.etag())||"missing".equals(revision))return null;
+            var knownFiles=entries();
+            var validators=VALIDATORS.getOrDefault(directory.getAbsolutePath(),Map.of());
+            for(var item:inventory){guard.check();var key=new NativeSyncPolicy.Locator("dav",collection,item.href());File stored=validatedFile(key);
+                if(!key.equals(knownFiles.get(stored.getAbsolutePath()))||!seen.add(item.href())||!NativeSyncPolicy.strongEtag(item.etag())||!item.etag().equals(validators.get(stored.getAbsolutePath())))return null;
+                String revision=resourceRevision(stored);if("missing".equals(revision))return null;
                 resources.add(new ResourceProof(item.href(),item.etag(),revision));
             }
             MUTATIONS.putIfAbsent(mutationKey(collection),0L);
-            InventoryProof proof=new InventoryProof(1,collection,properties,tokenKind,token,List.copyOf(resources),true,MUTATIONS.getOrDefault(mutationKey(collection),0L));
-            return exactResources(proof)?proof:null;
+            return new InventoryProof(1,collection,properties,tokenKind,token,List.copyOf(resources),true,MUTATIONS.getOrDefault(mutationKey(collection),0L));
         });
     }
     /** Called only after the shared headless projector has successfully published this pass. */
     void commitInventory(InventoryProof proof)throws Exception{
         locked(()->{
-            guard.check();if(proof==null||proof.mutation()!=MUTATIONS.getOrDefault(mutationKey(proof.collection()),0L)||!exactResources(proof))return null;
+            guard.check();if(proof==null||proof.mutation()!=MUTATIONS.getOrDefault(mutationKey(proof.collection()),0L))return null;
             byte[] content=gson.toJson(proof).getBytes(StandardCharsets.UTF_8);if(content.length>INVENTORY_BYTES)return null;
             File target=inventoryFile(proof.collection());SizeIndex index=sizes();long old=index.files.getOrDefault(target.getAbsolutePath(),0L);
             if(index.bytes-old+content.length>NativeSyncPolicy.CACHE_BYTES)return null;
@@ -213,18 +243,18 @@ final class NativeResourceCache {
         });
     }
     void clear() throws Exception { locked(() -> { guard.check();invalidateInventories("dav",null); File[] files = directory.listFiles(); if (files != null) for (File file : files) { guard.check(); if (file.isFile()) delete(file); } INVENTORIES.remove(directory.getAbsolutePath()); VALIDATORS.remove(directory.getAbsolutePath()); return null; }); }
-    private List<NativeSyncPolicy.Locator> entries() throws Exception {
+    private Map<String,NativeSyncPolicy.Locator> entries() throws Exception {
         guard.check();
         Map<String, NativeSyncPolicy.Locator> indexed = INVENTORIES.get(directory.getAbsolutePath());
-        if (indexed != null) return new ArrayList<>(indexed.values());
+        if (indexed != null) return indexed;
         // Files are exclusively owned by this cache. Scan prefixes once per process, then update
         // the index on atomic puts/deletes rather than reopening every resource for each calendar.
         Map<String, NativeSyncPolicy.Locator> result = new HashMap<>(); Map<String,String> validators=new HashMap<>(); File[] files = directory.listFiles();
-        if (files == null) return List.of();
+        if (files == null) return Map.of();
         for(File proofFile:files){
             guard.check();if(!proofFile.getName().matches("[a-f0-9]{64}\\.inventory\\.json"))continue;
             try{var proof=readInventory(proofFile);if(!exactResources(proof)){delete(proofFile);continue;}
-                for(var resource:proof.resources()){var locator=new NativeSyncPolicy.Locator("dav",proof.collection(),resource.href());String path=file(locator).getAbsolutePath();result.put(path,locator);validators.put(path,resource.etag());}
+                for(var resource:proof.resources()){var locator=new NativeSyncPolicy.Locator("dav",proof.collection(),resource.href());String path=validatedFile(locator).getAbsolutePath();result.put(path,locator);validators.put(path,resource.etag());}
             }catch(Exception invalid){if(invalid instanceof NativeLoginFlow.Failure known&&"CANCELLED".equals(known.code))throw invalid;delete(proofFile);}
         }
         for (File file : files) {
@@ -244,7 +274,7 @@ final class NativeResourceCache {
             } catch (Exception corrupt) { delete(file); }
         }
         guard.check(); INVENTORIES.put(directory.getAbsolutePath(), result); VALIDATORS.put(directory.getAbsolutePath(),validators);
-        return new ArrayList<>(result.values());
+        return result;
     }
     private <T> T locked(java.util.concurrent.Callable<T> work) throws Exception {
         try { LOCK.lockInterruptibly(); }

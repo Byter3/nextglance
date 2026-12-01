@@ -12,8 +12,9 @@ final class NativeSyncPolicy {
     static final long CACHE_BYTES = 256L * 1024 * 1024;
     static final int DAV_BYTES = 2 * 1024 * 1024, RESPONSE_BYTES = 24 * 1024 * 1024;
     static final long REQUEST_MILLIS = 45_000, JOB_MILLIS = 90_000;
+    private static final List<Double> SYNC_INTERVALS = List.of(0d, 15d, 30d, 60d, 240d, 360d);
     record Settings(int caldavMinutes, int deckMinutes, boolean wifiOnly) {
-        static Settings defaults() { return new Settings(60, 60, false); }
+        static Settings defaults() { return new Settings(360, 360, false); }
     }
     record Locator(String kind, String collection, String href) {}
     record Entry(int version, String kind, String collection, String href, String etag, String body, long bytes) {
@@ -33,10 +34,10 @@ final class NativeSyncPolicy {
                     !value.get("deckMinutes").isJsonPrimitive() || !value.getAsJsonPrimitive("deckMinutes").isNumber() ||
                     !value.get("wifiOnly").isJsonPrimitive() || !value.getAsJsonPrimitive("wifiOnly").isBoolean()) throw new IllegalArgumentException();
             double caldav = value.get("caldavMinutes").getAsDouble(), deck = value.get("deckMinutes").getAsDouble();
-            if (!List.of(0d, 15d, 30d, 60d, 240d).contains(caldav) || !List.of(0d, 15d, 30d, 60d, 240d).contains(deck)) throw new IllegalArgumentException();
+            if (!SYNC_INTERVALS.contains(caldav) || !SYNC_INTERVALS.contains(deck)) throw new IllegalArgumentException();
             return new Settings((int) caldav, (int) deck, value.get("wifiOnly").getAsBoolean());
         } catch (Exception error) {
-            if (strict) throw failure("VALIDATION", "Choose Off, 15, 30, 60 or 240 minutes for each source.");
+            if (strict) throw failure("VALIDATION", "Choose Off, 15, 30, 60, 240 or 360 minutes for each source.");
             return Settings.defaults();
         }
     }
@@ -57,6 +58,9 @@ final class NativeSyncPolicy {
     static void entry(String base, Entry value) throws Exception {
         if (value == null || value.version() != 1) throw failure("FORMAT", "Invalid source cache format.");
         locator(base, value.locator());
+        checkBody(value);
+    }
+    static void checkBody(Entry value) throws Exception {
         if (value.body() == null || !cacheEtag(value.kind(), value.etag()) ||
                 value.bytes() != value.body().getBytes(StandardCharsets.UTF_8).length || value.bytes() < 0 ||
                 value.bytes() > ("dav".equals(value.kind()) ? DAV_BYTES : RESPONSE_BYTES)) throw failure("FORMAT", "Invalid source cache resource.");

@@ -1,0 +1,14 @@
+.list-group-heading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 18px;
+  border-top: 1px solid var(--border);
+  background: var(--canvas);
+  color: var(--text);
+  text-align: left;
+  font-weight: 600;
+}
+.list-group-heading:hover { background: var(--hover); }
+.list-group-heading small { color: var(--muted); font-weight: 400; }

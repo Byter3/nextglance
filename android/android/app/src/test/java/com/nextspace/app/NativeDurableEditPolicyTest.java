@@ -17,6 +17,12 @@ public class NativeDurableEditPolicyTest {
 
     private static JsonObject json(String text) { return JsonParser.parseString(text).getAsJsonObject(); }
 
+    @Test public void completedPlannerPagesContinueWithoutAccumulatingNetworkBackoff() {
+        assertEquals(1000, NativeDurableEdits.retryDelay(20, true));
+        assertEquals(15000, NativeDurableEdits.retryDelay(1, false));
+        assertEquals(60000, NativeDurableEdits.retryDelay(3, false));
+    }
+
     private static JsonObject entry(String source, String operation, String collection, String input,
                                     String record) throws Exception {
         JsonObject entry = new JsonObject();
@@ -67,6 +73,37 @@ public class NativeDurableEditPolicyTest {
                 effect(href, "PUT", "{\"If-Match\":\"\\\"old\\\"\",\"Content-Type\":\"text/calendar\"}", ics)));
         assertFalse(policy.request("direct", effect(TASKS, "PROPFIND", "{\"Depth\":\"0\"}", "<propfind/>")).writes());
         assertThrows(NativeLoginFlow.Failure.class, () -> policy.request("direct", effect(TASKS, "PROPFIND", "{\"Depth\":\"1\"}", null)));
+    }
+
+    @Test public void checklistWritesRequireTheExactCardAndAnUnfinishedDurableReservation() throws Exception {
+        String href = TASKS + ID + ".ics";
+        JsonObject row = entry("tasks", "createTask", "{\"id\":\"list\",\"remote\":{\"href\":\"" + TASKS + "\"}}",
+                "{\"requestId\":\"" + ID + "\"}", null);
+        row.addProperty("href", href);
+        JsonObject job = json("{\"card\":{\"source\":\"deck\",\"kind\":\"card\",\"identity\":{\"key\":\"board-card\"},\"remote\":{\"boardId\":1,\"stackId\":2,\"nativeId\":3}}}");
+        var request = json("{\"key\":\"checklist-" + "a".repeat(64) + "\",\"receipt\":{\"requestId\":\"" + ID + "\",\"collectionId\":\"list\",\"checklist\":{}}}");
+        job.add("entry", request);
+        row.add("checklist", job);
+        var policy = new NativeDurableEditPolicy(ACCOUNT, row, false);
+        request.addProperty("subtask", "true");
+        assertThrows(NativeLoginFlow.Failure.class, () -> new NativeDurableEditPolicy(ACCOUNT, row, false));
+        request.addProperty("subtask", false);
+        assertThrows(NativeLoginFlow.Failure.class, () -> new NativeDurableEditPolicy(ACCOUNT, row, false));
+        request.addProperty("subtask", true);
+        var subtaskPolicy = new NativeDurableEditPolicy(ACCOUNT, row, false);
+        String card = DECK + "1/stacks/2/cards/3";
+        assertFalse(policy.request("direct", effect(card, "GET", "{}", null)).writes());
+        assertFalse(subtaskPolicy.request("direct", effect(card, "GET", "{}", null)).writes());
+        assertThrows(NativeLoginFlow.Failure.class, () -> policy.request("direct", effect(DECK + "1/stacks/2/cards/4", "GET", "{}", null)));
+        assertThrows(NativeLoginFlow.Failure.class, () -> policy.request("sso", effect(card, "GET", "{}", null)));
+        var put = effect(href, "PUT", "{\"If-None-Match\":\"*\",\"Content-Type\":\"text/calendar\"}", "BEGIN:VCALENDAR\nBEGIN:VTODO\nUID:" + ID + "\nEND:VTODO\nEND:VCALENDAR");
+        policy.marked();
+        assertThrows(NativeLoginFlow.Failure.class, () -> policy.request("direct", put));
+        policy.checklistStage(json("{\"phase\":\"reserved\"}"));
+        assertTrue(policy.request("direct", put).writes());
+        policy.checklistStage(json("{\"phase\":\"created\"}"));
+        assertThrows(NativeLoginFlow.Failure.class, () -> policy.request("direct", put));
+        assertFalse(policy.request("direct", effect(href, "GET", "{}", null)).writes());
     }
 
     @Test public void unknownNotesCreationIsNeverReplayedAndReadbackIsExact() throws Exception {

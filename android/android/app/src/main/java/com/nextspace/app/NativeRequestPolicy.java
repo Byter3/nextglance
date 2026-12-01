@@ -318,9 +318,9 @@ final class NativeRequestPolicy {
         if (!(path.equals(basePath) || path.startsWith(basePath + "/")) || path.contains("\\") || path.contains("//"))
             throw new NativeLoginFlow.Failure("VALIDATION", "Requests must stay inside the selected Nextcloud installation.");
         for (String segment : path.split("/")) {
-            String decoded = URLDecoder.decode(segment.replace("+", "%2B"), "UTF-8");
+            String decoded = segment.indexOf('%') < 0 ? segment : URLDecoder.decode(segment.replace("+", "%2B"), "UTF-8");
             if (decoded.equals(".") || decoded.equals("..") || decoded.indexOf('/') >= 0 || decoded.indexOf('\\') >= 0 ||
-                    decoded.chars().anyMatch(character -> character <= 31 || character == 127) || decoded.matches("(?i).*%[\\da-f]{2}.*"))
+                    decoded.chars().anyMatch(character -> character <= 31 || character == 127) || decoded.indexOf('%') >= 0 && decoded.matches("(?i).*%[\\da-f]{2}.*"))
                 throw new NativeLoginFlow.Failure("VALIDATION", "Unsafe Nextcloud request path.");
         }
         return target;

@@ -10,6 +10,17 @@ public class NativeWidgetStateTest {
     private JsonObject catalog(){JsonObject c=new JsonObject();c.addProperty("accountKey",account);return c;}
     private JsonArray snapshots(JsonObject state,int...ids){JsonArray rows=new JsonArray();for(int id:ids){JsonObject s=NativeWidgetState.config(state,id);s.addProperty("state","ready");s.add("rows",new JsonArray());rows.add(s);}return rows;}
     private void rejected(Runnable action){try{action.run();fail("Expected obsolete or invalid publication to be rejected");}catch(IllegalArgumentException expected){}}
+    @Test public void setupCanReuseOnlyTheSameVerifiedSelection(){
+        var old=config("timeline","Team");
+        var snapshot=old.deepCopy();snapshot.addProperty("state","ready");snapshot.add("rows",new JsonArray());
+        var next=old.deepCopy();next.addProperty("generation",2);next.addProperty("title","Studio");next.addProperty("theme","light");
+        assertTrue(NativeWidgetPolicy.snapshotMatches(NativeWidgetState.reusePresentation(snapshot,old,next,account),next,account));
+        assertTrue(NativeWidgetState.reusePresentation(snapshot,old,next,otherAccount).isEmpty());
+        next.addProperty("hideUnscheduled",true);
+        assertTrue(NativeWidgetState.reusePresentation(snapshot,old,next,account).isEmpty());
+        next.remove("hideUnscheduled");next.addProperty("sourceMode","selected");
+        assertTrue(NativeWidgetState.reusePresentation(snapshot,old,next,account).isEmpty());
+    }
 
     @Test public void fivePagesKeepIndependentSettingsAndGenerations(){JsonObject state=NativeWidgetState.empty();int id=10;for(String page:new String[]{"overview","calendar","timeline","board","list"})state=NativeWidgetState.save(state,id++,config(page,page),account);JsonObject before=state.deepCopy();state=NativeWidgetState.save(state,11,config("calendar","Travel agenda"),account);assertEquals(6,NativeWidgetPolicy.number(state,"revision",0));assertEquals(2,NativeWidgetPolicy.number(NativeWidgetState.config(state,11),"generation",0));for(int key:new int[]{10,12,13,14})assertEquals(NativeWidgetState.config(before,key),NativeWidgetState.config(state,key));assertEquals("calendar",NativeWidgetPolicy.text(NativeWidgetState.config(before,11),"title",""));}
     @Test public void deleteOneWidgetPreservesOthersAndInvalidatesPreparedPublication(){JsonObject state=NativeWidgetState.save(NativeWidgetState.empty(),10,config("list","Work tasks"),account);state=NativeWidgetState.save(state,11,config("board","Project board"),account);JsonArray prepared=snapshots(state,10,11);JsonObject next=NativeWidgetState.delete(state,new int[]{10});assertTrue(NativeWidgetState.config(next,10).isEmpty());assertEquals(NativeWidgetState.config(state,11),NativeWidgetState.config(next,11));rejected(()->NativeWidgetState.requirePublication(next,account,2,catalog(),prepared));rejected(()->NativeWidgetState.requirePublication(next,account,3,catalog(),prepared));}

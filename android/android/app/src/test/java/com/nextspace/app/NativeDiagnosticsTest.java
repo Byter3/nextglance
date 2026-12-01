@@ -24,6 +24,26 @@ public class NativeDiagnosticsTest {
         event.addProperty("code", "FILES_TRANSPORT");
         assertEquals(value, JsonParser.parseString(NativeDiagnostics.checked(value.toString())));
     }
+    @Test public void onlyDocumentedRefreshTriggersAndCheckpointReasonsCanBeExported()throws Exception{
+        JsonObject value=JsonParser.parseString(report()).getAsJsonObject();
+        JsonObject event=value.getAsJsonArray("events").get(0).getAsJsonObject();
+        event.addProperty("kind","source");
+        event.addProperty("source","caldav");
+        event.addProperty("stage","discovery");
+        for(String trigger:new String[]{"manual","open","resume","timer","online","continuation","background"}){
+            event.addProperty("trigger",trigger);
+            assertEquals(value,NativeDiagnostics.report(value.toString()));
+        }
+        for(String reason:new String[]{"missing","rejected","access-changed","restored","membership-checked","revision-changed","expired-token","unsupported-report","change-report","coverage-changed","inventory-list"}){
+            event.addProperty("checkpointReason",reason);
+            assertEquals(value,NativeDiagnostics.report(value.toString()));
+        }
+        for(String field:new String[]{"trigger","checkpointReason"}){
+            JsonObject invalid=value.deepCopy();
+            invalid.getAsJsonArray("events").get(0).getAsJsonObject().addProperty(field,"https://calendar.example/private");
+            assertThrows(Exception.class,()->NativeDiagnostics.report(invalid.toString()));
+        }
+    }
     @Test public void acceptsBoundedAndroidLifecycleAndMutationEvidence() throws Exception {
         JsonObject value = JsonParser.parseString(report()).getAsJsonObject();
         value.getAsJsonObject("summary").addProperty("elapsedMs", 86_400_000);

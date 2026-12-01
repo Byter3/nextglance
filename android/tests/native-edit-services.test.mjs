@@ -20,14 +20,14 @@ const row = (href, props) => `<d:response><d:href>${href}</d:href><d:propstat><d
 const multi = rows => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">${rows}</d:multistatus>`, {status:207})
 const ics = lines => ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Fixture//EN',...lines,'END:VCALENDAR',''].join('\r\n')
 
-async function fixture({isNative = false, metadataReady = true, durable = false} = {}) {
-  let time = 0, noteSequence = 1, fileSequence = 1, capabilities = {davReadMode:'report',nativeEdits:'notes-dates-scheduling'}
+async function fixture({isNative = false, metadataReady = true, durable = false, davReadMode = 'report', readonlyBoard = false} = {}) {
+  let time = 0, noteSequence = 1, fileSequence = 1, capabilities = {davReadMode,nativeEdits:'notes-dates-scheduling'}
   const calls = [], cacheValues = new Map(), sources = new Map([[`${calendar}task.ics`, {etag:'"file-1"', body:ics(['BEGIN:VTODO','UID:task','SUMMARY:Work item','END:VTODO'])}]])
   const f = {
     calls, cacheValues, sources, cacheWrites:0, cacheKeys:[], reconciliations:0,
     note: {id:7,title:'Interview',content:'# Brief\n- [ ] Prepare',category:'Clients/Studio',etag:'note-1',favorite:true},
     card: {id:3,title:'Card',type:'plain',owner:'tester',description:'Keep body',order:7,stackId:2,lastModified:1,done:null,archived:false,color:'4488aa',ETag:'"card-1"',assignedUsers:[],labels:[],attachmentCount:0},
-    attachments: [], labels: [], extraCards: [], exports: [], exportResult: {exported:true},
+    attachments: [], labels: [], extraCards: [], exports: [], exportResult: {exported:true}, denyDeckEdit:readonlyBoard,
     tags: [{id:'8',title:'Managed',assignable:false,color:'#112233'}],
     failLinks:false, failJournal:false, failCache:false, loseCreate:false, beforeRead:null, beforeNotePut:null, noteReads:0,
   }
@@ -104,6 +104,9 @@ async function fixture({isNative = false, metadataReady = true, durable = false}
     if(url===`${dav}systemtags-relations/files/7/9`&&input.method==='PUT'){f.tags.push(f.newTag);return new Response(null,{status:201})}
     if(url===`${dav}systemtags-relations/files/7/9`&&input.method==='DELETE'){f.tags=f.tags.filter(tag=>tag.id!=='9');return new Response(null,{status:204})}
     if(url.endsWith('/deck/api/v1.0/boards?details=true'))return Response.json([{id:1,title:'Board',labels:f.labels,permissions:{PERMISSION_EDIT:!f.denyDeckEdit}}])
+    if(new URL(url).pathname.endsWith('/ocs/v2.php/apps/deck/api/v1.0/cards/3/comments')){
+      return Response.json({ocs:{meta:{status:'ok',statuscode:200},data:f.comments||[]}})
+    }
     if(url.endsWith('/deck/api/v1.0/boards/1'))return Response.json({id:1,title:'Board',labels:f.labels,permissions:{PERMISSION_EDIT:!f.denyDeckEdit}})
     if(url.endsWith('/deck/api/v1.0/boards/1/stacks'))return Response.json([{id:2,title:'Doing',cards:[f.card,...f.extraCards].filter(card=>card.stackId===2)},{id:6,title:'Done',cards:[f.card].filter(card=>card.stackId===6)}])
     if(url.endsWith('/deck/api/v1.0/boards/1/stacks/2'))return Response.json({id:2,boardId:1,title:'Doing'})
@@ -189,6 +192,43 @@ async function fixture({isNative = false, metadataReady = true, durable = false}
   f.request=()=>({requestId:'11111111-1111-4111-8111-111111111111',recordId:f.record('task').id,collectionId:f.state.collections.find(c=>c.source==='calendar').id,title:'Focused work',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z',expectedRevision:f.state.revision})
   return f
 }
+
+for (const [host,isNative,davReadMode] of [['direct',true,'report'],['Files',true,'propfind-get'],['preview',false,'report']]) {
+  test(`Deck comments use a read-only card on demand through the ${host} transport`,async t=>{
+    const f=await fixture({isNative,davReadMode,readonlyBoard:true});t.after(f.close)
+    const commentCalls=()=>f.calls.filter(call=>new URL(call.url).pathname.endsWith('/comments'))
+    const card=f.record('card')
+    assert.equal(card.readonly,true)
+    assert.equal(commentCalls().length,0)
+    f.comments=[{id:6,objectId:3,actorDisplayName:'Reviewer',creationDateTime:'2030-06-01T15:00:00Z',message:'Frame looks good.'}]
+    const {comments,nextOffset}=await f.api.readDeckComments({id:card.id,offset:20})
+    assert.deepEqual(comments.map(({id,author,message})=>({id,author,message})),[{id:'6',author:'Reviewer',message:'Frame looks good.'}])
+    assert.equal(nextOffset,null)
+    assert.equal(commentCalls().length,1)
+    const [{url,method}]=commentCalls()
+    assert.equal(method,'GET');assert.equal(new URL(url).searchParams.get('offset'),'20')
+    assert.ok(!JSON.stringify(await f.api.getState()).includes('Frame looks good.'))
+    assert.ok(!JSON.stringify([...f.cacheValues.values()]).includes('Frame looks good.'))
+    await assert.rejects(f.api.readDeckComments({id:f.record('note').id}),{code:'UNAVAILABLE'})
+    assert.equal(commentCalls().length,1)
+  })
+}
+
+test('a held comments read does not block disconnect or deliver the previous account discussion', {timeout:5000},async t=>{
+  const f=await fixture({isNative:true}), started=deferred(), release=deferred()
+  t.after(()=>{release.resolve();f.close()})
+  const request=f.native.request
+  f.native.request=async input=>{
+    const result=await request(input)
+    if(new URL(input.url).pathname.endsWith('/comments')){started.resolve();await release.promise}
+    return result
+  }
+  const read=f.api.readDeckComments({id:f.record('card').id})
+  await started.promise
+  assert.equal((await f.api.disconnect()).connection.connected,false)
+  release.resolve()
+  await assert.rejects(read,{code:'CANCELLED'})
+})
 
 test('Android controller closes between durable save and upload, then adopts the confirmed edit once',async t=>{
   const f=await fixture({isNative:true,durable:true});t.after(f.close)

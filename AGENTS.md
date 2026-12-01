@@ -45,6 +45,32 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 
 ## Current owner decisions
 
+- RELEASE-56 packages Windows, Android and the installed Nextcloud app at 0.6.56/build58 for EDIT-29 and VIEW-26. The owner requested a GitHub release containing the reviewed source, release notes since 0.6.42 and all three downloads. Retain the previous local packages and update the stable Windows portable.
+
+- RELEASE-54 packages VIEW-25, WIDGET-13 and DESKTOP-03 across Windows, Android and the installed Nextcloud app at 0.6.54/build56 after checks and source freeze. Preserve prior packages, identities and the stable Windows shortcut.
+
+- RELEASE-53 packages the corrected floating windows for Windows at 0.6.53/build55 after fast checks and source freeze. Retain the previous executables and refresh the stable Windows shortcut target.
+
+- RELEASE-52 covers Android refresh continuity, Android widget fixes and the Windows tray and floating windows at 0.6.52/build54. Package Android and Windows locally after focused verification, preserve earlier releases and refresh the stable Windows executable.
+
+- RELEASE-51 packages the shared pending upload indicator and Android startup corrections at 0.6.51/build53 after focused checks and source freeze. Preserve prior packages and update the stable Windows executable.
+
+- RELEASE-50 packages Windows, Android and Nextcloud 0.6.50/build52 for VIEW-24 and SYNC-32 after fast checks and source freeze. Preserve prior packages and installation identities, and refresh the stable Windows executable.
+
+- RELEASE-49 packages Windows, Android and the Nextcloud app at 0.6.49/build51 for VIEW-23. Preserve prior artifacts and signing and installation identities, and update the stable Windows executable.
+
+- RELEASE-48 covers WIDGET-11 and the corrected VIEW-22 hierarchy in Android 0.6.48/versionCode50. Package the requested local APK after fast checks and source freeze. Preserve existing widget configuration, identity, signing and earlier packages.
+
+- RELEASE-47 packages VIEW-22 and EDIT-28 for Windows, Android and the installed Nextcloud app at 0.6.47/build49. Preserve prior packages, signing and storage identities, and refresh the stable Windows executable after packaging.
+
+- RELEASE-46 covers Android checklist recovery and scoped saved views at 0.6.46/versionCode48. Rebuild the clients shipping the shared interface at 0.6.46. Use Windows file version 0.6.46.48 and refresh the stable Windows executable after packaging.
+
+- RELEASE-45 authorizes final local Android **0.6.45/versionCode47** after SYNC-30 verification and source freeze, as well as Windows and Nextcloud **0.6.45/build47** when their shipped runtime changes. Windows file version is **0.6.45.47**. Preserve identities and prior packages, and refresh the stable Windows shortcut when Windows is rebuilt.
+
+- RELEASE-44 authorizes the final local Android APK at **0.6.44/versionCode46** for SYNC-29 after fast checks and source freeze. Preserve existing app, signing, account and storage identities and prior APKs. Windows and Nextcloud remain at 0.6.43.
+
+- RELEASE-43 authorizes final local Windows, Android and Nextcloud packages at **0.6.43/build45** for VIEW-21 and SYNC-28 after fast checks and source freeze. Use Windows file version **0.6.43.45** and Android versionCode **45**. Preserve prior packages and identities and refresh `win/release/NextGlance-Latest.exe`. The privacy-reviewed 0.6.42 baseline was pushed before implementing this release.
+
 - RELEASE-42 authorizes the final local Windows, Android and Nextcloud packages at **0.6.42/build44** for VIEW-20 and SYNC-27 after fast checks and source freeze. Use Windows file version **0.6.42.44** and Android versionCode **44**. Preserve prior packages and identities, and refresh `win/release/NextGlance-Latest.exe`.
 
 - RELEASE-41 authorizes the final local Windows portable package at **0.6.41/build43** for EDIT-27 after focused checks and source freeze. Use Windows file version **0.6.41.43**, preserve prior packages and existing identities, and refresh `win/release/NextGlance-Latest.exe`.

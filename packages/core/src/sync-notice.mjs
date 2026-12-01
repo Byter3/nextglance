@@ -2,6 +2,12 @@ import {hasSavedSourceRead} from './cached-sources.mjs'
 const sourceNames = {tasks:'Tasks', calendar:'Calendar', deck:'Deck', notes:'Notes', collectives:'Collectives'}
 const notice = (kind, message, action, actionLabel, tone='warning') => ({kind, tone, message, action, actionLabel})
 
+export function pendingUploadSummary(edits = []) {
+  const count = edits.length
+  if (!count) return null
+  return {count, message: `${count} ${count === 1 ? 'edit' : 'edits'} saved on this device`, needsReview: edits.some(edit => edit.status === 'review')}
+}
+
 /** Recovery requiring a user decision stays prominent. Routine retries and
  * freshness belong to the always-accessible cloud indicator. */
 export function syncNoticePresentation(value) {

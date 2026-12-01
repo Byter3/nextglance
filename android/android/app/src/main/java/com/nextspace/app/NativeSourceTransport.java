@@ -187,7 +187,7 @@ final class NativeSourceTransport implements AutoCloseable {
         for (AidlNetworkRequest.PlainHeader header : response.getPlainHeaders()) {
             if (header.getName() == null || header.getValue() == null) continue;
             String key = header.getName().toLowerCase(Locale.ROOT), value = header.getValue();
-            if (!List.of("content-type", "content-length", "etag", "last-modified", "date", "retry-after", "content-location", "location", "x-nc-attribute", "oc-fileid", "oc-etag").contains(key)) continue;
+            if (!List.of("content-type", "content-length", "etag", "last-modified", "x-notes-chunk-cursor", "date", "retry-after", "content-location", "location", "x-nc-attribute", "oc-fileid", "oc-etag").contains(key)) continue;
             bytes += key.length() + value.length(); if (bytes > 65536) throw NativeSyncPolicy.failure("LIMIT", "Too many Nextcloud response headers.");
             if ("etag".equals(key) && result.containsKey(key) && !result.get(key).equals(value)) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned conflicting version headers.");
             result.put(key, result.containsKey(key) && !"etag".equals(key) ? result.get(key) + ", " + value : value);

@@ -33,13 +33,15 @@ final class NativeDurableEditPolicy {
     private boolean marked, posted;
     private String createdItem;
     private String verifiedStack;
+    private String checklistCard, checklistKey;
+    private boolean reservationConfirmed, taskConfirmed;
 
     NativeDurableEditPolicy(NativeLoginFlow.Account account, JsonObject entry, boolean mayHaveSent) throws Exception {
         this.account = account;
         this.mayHaveSent = mayHaveSent;
         if (entry == null || number(entry, "version") != 1 ||
                 !Set.of("version", "id", "accountKey", "operation", "targetKey", "record", "collection", "input",
-                        "optimistic", "base", "desired", "href").containsAll(entry.keySet()))
+                        "optimistic", "base", "desired", "href", "checklist").containsAll(entry.keySet()))
             throw invalid();
         id = editId(entry);
         operation = text(entry, "operation");
@@ -60,6 +62,20 @@ final class NativeDurableEditPolicy {
         }
         if (!NativeLoginFlow.digest(target).equals(text(entry, "targetKey"))) throw invalid();
         if (bool(collection, "readonly") || record != null && bool(record, "readonly")) throw denied();
+        if (entry.has("checklist")) {
+            var job=object(entry,"checklist");
+            var card=object(job,"card");
+            var cardRef=object(card,"remote");
+            var intent=object(job,"entry");
+            var receipt=object(intent,"receipt");
+            if (!"createTask".equals(operation) || !"deck".equals(text(card,"source")) || !"card".equals(text(card,"kind")) ||
+                    !text(intent,"key").matches("checklist-[a-f0-9]{64}") || !id.equals(text(receipt,"requestId")) ||
+                    !text(collection,"id").equals(text(receipt,"collectionId")) || !receipt.has("checklist") || receipt.has("taskIdentityKey") ||
+                    (intent.has("subtask") && !bool(intent,"subtask"))) throw invalid();
+            checklistKey=text(object(card,"identity"),"key");
+            if (checklistKey.isBlank() || checklistKey.length()>4096) throw invalid();
+            checklistCard=DECK+positiveId(cardRef,"boardId")+"/stacks/"+positiveId(cardRef,"stackId")+"/cards/"+positiveId(cardRef,"nativeId");
+        }
         JsonObject remote = record == null ? null : object(record, "remote");
         if (isDav()) {
             String href = text(object(collection, "remote"), "href");
@@ -95,18 +111,26 @@ final class NativeDurableEditPolicy {
     }
 
     void marked() { marked = true; }
+    String checklistCardKey() {return checklistKey;}
+    void checklistStage(JsonObject stage) throws Exception {
+        if(stage!=null) {
+            reservationConfirmed=true;
+            taskConfirmed=!"reserved".equals(text(stage,"phase"));
+        }
+    }
 
     Request request(String transport, JsonObject effect) throws Exception {
+        if (checklistCard != null && !"direct".equals(transport)) throw denied();
         String url = text(effect, "url"), method = text(effect, "method");
         String path = relative(account, url);
         String body = effect.has("body") ? text(effect, "body") : null;
         boolean writing = Set.of("POST", "PUT").contains(method);
-        if (writing && !marked) throw denied();
+        if (writing && (!marked || checklistCard!=null && (!reservationConfirmed || taskConfirmed))) throw denied();
         int limit = number(effect, "maxBytes");
         if (limit < 1 || limit > NativeSyncPolicy.RESPONSE_BYTES) throw invalid();
         Map<String, List<String>> headers = headers(object(effect, "headers"));
-        boolean granted = isDav() ? permitsDav(method, path, headers)
-                : "deck".equals(source) ? permitsDeck(method, path) : permitsNotes(method, path, headers);
+        boolean granted = checklistCard!=null && "direct".equals(transport) && "GET".equals(method) && path.equals(checklistCard) || (isDav() ? permitsDav(method, path, headers)
+                : "deck".equals(source) ? permitsDeck(method, path) : permitsNotes(method, path, headers));
         if (!granted) throw denied();
         NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), url, method, headers, body);
         if ("POST".equals(method)) posted = true;

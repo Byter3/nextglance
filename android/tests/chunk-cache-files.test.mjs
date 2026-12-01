@@ -18,6 +18,25 @@ test('private cache codec transfers bounded UTF-8 chunks with exact roundtrip',a
   assert.ok(calls.filter(c=>c.operation==='append').every(c=>Buffer.from(c.chunk,'base64').length<=262144))
   await files.remove(path);assert.equal(await files.read(path),null)
 })
+test('a large source save transfers bounded compressed blocks and commits the exact original bytes',async()=>{
+  const {gunzipSync}=await import('node:zlib')
+  const input=JSON.stringify(Array.from({length:10000},(_,i)=>({id:i,title:'Fictional scheduled task #'+i,description:'Example multi-day booking 😀 '.repeat(5)})))
+  const chunks=[], transfers=[]
+  const files=createChunkCacheFiles(async args=>{
+    if(args.operation==='beginWrite')return {token:'stage',gzip:true}
+    if(args.operation==='commit'){assert.deepEqual(args.slots,['prior',null]);return {revision:'next'}}
+    const body=Buffer.from(args.chunk,'base64')
+    assert.ok(body.length<=262144);transfers.push(body.length)
+    if(args.operation==='appendGzip') {
+      const restored=gunzipSync(body);assert.equal(restored.length,args.length);assert.ok(restored.length<=1048576);chunks.push(restored)
+    }else {assert.equal(args.operation,'append');chunks.push(body)}
+    return {}
+  })
+  assert.equal(await files.write(path,input,{slots:['prior',null]}),'next')
+  assert.equal(Buffer.concat(chunks).toString('utf8'),input)
+  assert.ok(transfers.reduce((a,b)=>a+b,0)<Buffer.byteLength(input)/4)
+})
+
 test('two read slots share a bounded pipeline and decode out-of-order bridge replies',async()=>{
   const second=`cache/${'a'.repeat(64)}.1.json`,text='a'.repeat(262143)+'😀end'
   const bytes=Buffer.from(text),pending=[],started=[]

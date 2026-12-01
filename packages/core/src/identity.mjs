@@ -5,6 +5,7 @@ import {sha256} from './digest.mjs'
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
 const unique = values => [...new Set(values.filter(value => typeof value === 'string' && value))]
 const qualified = (source, key) => `${source}\u0000${key}`
+export const portableRecordId = (source,key) => `native-${sha256(qualified(source,key))}`
 const nativeKey = /^[\da-f]{16}:(tasks|calendar|deck|notes|collectives):.+$/s
 
 export function publicTaskIdentity(record) {
@@ -14,6 +15,13 @@ export function publicTaskIdentity(record) {
 
 function referenceIds(workspace) {
   const result = new Set([...Object.keys(workspace.properties || {}), ...Object.keys(workspace.planner?.workflow || {})])
+  for (const properties of Object.values(workspace.properties || {})) if (properties) {
+    if (typeof properties.subtaskParentKey === 'string') result.add(portableRecordId('deck',properties.subtaskParentKey))
+    for (const key of Object.keys(properties.checklistSubtasks || {})) {
+      const taskKey = properties.cardTasks?.[key]?.taskIdentityKey
+      if (taskKey) result.add(portableRecordId('tasks',taskKey))
+    }
+  }
   for (const {fromId,toId} of workspace.relations || []) { result.add(fromId);result.add(toId) }
   for (const {recordId} of workspace.plans || []) result.add(recordId)
   for (const {recordIds} of workspace.projects || []) for (const id of recordIds || []) result.add(id)
@@ -73,7 +81,7 @@ export function reconcileIdentities(workspace, records, makeId = () => globalThi
   const remap = new Map()
   const resolve = []
   for (const item of input) {
-    const stableId = item.portable ? `native-${sha256(qualified(item.source,item.key))}` : null
+    const stableId = item.portable ? portableRecordId(item.source,item.key) : null
     let entry = byKey.get(qualified(item.source, item.key)) || byId.get(item.record.id) || (stableId && byId.get(stableId))
     if (!entry) {
       const candidates = new Map()
@@ -107,7 +115,9 @@ export function reconcileIdentities(workspace, records, makeId = () => globalThi
   // Only unambiguous source aliases can become reference targets. Entry IDs are
   // always preferred and unavailable references are retained verbatim.
   const aliases = new Map()
-  for (const entry of next.identities) for (const alias of unique([entry.key, ...(entry.aliases || [])])) {
+  // A targeted native read can refer to a cached record by its connector key.
+  // byId also holds loaded native identities that haven't needed a planner entry.
+  for (const entry of byId.values()) for (const alias of unique([entry.key, ...(entry.aliases || [])])) {
     if (!aliases.has(alias)) aliases.set(alias, entry.id)
     else if (aliases.get(alias) !== entry.id) aliases.set(alias, null)
   }

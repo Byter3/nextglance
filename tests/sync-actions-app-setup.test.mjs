@@ -25,13 +25,21 @@ test('actual App guards native deletes and planner conflict choices, and present
     host.collections=[{id:'calendar',source:'calendar',title:'Work calendar'},{id:'deck',source:'deck',title:'Work board',stacks:[{id:'1',title:'To do'}]},{id:'notes',source:'notes',title:'Notes'},{id:'tasks',source:'tasks',title:'Tasks'}]
     host.records=[{id:'event',source:'calendar',kind:'event',collectionId:'calendar',title:'Project review',start:'2026-11-13T10:00:00Z',end:'2026-11-13T11:00:00Z',etag:'"v1"'},{id:'card',source:'deck',kind:'card',collectionId:'deck',title:'Prepare review'},{id:'note',source:'notes',kind:'note',collectionId:'notes',title:'Review brief',fileId:'42'}]
     host.workspace.relations=[{id:'booking',type:'scheduled_during',fromId:'card',toId:'event'}]
-    host.nativeOperations=['attachDeckFile','removeDeckAttachment','uploadDeckAttachment','listFiles','readDeckAttachments','deleteEvent','updateEvent','respondToEvent','createTask','deleteTask','createCard','updateDescription','setCardCompleted']
+    host.nativeOperations=['attachDeckFile','removeDeckAttachment','uploadDeckAttachment','listFiles','readDeckAttachments','deleteEvent','updateEvent','respondToEvent','createEvent','createTask','deleteTask','createCard','updateDescription','setCardCompleted']
     const calls=[];let failDelete=false,failAttach=false
     const api={getState:async()=>structuredClone(host),resumeSync:async()=>{},listFiles:async()=>({path:'/',files:[]}),readDeckAttachments:async()=>({attachments:[]}),removeDeckAttachment:async()=>({attachments:[]}),uploadDeckAttachment:async()=>({attachments:[],cancelled:true}),attachDeckFile:async input=>{calls.push(['attach',input]);if(failAttach)throw new Error('Permission changed');host.records.find(item=>item.id==='card').attachmentFileIds=['42'];return {attachments:[{id:'a',fileId:'42'}]}},deleteEvent:async input=>{calls.push(['delete',input]);if(failDelete)throw new Error('This event changed on Nextcloud');host.records=host.records.filter(item=>item.id!==input.id);return structuredClone(host)}}
     let failEventEdit=false
     api.updateEvent=async input=>{calls.push(['edit',input]);if(failEventEdit)throw new Error('Event version changed');const record=host.records.find(item=>item.id===input.id);for(const key of ['title','location','reminders'])if(key in input)record[key]=input[key];if('description' in input)record.body=input.description;return structuredClone(host)}
     api.respondToEvent=async input=>{calls.push(['respond',input]);const record=host.records.find(item=>item.id===input.id);record.eventScheduling.attendees[0].participation=input.participation;return structuredClone(host)}
     api.createTask=async input=>{calls.push(['createTask',input]);host.records.push({id:'new-task',kind:'task',source:'tasks',collectionId:'tasks',title:input.title,body:input.description,etag:'"task-revision"'});return structuredClone(host)}
+    api.createEvent=async input=>{calls.push(['createEvent',input]);return {...structuredClone(host),createdRecordId:'new-event',records:[...structuredClone(host.records),{id:'new-event',source:'calendar',kind:'event',collectionId:input.collectionId,title:input.title,start:input.start,end:input.end}]}}
+    let calendarReadError
+    api.readCalendarWindow=async input=>{
+      calls.push(['readCalendarWindow',input]);if(calendarReadError)throw calendarReadError
+      const value=structuredClone(host);value.records[0].title='Verified calendar title';return value
+    }
+    api.checkTimeline=async()=>{calls.push(['checkTimeline']);return 'fixture-version'}
+    api.refreshTimeline=async()=>{calls.push(['refreshTimeline']);return structuredClone(host)}
     api.deleteTask=async input=>{calls.push(['deleteTask',input]);host.records=host.records.filter(item=>item.id!==input.id);return structuredClone(host)}
     api.syncWorkspace=async()=>structuredClone(host)
     api.refresh=async()=>{calls.push(['refresh']);return structuredClone(host)}
@@ -63,6 +71,22 @@ test('actual App guards native deletes and planner conflict choices, and present
     app.provide(ssrContextKey,{modules:new Set()});const setup=app.mount({}).$.setupState
     await new Promise(resolve=>setTimeout(resolve,0));await nextTick()
     const card=()=>setup.state.records.find(record=>record.id==='card'),event=()=>setup.state.records.find(record=>record.id==='event')
+    // A manual Android refresh still streams verified item capabilities while
+    // Calendar history is held open. Its final result must also be adopted.
+    const refresh=api.refresh
+    let finishRefresh
+    api.refresh=()=>new Promise(resolve=>{finishRefresh=resolve})
+    const checking=setup.refresh(false)
+    const discovered=structuredClone(host)
+    discovered.records.find(row=>row.id==='card').localEdit=true
+    discovered.queuedNativeOperations=['setCardCompleted']
+    setup.hostStateChanged(discovered)
+    await new Promise(resolve=>setTimeout(resolve,15));await nextTick()
+    assert.equal(setup.refreshing,true)
+    assert.equal(setup.canQueueNative('setCardCompleted',card()),true)
+    finishRefresh(structuredClone(host));await checking;await nextTick()
+    assert.equal(setup.canQueueNative('setCardCompleted',card()),false)
+    api.refresh=refresh
     document.visibilityState='hidden'
     setup.regainFocus(new Event('visibilitychange'))
     assert.equal(calls.some(([kind])=>kind==='activity'),false,'WebView visibility cannot deactivate the Android session')
@@ -70,6 +94,65 @@ test('actual App guards native deletes and planner conflict choices, and present
     assert.deepEqual(calls.find(([kind,reason])=>kind==='resume'&&reason==='resume'),['resume','resume'])
     document.visibilityState='visible'
     const firstView=setup.settings.view
+    setup.setView('timeline');await nextTick()
+    assert.equal(setup.timelineScope,null,'Android relies on its normal source refresh instead of running the extra Timeline probe')
+    setup.checkTimelineUpdates();await setup.refreshThisTimeline()
+    assert.equal(calls.some(([kind])=>kind==='checkTimeline'||kind==='refreshTimeline'),false)
+    const initialAnchor=setup.anchor,localReads=[]
+    const networkReads=calls.filter(([kind])=>kind==='readCalendarWindow').length
+    api.readSavedCalendarWindow=window=>new Promise(resolve=>localReads.push({window,resolve}))
+    setup.networkOnline=false
+    setup.anchor=new Date(2026,9,2);await nextTick()
+    setup.anchor=new Date(2026,9,19);await nextTick()
+    assert.equal(localReads.length,2,'offline date navigation requests the saved range')
+    const withSavedEvent=(id,from)=>({...structuredClone(host),records:[...structuredClone(host.records),{id,source:'calendar',kind:'event',collectionId:'calendar',title:'Saved history',start:new Date(from).toISOString()}]})
+    localReads[1].resolve(withSavedEvent('saved-current',localReads[1].window.from));await Promise.resolve();await nextTick()
+    localReads[0].resolve(withSavedEvent('obsolete-range',localReads[0].window.from));await Promise.resolve();await nextTick()
+    assert.ok(setup.state.records.some(record=>record.id==='saved-current'))
+    assert.ok(!setup.state.records.some(record=>record.id==='obsolete-range'))
+    assert.equal(calls.filter(([kind])=>kind==='readCalendarWindow').length,networkReads)
+    setup.setView('board');await nextTick()
+    assert.equal(localReads.at(-1).window.view,'board','switching to Board also reads its saved work')
+    const boardRead=localReads.at(-1)
+    setup.state.workspace.planner.scopeId='studio';await nextTick()
+    const studioRead=localReads.at(-1)
+    assert.notEqual(boardRead,studioRead)
+    assert.equal(studioRead.window.scopeId,'studio','changing Space on Board requests its work without changing dates')
+    boardRead.resolve(withSavedEvent('obsolete-board',boardRead.window.from));await Promise.resolve();await nextTick()
+    assert.ok(!setup.state.records.some(record=>record.id==='obsolete-board'))
+    studioRead.resolve(null)
+    setup.state.workspace.planner.scopeId='all';setup.setView('timeline');await nextTick()
+    const itemReads=[]
+    api.readSavedRecordDetails=({id})=>new Promise(resolve=>itemReads.push({id,resolve}))
+    await setup.openRecord(card());await nextTick()
+    assert.equal(setup.selectedId,'card','the inspector opens before the archive responds')
+    await setup.openRecord(event());await nextTick()
+    assert.deepEqual(itemReads.map(read=>read.id),['card','event'])
+    itemReads[0].resolve(withSavedEvent('obsolete-detail',boardRead.window.from));await Promise.resolve();await nextTick()
+    assert.equal(setup.selectedId,'event')
+    assert.ok(!setup.state.records.some(record=>record.id==='obsolete-detail'))
+    itemReads[1].resolve(null)
+    delete api.readSavedRecordDetails;setup.selectedId=null;await nextTick()
+    setup.state.connection.connected=false;setup.networkOnline=true
+    assert.equal(setup.calendarBrowse,null,'a remembered account alone does not start the Android network read')
+    setup.state.connection.connected=true
+    assert.ok(setup.calendarBrowse,'live source discovery enables the visible-range request without changing dates')
+    delete api.readSavedCalendarWindow
+    setup.anchor=initialAnchor;setup.networkOnline=true
+    const bounds={from:Date.parse('2026-11-13T00:00:00Z'),to:Date.parse('2026-11-14T00:00:00Z')}
+    setup.nativeQueueChanged({expectedAccount:{serverUrl:host.connection.serverUrl,username:host.connection.username},pendingNativeEdits:[]})
+    await setup.readBrowsingCalendar(bounds,()=>true)
+    assert.equal(event().title,'Verified calendar title','scoped read adopts a result after the reactive queue notification')
+    assert.equal(setup.calendarRangeError,'')
+    calendarReadError=Object.assign(new Error('An old range finished late'),{code:'CANCELLED'})
+    await setup.readBrowsingCalendar(bounds,()=>true)
+    assert.equal(setup.calendarRangeError,'','cancelled reads do not show an error')
+    calendarReadError=new Error('Raw storage exception')
+    await setup.readBrowsingCalendar(bounds,()=>true)
+    assert.match(setup.calendarRangeError,/Could not load this calendar period/)
+    assert.doesNotMatch(setup.calendarRangeError,/Raw storage exception/)
+    calendarReadError=undefined
+    setup.setView(firstView)
     setup.hostSync={restoring:true}
     assert.equal(setup.metadataLocked,true)
     setup.state.nativeWriteSources=[]
@@ -84,6 +167,19 @@ test('actual App guards native deletes and planner conflict choices, and present
     await setup.adoptBackground(structuredClone(host),structuredClone(host),0,false)
     assert.equal(setup.settings.view,'list','full restoration retains the chosen cached view')
     setup.setView(firstView)
+    setup.applyState({...structuredClone(host),metadata:{ready:false},nativeWriteSources:['calendar']})
+    setup.hostSync={restoring:true}
+    assert.equal(await setup.openCapture('event'),true)
+    assert.equal(setup.captureSubmitReady('event','calendar','',false),true,'verified standard event can submit during unrelated restore')
+    assert.equal(setup.captureSubmitReady('event','calendar','',true),false,'metadata-dependent event still waits for planner readiness')
+    setup.state.collections[0].readonly=true
+    assert.equal(setup.captureSubmitReady('event','calendar','',false),false)
+    setup.state.collections[0].readonly=false
+    await setup.capture({type:'event',title:'Independent booking',collectionId:'calendar',content:'',start:'2026-11-13T10:00:00Z',end:'2026-11-13T11:00:00Z'})
+    assert.equal(calls.filter(([kind])=>kind==='createEvent').length,1)
+    assert.equal(setup.modal,null)
+    setup.hostSync=undefined
+    setup.applyState(structuredClone(host))
     for(const operation of ['attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])assert.equal(setup.canAttachDeck(card(),operation),true)
     assert.equal(setup.sourceWritable('deck'),false,'unsupported broad native writes stay disabled')
     setup.state.nativeOperations=['deleteEvent'];assert.equal(setup.canAttachDeck(card()),false)
@@ -338,6 +434,7 @@ test('actual App guards native deletes and planner conflict choices, and present
     host.collections.find(item=>item.id==='tasks').localEdit=true
     api.createTask=async input=>{
       assert.equal(input.requireRemote,false,'an eligible task explicitly requests local admission')
+      assert.deepEqual(input.expectedAccount,{serverUrl:host.connection.serverUrl,username:host.connection.username})
       host.records.push({id:'provisional',kind:'task',source:'tasks',collectionId:'tasks',readonly:true,title:input.title})
       host.pendingNativeEdits.push({id:'saved-new-task',recordId:'provisional',operation:'createTask',status:'waiting'})
       return {...structuredClone(host),createdRecordId:'provisional',queuedNativeEditId:'saved-new-task'}
@@ -350,5 +447,30 @@ test('actual App guards native deletes and planner conflict choices, and present
     const provisional=setup.state.records.find(item=>item.id==='provisional')
     assert.ok(provisional)
     assert.equal(await setup.openRecord(provisional),false,'a provisional item cannot start native or shared follow-up operations')
+
+    let finishBatch, batch
+    api.queueCardTasks=input=>{batch=input;return new Promise(resolve=>{finishBatch=resolve})}
+    host.connection.authorizationMethod='direct'
+    const checklistEntry={key:'checklist-'+ '0'.repeat(64),receipt:{version:1,collectionId:'tasks',requestId:'12345678-abcd-8123-8123-123456789abc',title:'Prepare schedule',description:'',completed:false,checklist:{text:'prepare schedule',occurrence:1}}}
+    const priorTask={id:'prior-checklist-task',kind:'task',source:'tasks',collectionId:'tasks',title:'Confirm schedule',identity:{source:'tasks',key:'tasks:prior-checklist-task'}}
+    const priorEntry={key:'checklist-'+ '1'.repeat(64),receipt:{...checklistEntry.receipt,requestId:'22345678-abcd-8123-8123-123456789abc',title:priorTask.title,checklist:{text:'confirm schedule',occurrence:1},taskIdentityKey:priorTask.identity.key}}
+    host.records.push(priorTask)
+    host.workspace.properties.card={...host.workspace.properties.card,cardTasks:{[priorEntry.key]:priorEntry.receipt}}
+    setup.applyState(structuredClone(host))
+    setup.hostSync={restoring:true};setup.selectedId='card';setup.dismissToast()
+    assert.equal(setup.metadataLocked,true)
+    await setup.openCardTasks('checklist')
+    assert.equal(setup.modal,'card-tasks','the local checklist remains available during independent history work')
+    const pendingBatch=setup.submitCardTasks([priorEntry,checklistEntry])
+    assert.deepEqual(batch,{cardId:'card',entries:[checklistEntry],expectedAccount:{serverUrl:host.connection.serverUrl,username:host.connection.username}})
+    assert.equal(setup.modal,'card-tasks')
+    assert.equal(setup.toast,'','a local save is acknowledged only after the journal transaction commits')
+    const receipt={id:'queued-checklist',operation:'createTask',status:'waiting',checklistKey:checklistEntry.key,checklistCardId:'card',title:checklistEntry.receipt.title}
+    host.pendingNativeEdits.push(receipt)
+    finishBatch(structuredClone(host))
+    await pendingBatch
+    assert.equal(setup.modal,null)
+    assert.match(setup.toast,/sync in the background/)
+    assert.deepEqual([...setup.pendingCardTasks.get('card')],[{key:checklistEntry.key,title:checklistEntry.receipt.title}])
   }finally{app?.unmount();await server.close();for(const [name,descriptor] of originals){if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name]}}
 })

@@ -1,12 +1,17 @@
 /** Pure launcher-widget configuration and projections. No storage, UI or network. */
-import {selectPlanner,scopeRecordIds,allRelations,isClosed,filterCompletedWork} from './planner.mjs'
-import {effectiveStatusMapping,mappedBoardColumns,unifiedStatus,filterUnifiedStatuses} from './status-mapping.mjs'
+import {plannerAssignmentAndQueryMatch,scopeRecordIds,allRelations,isClosed,filterCompletedWork,boardColumns} from './planner.mjs'
+import {effectiveStatusMapping,mappedBoardColumns,unifiedStatus,filterUnifiedStatuses,statusMappingSpace} from './status-mapping.mjs'
 import {organizationMembership,organizationSourcePool,organizationTagKey,organizationTagOptions} from './organization-tags.mjs'
-import {boardTaskStacks,orderTimelineRecords,orderTimelineGroups} from './planning-order.mjs'
-import {timelineGroups,recordGrouping} from './timeline.mjs'
+import {boardTaskStacks,orderBoardRecords,boardOrderKey,orderTimelineRecords,orderTimelineGroups} from './planning-order.mjs'
+import {timelineGroups,recordGrouping,timelineStatus} from './timeline.mjs'
+import {timelineSubtasks} from './subtasks.mjs'
+import {groupTimelineSubtaskRows} from './timeline-context.mjs'
 import {widgetCalendarGrid} from './widget-calendar.mjs'
 import {unscheduledRecords} from './unscheduled.mjs'
 import {sourceColor} from './record-presentation.mjs'
+import {widgetAppearance} from './theme-cache.mjs'
+import {listDueGroups} from './list-groups.mjs'
+import {calendarDateContext as dates,validDay} from './calendar-date-context.mjs'
 
 const list=value=>Array.isArray(value)?value:[]
 const plain=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value)&&[Object.prototype,null].includes(Object.getPrototypeOf(value))
@@ -35,44 +40,27 @@ export function normalizeWidgetConfig(input={},identity={}) {
   const creationDefaults={}
   for(const kind of kinds){const value=input.creationDefaults?.[kind];if(plain(value)&&id(value.collectionId))creationDefaults[kind]={collectionId:value.collectionId,...(kind==='card'&&id(value.stackId)?{stackId:value.stackId}:{})}}
   return {version:1,widgetId,accountKey,generation:input.generation??1,title:text(input.title,80)||pageTitle[page],page,
-    scopeId:id(input.scopeId)?input.scopeId:'all',sourceMode:input.sourceMode==='selected'?'selected':'all',collectionIds:ids(input.collectionIds),
+    scopeId:id(input.scopeId)?input.scopeId:'all',sourceMode:input.sourceMode==='selected'||list(input.collectionIds).length?'selected':'all',collectionIds:ids(input.collectionIds),
     kinds:[...new Set(Array.isArray(input.kinds)?input.kinds.filter(kind=>kinds.includes(kind)):defaultKinds)].filter(kind=>page!=='board'||kind!=='event'),
     statusIds:ids(input.statusIds),projectIds:ids(input.projectIds),tagNames:[...new Map(list(input.tagNames).map(value=>text(value)).filter(Boolean).map(value=>[organizationTagKey(value),value])).values()].slice(0,5000),
     assignment:input.assignment==='me'?'me':'all',includeUnassigned:input.includeUnassigned!==false,showCompleted:input.showCompleted===true,query:text(input.query,2000),
     dateRange:pick(input.dateRange,['all','today','week','month','overdue'],['board','list'].includes(page)?'all':'week'),
+    ...(page==='timeline'&&input.hideUnscheduled===true?{hideUnscheduled:true}:{}),
+    ...(page==='list'&&Array.isArray(input.collapsedListGroups)?{collapsedListGroups:ids(input.collapsedListGroups).filter(key=>key.startsWith('heading:'))}:{}),
     groupLinkedTasks:input.groupLinkedTasks===undefined?page==='board':input.groupLinkedTasks===true,
     groupBy:pick(input.groupBy,['date','source','project','status','none','planner'],page==='board'?'status':['overview','timeline'].includes(page)?'planner':'date'),sort:input.sort==='title'?'title':'date',
     calendarLayout:pick(input.calendarLayout,['agenda','day','week','month'],['calendar','overview'].includes(page)?'week':'agenda'),transparency:Number.isInteger(input.transparency)?Math.max(0,Math.min(50,input.transparency)):32,
     density:input.density==='comfortable'?'comfortable':'compact',theme:pick(input.theme,['system','light','dark'],'system'),creationDefaults}
 }
 
-const dayPattern=/^\d{4}-\d{2}-\d{2}$/
-function validDay(value){if(typeof value!=='string'||!dayPattern.test(value))return false;const date=new Date(`${value}T00:00:00Z`);return Number.isFinite(date.getTime())&&date.toISOString().slice(0,10)===value}
 function dayAdd(value,count){const date=new Date(`${value}T12:00:00Z`);date.setUTCDate(date.getUTCDate()+count);return date.toISOString().slice(0,10)}
-function dates(options={}) {
-  const instant=options.now instanceof Date?options.now:new Date(options.now)
-  if(options.now===undefined||!Number.isFinite(instant.getTime()))throw new Error('Widget projection requires an explicit valid time.')
-  const timeZone=typeof options.timeZone==='string'?options.timeZone:'UTC',locale=typeof options.locale==='string'?options.locale:'en-GB'
-  const dayFormatter=new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'})
-  const day=value=>{
-    if(validDay(value))return value
-    if(typeof value!=='string'||!value||!Number.isFinite(Date.parse(value)))return ''
-    const parts=Object.fromEntries(dayFormatter.formatToParts(new Date(value)).map(part=>[part.type,part.value]))
-    return `${parts.year}-${parts.month}-${parts.day}`
-  }
-  const today=day(instant.toISOString()),displayFormatter=new Intl.DateTimeFormat(locale,{timeZone:'UTC',month:'short',day:'numeric'})
-  const display=value=>validDay(value)?displayFormatter.format(new Date(`${value}T12:00:00Z`)):''
-  const timeFormatter=new Intl.DateTimeFormat(locale,{timeZone,hour:'2-digit',minute:'2-digit'})
-  const time=value=>typeof value==='string'&&!validDay(value)&&Number.isFinite(Date.parse(value))?timeFormatter.format(new Date(value)):''
-  return {today,day,display,time,instant:instant.toISOString(),timeZone,locale}
-}
 
-function indexState(state) {
+function indexState(state, shareSelections = false) {
   const workspace=state?.workspace
   if(!workspace||!Array.isArray(workspace.spaces)||!Array.isArray(workspace.projects))return null
   const records=uniqueRecords(state.records),collections=list(state.collections).filter(collection=>id(collection?.id)&&Object.values(kindSource).includes(collection.source))
   const membership=organizationMembership(workspace,records),relations=allRelations(workspace,records)
-  return {state:{...state,records,collections},workspace,records,collections,membership,relations}
+  return {state,workspace,records,collections,membership,relations,shareSelections}
 }
 function scopeCollections(index,scopeId) {
   const allowed=new Set(organizationSourcePool(index.workspace,scopeId,index.collections.map(collection=>collection.id)))
@@ -83,18 +71,20 @@ function scopeCollections(index,scopeId) {
 
 /** Compact configuration catalog; no record bodies, URLs or credentials. */
 export function widgetCatalog(state,options={}) {
-  const index=indexState(state)
+  return catalogFor(indexState(state),state,options)
+}
+function catalogFor(index,state,options) {
   if(!id(options.accountKey)||!index)return {version:1,accountKey:options.accountKey||'',spaces:[],sources:[],statuses:[],projects:[],tags:[]}
   const spaces=[{id:'all',title:'My overview'},...index.workspace.spaces.filter(space=>id(space.id)).map(space=>({id:space.id,title:text(space.name)}))]
   const pools=new Map(spaces.map(space=>[space.id,scopeCollections(index,space.id).allowed]))
-  return {version:1,accountKey:options.accountKey,spaces,defaults:Object.fromEntries(pages.map(page=>[page,normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page})])),
+  return {version:1,accountKey:options.accountKey,spaces,appearance:widgetAppearance(state),defaults:Object.fromEntries(pages.map(page=>[page,normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page})])),
     sources:index.collections.map(collection=>({id:collection.id,title:text(collection.title),source:collection.source,kind:Object.keys(kindSource).find(kind=>kindSource[kind]===collection.source),color:sourceColor({collectionId:collection.id},index.collections),readonly:collection.readonly===true,scopeIds:spaces.filter(space=>pools.get(space.id).has(collection.id)).map(space=>space.id),...(collection.source==='deck'?{stacks:list(collection.stacks).filter(stack=>id(stack.id)).map(stack=>({id:stack.id,title:text(stack.title)}))}:{})})),
     statuses:spaces.flatMap(space=>[{id:'$unmapped',title:'Unmapped',color:'#8b939f'},...effectiveStatusMapping(index.workspace,space.id,index.collections).columns].map(column=>({...column,scopeId:space.id}))),
     projects:list(index.workspace.projects).filter(project=>!project.archived&&id(project.id)).map(project=>({id:project.id,title:text(project.name),spaceId:project.spaceId})),
     tags:organizationTagOptions(index.records,index.collections).map(tag=>({title:tag.title,...(tag.color?{color:tag.color}:{})}))}
 }
 
-function ranges(index,date) {
+function ranges(records,plans,relations,date) {
   const occupied=(start,end)=>{
     const first=date.day(start)
     if(!first)return {start:'',end:''}
@@ -102,11 +92,18 @@ function ranges(index,date) {
     const last=validDay(end)?dayAdd(end,-1):date.day(new Date(Date.parse(end)-1).toISOString())
     return {start:first,end:last<first?first:last}
   }
-  const result=new Map(index.records.map(record=>[record.id,record.kind==='event'?occupied(record.start,record.end):{start:date.day(record.start)||date.day(record.due),end:date.day(record.due)||date.day(record.start)}]))
-  const add=(recordId,start,end)=>{const next=occupied(start,end);if(!next.start||!date.day(end)||Date.parse(end)<=Date.parse(start))return;const previous=result.get(recordId);if(!previous?.start)result.set(recordId,{...next,intervals:[next]});else previous.intervals=[...(previous.intervals||[{start:previous.start,end:previous.end}]),next]}
-  for(const plan of list(index.workspace.plans))add(plan.recordId,plan.start,plan.end)
-  const events=new Map(index.records.filter(record=>record.kind==='event').map(record=>[record.id,record]))
-  for(const edge of index.relations)if(edge.type==='scheduled_during')for(const [workId,eventId] of [[edge.fromId,edge.toId],[edge.toId,edge.fromId]]){const event=events.get(eventId);if(event)add(workId,event.start,event.end)}
+  const result=new Map(records.map(record=>[record.id,record.kind==='event'?occupied(record.start,record.end):{start:date.day(record.start)||date.day(record.due),end:date.day(record.due)||date.day(record.start)}]))
+  const add=(recordId,start,end)=>{
+    const previous=result.get(recordId)
+    if(!previous)return
+    const next=occupied(start,end)
+    if(!next.start||!date.day(end)||Date.parse(end)<=Date.parse(start))return
+    if(!previous.start)result.set(recordId,{...next,intervals:[next]})
+    else previous.intervals=[...(previous.intervals||[{start:previous.start,end:previous.end}]),next]
+  }
+  for(const plan of list(plans))add(plan.recordId,plan.start,plan.end)
+  const events=new Map(records.filter(record=>record.kind==='event').map(record=>[record.id,record]))
+  for(const edge of relations)if(edge.type==='scheduled_during')for(const [workId,eventId] of [[edge.fromId,edge.toId],[edge.toId,edge.fromId]]){const event=events.get(eventId);if(event)add(workId,event.start,event.end)}
   return result
 }
 function dateMatches(record,config,date,rangeMap) {
@@ -114,7 +111,7 @@ function dateMatches(record,config,date,rangeMap) {
   const due=date.day(record.due)
   if(config.dateRange==='overdue')return record.kind!=='event'&&!isClosed(record)&&Boolean(due)&&due<date.today
   const range=rangeMap.get(record.id)
-  if(!range?.start)return false
+  if(!range?.start)return config.page==='timeline' && !config.hideUnscheduled && record.kind!=='event'
   const end=dayAdd(date.today,config.dateRange==='today'?1:config.dateRange==='week'?7:31)
   return (range.intervals||[range]).some(interval=>interval.start<end&&(interval.end||interval.start)>=date.today)
 }
@@ -137,19 +134,42 @@ function contextFor(index,config,options,date) {
   if(!config||config.accountKey!==options.accountKey)return unavailable('This widget belongs to an unavailable account. Open NextGlance to reconnect.')
   if(!index)return unavailable('Open NextGlance to load saved planner data.')
   if(config.scopeId!=='all'&&!index.workspace.spaces.some(space=>space.id===config.scopeId))return unavailable('This Space is no longer available. Edit this widget’s settings.')
-  const {allowed}=scopeCollections(index,config.scopeId),collectionMap=new Map(index.collections.map(collection=>[collection.id,collection]))
-  if(config.sourceMode==='selected'&&(!config.collectionIds.length||config.collectionIds.some(value=>!collectionMap.has(value)||!allowed.has(value))))return unavailable('A selected source is unavailable in this Space. Edit this widget’s settings.')
-  const selected=new Set(config.sourceMode==='selected'?config.collectionIds:[...allowed])
-  const collections=index.collections.filter(collection=>selected.has(collection.id)&&config.kinds.some(kind=>kindSource[kind]===collection.source))
-  const included=new Set(collections.map(collection=>collection.id)),wantedTags=new Set(config.tagNames.map(organizationTagKey))
+  if (index.scope?.id !== config.scopeId) {
+    index.scope = {id:config.scopeId, ...scopeCollections(index,config.scopeId)}
+    index.rangeSelection = undefined
+  }
+  const {allowed,recordIds}=index.scope
+  const selected=new Set(config.sourceMode==='selected'?config.collectionIds:allowed)
+  const sourceCollections=index.collections.filter(collection=>selected.has(collection.id)&&allowed.has(collection.id))
+  const families=new Map()
+  for(const {id,source} of sourceCollections){
+    families.set(id,families.has(id)&&families.get(id)!==source?null:source)
+  }
+  if(config.sourceMode==='selected'){
+    if(!selected.size)return unavailable('No sources are selected. Choose sources in the widget settings.')
+    if(config.collectionIds.some(value=>!families.get(value)))return unavailable('A selected source is unavailable in this Space. Edit this widget’s settings.')
+  }
+  const collections=sourceCollections.filter(collection=>families.get(collection.id)===collection.source&&config.kinds.some(kind=>kindSource[kind]===collection.source))
+  const matchesSource=record=>families.get(record.collectionId)===record.source
+  const wantedTags=new Set(config.tagNames.map(organizationTagKey))
   const projects=list(index.workspace.projects).filter(project=>!project.archived&&(config.scopeId==='all'||project.spaceId===config.scopeId))
-  if(config.projectIds.some(value=>!projects.some(project=>project.id===value)))return unavailable('A selected project is unavailable in this Space. Edit this widget’s settings.')
-  const projectRecords=new Set(config.projectIds.flatMap(value=>[...scopeRecordIds(index.workspace,index.records,value,index.membership)])),rangeMap=ranges(index,date)
+  if(config.projectIds.some(value=>!projects.some(project=>project.id===value)))return unavailable('A saved group is unavailable in this Space. Open widget settings to clear the group filter.')
+  const projectRecords=new Set(config.projectIds.flatMap(value=>[...scopeRecordIds(index.workspace,index.records,value,index.membership)]))
+  // Share only within a single publication, for the exact authorized sources.
+  const sourceKey=JSON.stringify([...families])
+  let selection=index.rangeSelection
+  if (!selection || selection.key!==sourceKey) {
+    const records=index.records.filter(record=>recordIds.has(record.id)&&matchesSource(record))
+    selection={key:sourceKey,records,ranges:ranges(records,index.workspace.plans,index.relations,date)}
+    if(index.shareSelections) index.rangeSelection=selection
+  }
+  const rangeMap=index.shareSelections && isWorkTimeline(config.page)?new Map(selection.ranges):selection.ranges
   const settings={view:config.page,scopeId:config.scopeId,assignment:config.assignment,includeUnassigned:config.includeUnassigned,unassignedBoardIds:[],hiddenCollectionIds:[],excludedSpaceIds:[],showCompleted:config.showCompleted,showCompletedByView:{[config.page]:config.showCompleted},scopeAssignments:{[config.scopeId]:config.assignment},workflow:index.workspace.planner?.workflow||{},statusMapping:effectiveStatusMapping(index.workspace,config.scopeId,index.collections)}
   // Scope associations need the complete graph even for an event-only widget.
   // Completion runs after every explicit filter so hidden cards cannot admit tasks.
-  const model=selectPlanner(index.state,{...settings,showCompleted:true,query:config.query,statusIds:[],now:date.instant})
-  let records=model.records.filter(record=>included.has(record.collectionId)&&config.kinds.includes(record.kind))
+  const query=config.query.toLocaleLowerCase()
+  let records=selection.records.filter(record=>config.kinds.includes(record.kind) &&
+    plannerAssignmentAndQueryMatch(record,settings,index.state.connection?.username,query))
   if(config.projectIds.length)records=records.filter(record=>projectRecords.has(record.id))
   if(wantedTags.size)records=records.filter(record=>[...list(record.tags),...list(record.tagDetails).map(tag=>tag.title)].some(tag=>wantedTags.has(organizationTagKey(tag))))
   const contextCandidates=records
@@ -160,7 +180,7 @@ function contextFor(index,config,options,date) {
     const stacks=boardTaskStacks([...parents,...tasks],index.relations)
     records=[...new Map([...records,...tasks.filter(task=>Object.hasOwn(stacks.parentByTask,task.id))].map(record=>[record.id,record])).values()]
   }
-  if(['overview','calendar','timeline'].includes(config.page)){
+  if(['overview','calendar'].includes(config.page)){
     const unscheduled=new Set(unscheduledRecords(records,index.workspace.plans,index.relations).map(record=>record.id))
     records=records.filter(record=>!unscheduled.has(record.id)&&Boolean(rangeMap.get(record.id)?.start))
   }
@@ -168,16 +188,16 @@ function contextFor(index,config,options,date) {
     const endDay=dayAdd(date.today,timelineHorizon(config))
     records=records.filter(record=>{
       const range=displayedRange(rangeMap.get(record.id),date.today,endDay)
-      if(!range)return false
+      if(!range)return config.page==='timeline' && !config.hideUnscheduled && record.kind!=='event' && !rangeMap.get(record.id)?.start
       rangeMap.set(record.id,range)
       return true
     })
   }
   const compareTitle=(a,b)=>compare(String(a.title||''),String(b.title||''))||compare(a.id,b.id)
   if(config.sort==='title')records=[...records].sort(compareTitle)
-  else if(config.page==='timeline')records=orderTimelineRecords(records,index.relations)
+  else if(config.page==='timeline')records=orderTimelineRecords(records,index.relations,index.workspace.planner?.arrangements?.[config.scopeId]?.timelineRows)
   else records=[...records].sort((a,b)=>compare(rangeMap.get(a.id)?.start||'9999',rangeMap.get(b.id)?.start||'9999')||compare(String(a.start||a.due||''),String(b.start||b.due||''))||compareTitle(a,b))
-  return {ok:true,config,settings,records,collections,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:model.scope.name,projects,membership:index.membership,workspace:index.workspace}
+  return {ok:true,config,settings,records,collections,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
 }
 
 /** Unbounded current widget selection for snapshot projection and guarded action checks. */
@@ -216,9 +236,40 @@ function row(record,context,extras={}) {
   const horizon=timelineHorizon(context.config)
   const offset=range?.start?(Date.parse(`${range.start}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000:0
   const end=range?.end?(Date.parse(`${range.end}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000+1:offset+1
-  const timeline={offset:Math.max(0,Math.min(100,offset/horizon*100)),length:Math.max(0,Math.min(horizon,end)-Math.max(0,offset))/horizon*100}
+  const timeline={offset:Math.max(0,Math.min(100,offset/horizon*100)),length:range?.start?Math.max(0,Math.min(horizon,end)-Math.max(0,offset))/horizon*100:0}
   return {type:'item',id:`record:${record.id}`,recordId:record.id,title:text(record.title,500),subtitle,color:sourceColor(record,collections),kind:record.kind,source:record.source,collectionId:record.collectionId,completed:record.completed===true,depth:0,dateLabel,...rowPresentation(record,context,range,sourceTitle),...(dateKey?{dateKey}:{}),
     ...(typeof record.start==='string'?{start:record.start}:{}),...(typeof record.end==='string'?{end:record.end}:{}),...(typeof record.due==='string'?{due:record.due}:{}),...(record.allDay?{allDay:true}:{}),...(status?{statusId:status.id,statusLabel:status.title}:{}),...(range?.start?{rangeStartDay:range.start,rangeEndDay:range.end||range.start}:{}),...(['timeline','overview'].includes(context.config.page)?{timeline}:{}),...extras}
+}
+function nativeBoardStatuses(context) {
+  const {workspace,config} = context
+  const custom = statusMappingSpace(workspace,config.scopeId)?.statusMapping || workspace.planner?.statusMapping
+  return context.desktop && (context.boardMode === 'native' || context.boardMode !== 'unified' && !custom)
+}
+// Count and group record references first. Only published rows need localized labels and geometry.
+function rowRef(record,context,extras={}) {
+  return {record,context,recordId:record.id,depth:0,...extras}
+}
+function displayRow({record,context,recordId,prefix,...extras}) {
+  const item=row(record,context,extras)
+  if (prefix) {
+    item.subtitle=prefix+' · '+item.subtitle
+    item.secondaryLabel=[prefix,item.secondaryLabel].filter(Boolean).join(' · ')
+  }
+  return item
+}
+function boardStatusGroups(context, roots) {
+  const {config, collections, settings, workspace} = context
+  const isDesktop = Boolean(context.desktop)
+  const native = nativeBoardStatuses(context)
+  const columns = native ? boardColumns(roots,collections,{mode:'source'})
+    : mappedBoardColumns(roots,collections,settings.statusMapping).filter(column=>!config.statusIds.length||config.statusIds.includes(column.id))
+  const arrangements = workspace.planner?.arrangements?.[config.scopeId]?.boardCards || {}
+  return columns.map(column=>{
+    const records = isDesktop && config.sort !== 'title'
+      ? orderBoardRecords(column.records,arrangements[boardOrderKey(native?'source':'mapped','',column.id)] || [])
+      : column.records
+    return {id:'status:'+column.id,title:column.title,color:column.color,records:records.map(record=>rowRef(record,context))}
+  })
 }
 function groups(context) {
   const {config,records,settings,collections,date,rangeMap}=context
@@ -232,11 +283,11 @@ function groups(context) {
   if(config.page==='board'){
     const stacks=config.groupLinkedTasks?boardTaskStacks(records,context.relations):{parentByTask:{},byCard:{}}
     const roots=records.filter(record=>!Object.hasOwn(stacks.parentByTask,record.id))
-    const columns=config.groupBy==='status'?mappedBoardColumns(roots,collections,settings.statusMapping).filter(column=>!config.statusIds.length||config.statusIds.includes(column.id)).map(column=>({id:`status:${column.id}`,title:column.title,color:column.color,records:column.records.map(record=>row(record,context))})):groups({...context,records:roots,config:{...config,page:'list'}})
+    const columns=config.groupBy==='status'?boardStatusGroups(context,roots):groups({...context,records:roots,config:{...config,page:'list'}})
     const expanded=columns.map(column=>({...column,records:column.records.flatMap(parent=>[
-      parent,...['incoming','outgoing'].flatMap(direction=>(stacks.byCard[parent.recordId]?.[direction]||[]).map(child=>{
-        const childRow=row(child,context),label=direction==='incoming'?'Prerequisite':'Follow-up'
-        return {...childRow,depth:(parent.depth||0)+1,parentId:parent.recordId,direction,subtitle:`${label} · ${childRow.subtitle}`,secondaryLabel:[label,childRow.secondaryLabel].filter(Boolean).join(' · ')}
+      parent,...['subtasks','incoming','outgoing'].flatMap(kind=>(stacks.byCard[parent.recordId]?.[kind]||[]).map(child=>{
+        const prefix=kind==='subtasks'?'Subtask':kind==='incoming'?'Prerequisite':'Follow-up'
+        return {...rowRef(child,context,{depth:(parent.depth||0)+1,parentId:parent.recordId,...(kind==='subtasks'?{}:{direction:kind})}),prefix}
       }))])}))
     for(let index=0;index<expanded.length;index++)if(expanded[index].depth!==undefined){
       let count=expanded[index].records.length
@@ -246,14 +297,26 @@ function groups(context) {
     return expanded
   }
   if(config.groupBy==='planner'){
+    const arrangement=isWorkTimeline(config.page) ? context.workspace.planner?.arrangements?.[config.scopeId]||{} : {}
+    const sourceGroups=orderTimelineGroups(timelineGroups(records,grouping),arrangement.timelineGroups)
+    const hierarchy=timelineSubtasks(sourceGroups,isWorkTimeline(config.page)?context.relations:[],arrangement.timelineRows)
     const result=[],visit=group=>{
-      result.push({id:group.id,title:group.name,color:group.color,depth:group.depth,sectionCount:group.count,records:group.records.map(record=>row(record,context,{depth:group.depth+1}))})
+      const roots=group.records.filter(record=>!hierarchy.parentByTask.has(record.id))
+      const sorted=config.sort==='title'||!isWorkTimeline(config.page)?roots:orderTimelineRecords(roots,context.relations,arrangement.timelineRows)
+      const children=sorted.flatMap(record=>[
+        rowRef(record,context,{depth:group.depth+1}),
+        ...(hierarchy.childrenByCard.get(record.id)||[]).map(child=>rowRef(child,context,{depth:group.depth+2,parentId:record.id}))
+      ])
+      result.push({id:group.id,title:group.name,color:group.color,depth:group.depth,sectionCount:group.count,records:children})
       for(const child of group.children)visit(child)
     }
-    for(const group of orderTimelineGroups(timelineGroups(records,grouping)))visit(group)
+    for(const group of groupTimelineSubtaskRows(sourceGroups,hierarchy))visit(group)
     const events=records.filter(record=>record.kind==='event')
-    if(events.length)result.push({id:'events',title:'Calendar events',records:events.map(record=>row(record,context))})
+    if(events.length)result.push({id:'events',title:'Calendar events',records:events.map(record=>rowRef(record,context))})
     return result
+  }
+  if(config.page==='list' && config.groupBy==='date') {
+    return listDueGroups(records,date).map(group=>({...group,records:group.records.map(record=>rowRef(record,context))}))
   }
   const result=new Map()
   for(const record of records){
@@ -267,9 +330,14 @@ function groups(context) {
     else if(config.groupBy==='status'){const status=unifiedStatus(record,settings.statusMapping);key=status?.id||'events';title=status?.title||'Calendar events'}
     else if(config.groupBy==='project'){const project=projectFor(record);key=project?`project:${project.id}`:'ungrouped';title=project?.name||'Ungrouped'}
     if(!result.has(key))result.set(key,{id:String(key),title:text(title),records:[]})
-    result.get(key).records.push(row(record,context))
+    result.get(key).records.push(rowRef(record,context))
   }
-  return [...result.values()]
+  const grouped=[...result.values()]
+  if(!isWorkTimeline(config.page))return grouped
+  const hierarchy=timelineSubtasks([{records,children:[]}],context.relations,context.workspace.planner?.arrangements?.[config.scopeId]?.timelineRows)
+  const rowsById=new Map(grouped.flatMap(group=>group.records.map(item=>[item.recordId,item])))
+  return grouped.map(group=>({...group,records:group.records.filter(item=>!hierarchy.parentByTask.has(item.recordId))
+    .flatMap(item=>[item,...(hierarchy.childrenByCard.get(item.recordId)||[]).map(child=>({...rowsById.get(child.id),depth:item.depth+1,parentId:item.recordId}))])})).filter(group=>group.records.length)
 }
 function monthGridDays(today) {
   const first=`${today.slice(0,7)}-01`,weekday=new Date(`${first}T12:00:00Z`).getUTCDay(),start=dayAdd(first,-((weekday+6)%7))
@@ -342,14 +410,68 @@ function widgetDependencies(context, bounded) {
   const counts = [...visible.values()].filter(row => row.prerequisites || row.dependents).sort((a, b) => compare(a.recordId, b.recordId))
   if (!counts.length) return undefined
   edges.sort((a, b) => compare(a.prerequisiteId, b.prerequisiteId) || compare(a.dependentId, b.dependentId))
-  return {edges: edges.slice(0, 60), counts}
+  const limit=context.desktop?Math.max(60,visible.size*4):60
+  return {edges: edges.slice(0,limit), counts, ...(edges.length>limit?{truncated:true}:{})}
 }
 function fingerprint(value){const serialized=JSON.stringify(value);let hash=2166136261;for(let i=0;i<serialized.length;i++){hash^=serialized.charCodeAt(i);hash=Math.imul(hash,16777619)}return (hash>>>0).toString(16).padStart(8,'0')}
-function snapshot(index,input,options,date) {
+// Share the preview allowance so a busy stack or date cannot exhaust it alone.
+function groupPreviewSizes(groups, limit, maxDepth) {
+  const sizes = groups.map(()=>0)
+  for (let depth=0; depth<maxDepth && limit>0; depth++) {
+    let contributed = false
+    for (let index=0; index<groups.length && limit>0; index++) {
+      if (groups[index].visible.length <= depth) continue
+      sizes[index]++
+      limit--
+      contributed = true
+    }
+    if (!contributed) break
+  }
+  return sizes
+}
+
+function decorateFloatingRows(view,context,bounded) {
+  const byId = new Map(bounded.map(record=>[record.id,record]))
+  const sessions = new Map()
+  const calendar = new Map(context.records.filter(record=>record.kind==='event').map(event=>[event.id,event]))
+  const addSession = (id, session) => {
+    if (!byId.has(id) || !session.start || !session.end || !(Date.parse(session.end)>Date.parse(session.start))) return
+    const first=context.date.day(session.start), last=context.date.day(new Date(Date.parse(session.end)-1).toISOString())
+    if (first>=view.timelineAxis.end || last<view.timelineAxis.start) return
+    const values=sessions.get(id) || []
+    if (values.length<60) values.push(session)
+    else view.truncated=true
+    sessions.set(id,values)
+  }
+  if (view.timelineAxis) {
+    for (const plan of list(context.workspace.plans)) addSession(plan.recordId,{start:plan.start,end:plan.end,title:'Planned time'})
+    for (const link of context.relations) {
+      if (link.type!=='scheduled_during') continue
+      const event=calendar.get(link.toId) || calendar.get(link.fromId)
+      if (event) addSession(event.id===link.toId?link.fromId:link.toId,{start:event.start,end:event.end,title:text(event.title),recordId:event.id})
+    }
+  }
+  const nativeBoard = view.page === 'board' && nativeBoardStatuses(context)
+  for (const item of view.rows) {
+    const record = byId.get(item.recordId)
+    if (!record || record.kind==='event') continue
+    item.nativeStatusLabel=timelineStatus(record,context.collections)
+    const mapped=unifiedStatus(record,context.settings.statusMapping)
+    if (mapped?.color && !nativeBoard) item.statusColor=mapped.color
+    if (nativeBoard) {item.statusLabel=item.nativeStatusLabel;delete item.statusId}
+    if (sessions.has(record.id)) item.sessions=sessions.get(record.id)
+  }
+}
+
+function snapshot(index,input,options,date,desktop=false) {
   const config=normalizeWidgetConfig(input),context=contextFor(index,config,options,date)
-  const base={version:1,widgetId:config?.widgetId??input?.widgetId,accountKey:config?.accountKey??'',generation:config?.generation??0,page:config?.page??'overview',scopeId:config?.scopeId??'all',title:config?.title||'NextGlance',state:context.ok?context.records.length?'ready':'empty':'unavailable',generatedAt:date.instant,rows:[],totalCount:context.records.length,truncated:false}
+  const base={version:1,sourceScopeVersion:1,timeZone:date.timeZone,widgetId:config?.widgetId??input?.widgetId,accountKey:config?.accountKey??'',generation:config?.generation??0,page:config?.page??'overview',scopeId:config?.scopeId??'all',title:config?.title||'NextGlance',state:context.ok?context.records.length?'ready':'empty':'unavailable',generatedAt:date.instant,rows:[],totalCount:context.records.length,truncated:false}
   if(!context.ok)base.message=context.message
   else {
+    context.desktop=desktop
+    context.boardMode=input.boardMode
+    const rowLimit=desktop?400:25
+    const headingLimit=desktop?100:50
     const kindTitles={event:'Calendar events',task:'Tasks',card:'Deck cards'}
     base.contextLabel=[context.scopeTitle,config.kinds.map(kind=>kindTitles[kind]).join(' + ')].filter(Boolean).join(' · ')
     if(config.page==='overview')base.overview={bookings:context.records.filter(record=>record.kind==='event').length,work:context.records.filter(record=>record.kind!=='event').length}
@@ -365,35 +487,61 @@ function snapshot(index,input,options,date) {
     }):context.records
     if(config.page==='overview'){
       const top=chartRecords.filter(isRange),bottom=chartRecords.filter(record=>record.kind==='event'&&!isAllDay(record))
-      selectedIds=new Set(top.slice(0,12).map(record=>record.id))
-      for(const record of [...bottom,...top]){if(selectedIds.size>=25)break;selectedIds.add(record.id)}
-    }else if(calendarChart)selectedIds=new Set(chartRecords.slice(0,25).map(record=>record.id))
-    let remaining=25
+      selectedIds=new Set(top.slice(0,Math.floor(rowLimit/2)).map(record=>record.id))
+      for(const record of [...bottom,...top]){if(selectedIds.size>=rowLimit)break;selectedIds.add(record.id)}
+    }else if(calendarChart)selectedIds=new Set(chartRecords.slice(0,rowLimit).map(record=>record.id))
+    else if(desktop && config.page==='timeline') {
+      selectedIds=new Set(chartRecords.filter(record=>record.kind==='event').slice(0,Math.floor(rowLimit/4)).map(record=>record.id))
+      for(const record of chartRecords){if(selectedIds.size>=rowLimit)break;if(record.kind!=='event')selectedIds.add(record.id)}
+    }
+    let remaining=rowLimit
     const meaningfulHeadings=new Set()
-    const projected=groups(context).map(group=>({...group,visible:group.records.filter(record=>!selectedIds||selectedIds.has(record.recordId))}))
+    const listPage=config.page==='list'
+    const folded=new Set(config.collapsedListGroups)
+    let foldedDepth, foldedCount=0
+    const projected=[]
+    for (const group of groups(context)) {
+      if (foldedDepth!==undefined && group.depth>foldedDepth) { foldedCount+=group.records.length; continue }
+      foldedDepth=undefined
+      const collapsed=Boolean(group.title && folded.has(`heading:${group.id}`))
+      if(collapsed) {foldedDepth=group.depth;foldedCount+=group.records.length}
+      const visible=collapsed?[]:selectedIds?group.records.filter(record=>selectedIds.has(record.recordId)):group.records
+      projected.push({...group,visible,collapsed})
+    }
+    const sectionLimits=listPage || desktop && config.page==='board'
+      ?groupPreviewSizes(projected.slice(0,headingLimit),rowLimit,listPage?rowLimit:40):null
     for(let index=0;index<projected.length;index++){
       const group=projected[index]
+      if(sectionLimits && index>=sectionLimits.length) break
       const count=group.sectionCount??group.records.length
       let descendants=false
       if(group.depth!==undefined)for(let next=index+1;next<projected.length&&projected[next].depth>group.depth;next++)if(projected[next].visible.length){descendants=true;break}
       if(remaining&&(group.visible.length||descendants))meaningfulHeadings.add(`heading:${group.id}`)
-      if(group.title&&(config.page==='board'&&config.groupBy==='status'||remaining&&(group.visible.length||descendants)))base.rows.push({type:'heading',id:`heading:${group.id}`,title:group.title,subtitle:String(count),sectionCount:count,...(group.depth!==undefined?{depth:group.depth}:{}),...(group.color?{color:group.color}:{})})
-      const added=group.visible.slice(0,remaining);base.rows.push(...added);remaining-=added.length
+      const keepHeading=listPage && count>0 || config.page==='board' && config.groupBy==='status'
+      if(group.title && (keepHeading || remaining && (group.visible.length || descendants))) {
+        base.rows.push({type:'heading',id:`heading:${group.id}`,title:group.title,subtitle:String(count),sectionCount:count,
+          ...(group.collapsed?{collapsed:true}:{}),...(group.depth!==undefined?{depth:group.depth}:{}),...(group.color?{color:group.color}:{})})
+      }
+      const added=group.visible.slice(0,sectionLimits?.[index]??remaining);base.rows.push(...added.map(displayRow));remaining-=added.length
     }
-    const headings=base.rows.filter(value=>value.type==='heading'),headingIds=new Set([...headings.filter(value=>meaningfulHeadings.has(value.id)),...headings.filter(value=>!meaningfulHeadings.has(value.id))].slice(0,50).map(value=>value.id))
+    const headings=base.rows.filter(value=>value.type==='heading'),headingIds=new Set([...headings.filter(value=>meaningfulHeadings.has(value.id)),...headings.filter(value=>!meaningfulHeadings.has(value.id))].slice(0,headingLimit).map(value=>value.id))
     base.rows=base.rows.filter(value=>value.type!=='heading'||headingIds.has(value.id))
-    base.truncated=base.totalCount>base.rows.filter(value=>value.type==='item').length||headings.length>50
+    base.truncated=base.totalCount-foldedCount>base.rows.filter(value=>value.type==='item').length||headings.length>headingLimit||Boolean(sectionLimits&&sectionLimits.length<projected.length)
     const boundedIds=new Set(base.rows.filter(value=>value.type==='item').map(value=>value.recordId))
     const bounded=context.records.filter(record=>boundedIds.has(record.id))
     if(config.page==='overview')base.overviewRangeIds=bounded.filter(isRange).map(record=>record.id)
     if(isWorkTimeline(config.page)){
       const dependencies=widgetDependencies(context,bounded)
-      if(dependencies)base.dependencies=dependencies
+      if(dependencies) {
+        base.dependencies=dependencies
+        if(dependencies.truncated)base.truncated=true
+      }
     }
+    if(desktop)decorateFloatingRows(base,context,bounded)
     if(config.page==='overview'||config.page==='calendar'&&['day','week'].includes(config.calendarLayout)){
       base.calendarGrid=widgetCalendarGrid(bounded,list(context.workspace.plans),{today:date.today,timeZone:date.timeZone,locale:date.locale,mode:config.calendarLayout==='day'?'day':'week',collections:context.collections})
-      if(base.calendarGrid.timed.length>175||base.calendarGrid.allDay.length>25)base.truncated=true
-      base.calendarGrid.timed=base.calendarGrid.timed.slice(0,175);base.calendarGrid.allDay=base.calendarGrid.allDay.slice(0,25)
+      if(base.calendarGrid.timed.length>rowLimit*7||base.calendarGrid.allDay.length>rowLimit)base.truncated=true
+      base.calendarGrid.timed=base.calendarGrid.timed.slice(0,rowLimit*7);base.calendarGrid.allDay=base.calendarGrid.allDay.slice(0,rowLimit)
     }
     if(config.page==='calendar'&&config.calendarLayout==='month')base.month=month(context)
     if(!base.totalCount)base.message='No items match this widget’s filters.'
@@ -411,7 +559,12 @@ function snapshot(index,input,options,date) {
 }
 export function projectWidget(state,config,options={}){return snapshot(indexState(state),config,options,dates(options))}
 /** Index the common source generation once; every config retains independent filters. */
-export function projectWidgets(state,configs,options={}){const index=indexState(state),date=dates(options);return list(configs).map(config=>snapshot(index,config,options,date))}
+export function projectWidgets(state,configs,options={}){const index=indexState(state,list(configs).length>1),date=dates(options);return list(configs).map(config=>snapshot(index,config,options,date))}
+export function projectWidgetPublication(state,configs,options={}) {
+  const index=indexState(state,list(configs).length>1),date=dates(options)
+  return {catalog:catalogFor(index,state,options),snapshots:list(configs).map(config=>snapshot(index,config,options,date))}
+}
+export function projectFloatingWindows(state,configs,options={}){const index=indexState(state,list(configs).length>1),date=dates(options);return list(configs).map(config=>snapshot(index,config,options,date,true))}
 
 /** Re-derive current scope. A historical launcher snapshot is never action authority. */
 export function validateWidgetIntent(intent,input,state,options={}) {

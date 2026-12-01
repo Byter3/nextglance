@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises'
 import path from 'node:path'
 import {normalizeCalendarHistoryDays} from '@nextspace/core/history.mjs'
+import {davProjectionWindow} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
 
 export async function readCalendarHistory(directory,{read=readFile}={}) {
   if(!directory)return null
@@ -13,11 +14,19 @@ export async function saveCalendarHistory(directory,days,{writeJson}) {
   return days
 }
 
+/** A completed full read certifies the horizon used for that read. */
+export function calendarHistoryCovers(status, days, {from,to}) {
+  const stamp=Date.parse(status?.lastSyncedAt)
+  if(status?.state!=='connected'||status.permissionDenied||status.metadataStale||!Number.isFinite(stamp))return false
+  const horizon=davProjectionWindow(stamp,{calendarHistoryDays:days})
+  return horizon.from<=from&&horizon.to>=to
+}
+
 /** Serialize only publication/settings, not slow source reads or native edits. */
 export class SourceHistorySession {
-  constructor(days=null){this.days=normalizeCalendarHistoryDays(days);this.generation=0;this.queue=Promise.resolve();this.closed=false}
+  constructor(days=null){this.days=normalizeCalendarHistoryDays(days);this.generation=0;this.queue=Promise.resolve();this.closed=false;this.calendarHorizon=undefined}
   ticket(){const generation=this.generation;return {days:this.days,current:()=>!this.closed&&this.generation===generation}}
   publish(operation){const result=this.queue.then(operation);this.queue=result.catch(()=>{});return result}
-  set(days,persist){return this.publish(async()=>{if(this.closed)throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'});const value=await persist(days);this.days=value;this.generation++;return this.ticket()})}
+  set(days,persist){return this.publish(async()=>{if(this.closed)throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'});const value=await persist(days);this.days=value;this.generation++;this.calendarHorizon=undefined;return this.ticket()})}
   close(){this.closed=true;this.generation++}
 }

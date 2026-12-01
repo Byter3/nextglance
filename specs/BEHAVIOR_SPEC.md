@@ -6,6 +6,218 @@ Status: authoritative shared behavior baseline, established 2026-11-11 from the 
 
 The owner-selected product name is **NextGlance**, with that exact capitalization. Use it in visible application names, headings, window titles and current product documentation. This is a display-name change, not a storage/account/protocol migration. Existing `@nextspace/*` package names, native application IDs, credential namespaces, local account-profile location, `/Workspace/Nextspace/`, serialized `nextspace-*` format markers and historical artifact names remain technical identifiers until a separately specified migration. Never silently create a new account profile or cloud metadata directory because the display name changed. Do not bump product/schema/protocol versions or publish as part of naming.
 
+### EDIT-29. Resize Calendar items on Windows
+
+On the Windows planner Calendar, dragging the beginning or end of an editable interval changes that boundary and keeps the opposite boundary fixed. The body still moves the whole item. Day and Week use top and bottom edges for timed blocks and left and right edges for all-day ranges. Month uses date-sized steps and preserves the local time of a timed boundary. Overview's embedded Calendar follows the same rules. Offer handles only on the actual visible endpoints, for native events, ranged tasks and Deck cards, and editable planned sessions. A deadline or single-date marker retains its point semantics. Snap timed changes to 15-minute steps, keep a positive timed booking duration, preserve exclusive all-day event ends and inclusive work deadlines, and reject crossed bounds. Preview before release. Escape, cancellation, an invalid drop and a gesture with no snapped change leave the saved dates intact. Reuse the current Calendar permission, conditional version, conflict and save paths. Existing date editors remain available.
+
+### VIEW-26. Item inspector tab icons
+
+The shared item inspector shows a distinct themed icon beside each available Details, Schedule, Links, Attachments and Comments label. Retain the tab names, availability, accessible names, keyboard navigation, focus indication and selected state. All tabs remain reachable on narrow displays.
+
+### RELEASE-56. Calendar resizing and inspector icons
+
+Package Windows 0.6.56 (file version 0.6.56.58), Android 0.6.56 (versionCode 58) and the Nextcloud app 0.6.56. Publish reviewed source, release notes covering changes since 0.6.42, and all three verified packages to the existing GitHub repository. Preserve prior builds, signing identities and the stable Windows portable.
+
+### SYNC-35. Incremental Android source refresh
+
+When a saved, account-scoped collection and its display coverage are current, Refresh verifies access and changes without reading unchanged event bodies from disk or the network or rewriting their rows. An ordinary changed event requires only its changed document and affected rows. Track the visible dates and recurrence coverage separately from the server bookmark. Checkpoint publication includes the complete verified changes and deletions represented by that bookmark. Unfinished work stays resumable and cannot certify missing data. Losing one collection's access removes its readable data and its bookmark while preserving independently certified collections. Loss of account authorization still fences the account. Preserve the existing Files connection fallback, local edit queue, saved view, manual refresh and six-hour periodic policy.
+
+An eligible edit can be accepted locally while history or independent sources refresh. Record time to local visibility, server confirmation, and verified source completion separately. A widget may retain its last valid display for its exact account, configuration and access while fresh results are prepared. Count unchanged reads and writes in verification. The physical-device acceptance target is five consecutive unchanged manual refreshes under ten seconds each on the comparison network. A target is not a measured result.
+
+### PERF-24. Bounded work for saves and view changes
+
+Web saves for one item remain ordered, return each caller's result and release settled queue state. Changing one floating List's fold updates that window. Shared widget projection retains each view's source, relationship and access rules, stable order and exact group counts. On Calendar drag the pointer feedback follows movement while the layout changes only for a new snapped placement or affected content. Retain the existing version and permission checks at drop.
+
+### RELEASE-55. Incremental refresh and widget crash correction
+
+Package the affected clients locally at 0.6.55/build57 after targeted checks and source freeze. Preserve prior packages and identities and update the stable Windows portable.
+
+### VIEW-25. Collapsible List dates and Timeline children
+
+The List page on all three clients offers due-date grouping and a flat list. Initially group by date, using the task or Deck card deadline and the event start, in the viewer’s local calendar. A date-only value stays on its stated day. Collect earlier dates under Earlier, today under Today, future dates under individual days in chronological order and items without the applicable date under Not scheduled. Keep the existing scope, source, search, completion and attention filters and relative order within a group. Group headings show the full filtered count and can be collapsed independently. Collapsed records must not consume the visible row allowance. Floating and Android widget Lists use the same date meaning when grouped by date and allow their group headings to expand or collapse.
+
+On Windows floating and Android widget work Timelines, a parent card with visible explicit subtasks has an expand/collapse control. Folding it hides only its children. Keep independent dependencies and non-child rows visible. Show the directed dependency when both endpoints are visible, including an endpoint without a date; anchor an undated connection at the row edge without drawing a false work bar. Do not draw a line to a folded or filtered row. Retain the existing accessible relationship details. Keep collapse choices local to their account and presentation so one widget, window or Space cannot fold another.
+
+### WIDGET-13. Calendar layout selection
+
+Android’s Calendar widget settings offer agenda, day, week and month. Render the selected chart on regular phone and tablet widgets, including when a launcher supplies only ordinary size bounds or an event has a long name. On a constrained surface keep the chosen calendar structure whenever possible and offer access to the named items. Keep an explicit itinerary or compact-view choice available. Retain source filters, event taps and readable multiday titles.
+
+### DESKTOP-03. Item windows
+
+Windows provides a pop-out action for every selectable task, Deck card, event, note and Collective page. The window identifies the selected item, shows its current details and, for cards, its explicit subtasks. It can open the item in the main planner through normal access and draft guards. Reopening the same item focuses its existing window. Track open item windows and geometry privately per account, outside the named floating-view library. Restore the open set on the next launch; explicitly closing an item window removes it from that set. An account switch, denied access or missing item cannot expose saved private contents. Opening a pop-out uses the active workspace without initiating a second sync. This feature is specific to Windows.
+
+### RELEASE-54. Lists, widgets and item windows
+
+After focused checks and source freeze, package Windows 0.6.54 (file version 0.6.54.56), Android 0.6.54 (versionCode 56) and the Nextcloud app 0.6.54. Preserve prior packages, installation identities and the stable Windows shortcut.
+
+### SYNC-34. Android refresh continuity
+
+On a direct connection a manual refresh requests all five source families. It joins any compatible work already underway. Across a background/foreground handoff, retain verified completed work and continue the unfinished families for that account. Reuse a collection's last certified DAV checkpoint with the matching private records. A visible-date read or an interrupted refresh cannot replace a complete collection with a partial one. A newer edit, access denial, account change or inconsistent archive invalidates the affected data. A failed or partial read stays eligible for retry. Record safe counts, triggers, durations and reasons for checkpoint recovery. Source freshness represents completed verified work. Preserve offline browsing and queued writes throughout.
+
+Before starting a manual direct refresh, save a private version-1 intent scoped to the current account and its normalized history setting, listing the unfinished source families. Remove a family after its successful result is durable. Restore unfinished work on re-entry after checking current access and network policy. A process exit between a source commit and updating the intent may repeat that source's idempotent read. Discard an intent for a different account or incompatible history setting.
+
+For diagnostics, distinguish a manual refresh, periodic work and lifecycle continuation. Distinguish an absent or rejected checkpoint, fresh membership with matching revisions, and a successfully reused checkpoint. Use bounded enumerations and counts. Keep collection identifiers, URLs and event content out of the report.
+
+### WIDGET-12. Android widget continuity and work Timeline
+
+Editing a widget projects its new configuration from usable account-local data without waiting for a network refresh. A presentation-only change can reuse a verified compatible snapshot. Changes to account, sources, Space or filters must render only a matching projection. A transient refresh cannot replace a valid current snapshot with an empty result from a partial read. Render a readable event name for every displayed multiday booking, falling back to named rows when chart geometry cannot accommodate it.
+
+Timeline includes eligible undated work by default and offers a per-widget hide-unscheduled choice. Keep the existing date horizon for scheduled work. Show undated work as named rows without artificial bars. Apply explicit subtask hierarchy, saved row and group order, and the same dependency direction as in the main Timeline. A prerequisite draws a connection to its dependent when both are shown. Parent assignment alone produces an indent and never a dependency arrow. A filtered parent leaves its eligible child in the ordinary row order. Source, Space, account and snapshot-size restrictions continue to apply.
+
+The private source index may include its acknowledged-edit watermark. When verified records and that watermark are available, a widget may apply later acknowledged edits and the pending overlay using the existing recovery rules. If the necessary watermark is absent, use the validated archive for that projection.
+
+### DESKTOP-02. Configurable Windows floating planner views
+
+A saved floating window can be edited in place. Keep its identity, position, size, pin and open state across configuration changes. Store display and creation choices locally with that window. Use the Android widget choices for Space, included kinds, all or selected sources (including an explicitly empty selection), unified statuses, tags, assignment, unassigned work, completion, search, date range, grouping, ordering, unscheduled work, linked tasks, calendar layout, density, theme, transparency and creation destinations. Preserve any previously saved selection that is temporarily unavailable. Labels use Space and group terminology. Validate item and creation actions against the current configuration, account and access before navigating the main app.
+
+New and previously saved Windows Calendar windows without an explicit kind selection include events, tasks and Deck cards. Use the planner's scheduled work, work ranges, due points, plans and all-day semantics. Respect an explicit narrower selection. Support agenda, day, week and month. Timeline shows work rows with the saved order and explicit subtask hierarchy, calendar events in their own band, correctly placed dates, due marks, linked bookings and directed dependencies. Undated work has no manufactured bar. In the Board's status grouping the default follows the main Board for the selected Space: use its effective customized unified mapping when configured, otherwise use native Deck stacks and task statuses. The window can also choose unified or native status explicitly. Only actually unmapped records in unified mode receive the Unmapped label. Board columns retain their own item budget and total count so a full earlier column cannot make later columns appear empty. Keep larger desktop projections bounded and indicate omitted work. Android launcher budgets and defaults continue to apply on Android.
+
+With transparency enabled on supported Windows desktops, the background uses a translucent native acrylic backdrop. Keep text, controls and status accents legible over the desktop, with an opaque high-contrast or unsupported-system fallback. Opening, configuring and rendering a floating window use the existing desktop data and never start a second source refresh.
+
+### RELEASE-53. Windows floating planner views
+
+Package Windows 0.6.53 (file version 0.6.53.55) for DESKTOP-02 after focused checks and source freeze. Refresh the stable portable executable and retain earlier versions. Android and the installed Nextcloud app keep their current packages.
+
+### DESKTOP-01. Windows notification area and floating windows
+
+On Windows, closing the main window keeps NextGlance available in the notification area. The tray opens or focuses the main window, lists saved floating windows for the active account and provides an explicit Quit action. The hamburger menu offers Floating windows for creating and managing named windows for a Page and a Space (including My overview). Use the existing five planner page choices. Store the window identity, title, page, scope, normal bounds and open state locally per account. Closing a floating window keeps its definition available to reopen. On the next app launch, restore previously open windows inside the available display area. Removing a saved window removes its local definition. Floating windows use the current workspace and theme, share the desktop client's existing sync, and stay isolated from other accounts. An item opens in its configured page in the main window subject to normal draft and access checks.
+
+New floating windows are compact, resizable and initially pinned above ordinary windows, following the WorkingHours overlay interaction. A visible pin control toggles this per window and remembers the choice locally. Opening an existing window focuses the same instance.
+
+### RELEASE-52. Android sync and widgets, Windows tray and floating windows
+
+Package the affected Windows and Android clients at 0.6.52/build54 after fast verification and source freeze. Windows file version is 0.6.52.54. Preserve existing identities and versioned packages and update the stable Windows executable. The installed Nextcloud client continues at 0.6.51.
+
+### PRESENT-27. Pending uploads on the cloud button
+
+The cloud button displays the active account's count of locally queued native edits followed by an exclamation mark whenever there are outstanding entries. Count each queued entry once, including entries being sent or awaiting review. A source refresh, a local draft or a planner freshness indicator alone does not add to the count. Remove the badge when the last entry clears. Opening the cloud button shows the saved-on-device message, the individual entries and their existing review, retry and discard controls. Preserve the current sync status, access and recovery notices and announce the count in the button's accessible name. The workspace canvas gives its full height to the view without a persistent pending-edit row.
+
+### RELEASE-51. Android startup edit readiness and the pending upload indicator
+
+Package the shared interface for Android, Windows and Nextcloud at 0.6.51 after focused verification and source freeze. Android uses versionCode 53 and the Windows file version is 0.6.51.53. Preserve existing applications, signing and account identities and previous local packages.
+
+### SYNC-33. Editing a saved item during Calendar startup
+
+An eligible saved task, Deck card or ordinary non-inviting event can enter the Android durable edit queue during a history refresh once the app has validated the selected record's private edit basis, its destination's write access and the account-bound edit overlay and queue. Existing account, revision, conflict, revocation and operation-specific checks still apply. A visible preview alone cannot authorize an edit. A refresh of unrelated items may continue while the selected item is being edited. Device storage may reuse independently verified same-account DAV bodies after a fresh membership and exact revision check when a complete checkpoint is unavailable. An incomplete or cancelled scan cannot certify an entire collection.
+
+### VIEW-24. Unscheduled rows on both work timelines
+
+My overview and every named Space apply the same **Hide unscheduled items in timeline** control on the Timeline page and the upper work timeline of the Overview page. Unchecked is the default and shows matching undated tasks and cards in their ordinary group and saved order. Checked hides those rows from the work timeline. The tray continues to list the eligible unscheduled items in either state. Its open state and width are independent of the checkbox. Date-only windows must not discard eligible undated work before this choice is applied. Existing Space membership, search, assignment and completion filters still apply. An undated row has no invented bar or date, and doesn't create a booking in the calendar.
+
+Keep the existing page-, account- and scope-local presentation preferences. Preserve explicit Timeline choices. Older Overview tray geometry saved before Overview offered a checkbox does not count as a choice to hide rows. This supersedes the earlier rule that Overview always omits unscheduled work from its upper timeline. The widget layouts use their existing date rules.
+
+### SYNC-32. Reusing restored Calendar data and reporting local storage failures
+
+An accepted account-bound archive and compatible DAV collection checkpoint may supply existing projections across restart. A preliminary visible-date read cannot replace the evidence for a broader verified collection. Reuse accepted projected members when their server revision, read scope, access and projection settings still match; an unchanged refresh should avoid reprocessing unrelated cached bodies and rewriting the full source archive. Reconcile changed, deleted and revoked members, or recover affected collections when verification fails. Persist successful refresh metadata and newly verified checkpoints even when item contents are unchanged. A partial read cannot certify a complete collection.
+
+The source storage banner reflects a current, actionable local failure. A successful retry of the affected storage operation clears that failure. Keep actual unreadable or unwritable storage and access restrictions visible. Diagnostics distinguish cached reuse, body downloads, local processing and storage outcomes without recording item contents or account identifiers.
+
+### RELEASE-50. Timeline and Calendar sync corrections
+
+Package Android, Windows and Nextcloud 0.6.50 after focused verification and source freeze. Use Android versionCode 52 and Windows file version 0.6.50.52. Preserve accounts, signing and installation identities, existing versioned packages and the stable Windows executable target.
+
+### RELEASE-49. Deck comments on all three clients
+
+Package Windows, Android and the Nextcloud app at 0.6.49 after focused verification and source freeze. Use Android versionCode 51 and Windows file version 0.6.49.51. Preserve installed identities, the Android signing key and prior versioned packages, and refresh the stable Windows executable.
+
+### VIEW-23. Deck card comments
+
+Windows, Android and the installed Web client show a Comments tab on a Deck card after Attachments. Opening the tab reads the selected card's native Deck discussion using the current account's read access, including on read-only boards. Fetch only on demand, in pages of 20 in server order. Offer older comments when another page may exist and a refresh of the current discussion. Present authors, local timestamps, plain-text messages with line breaks, and the quoted parent when Deck supplies a reply. Deduplicate by comment identity when pages overlap.
+
+Keep the discussion in the current inspector's memory. Clear it on a card or account change or a loss of access. Late responses must never appear under another card or account. Distinguish a successful empty discussion from offline, unavailable and failed reads, and allow retry. Preserve drafts in other tabs. Comments use the native Deck OCS list endpoint and do not enter planner metadata, background sync, persistent caches or diagnostics.
+
+### WIDGET-11. Android widget sources, titles and chart controls
+
+The widget's Page selects Overview, Calendar, Timeline, Board or List. Space sets its scope. Use one Sources control with an explicit all-in-Space choice and individual calendars, task lists and Deck boards. Applying individual choices commits selected mode and the chosen collection IDs together. Choosing All clears the saved IDs. An older configuration containing both all mode and specific IDs honors those specific IDs. A selected empty or unavailable list never widens to All. Changing Space or reconfiguring one widget must not widen its selection or alter another widget. Apply the selection to every layout, including grouped tasks, chart marks, month itineraries, derived dates from linked bookings, counts and item tap eligibility. Replace previously rendered snapshots that could display excluded data using the local cache. Keep the existing ordinary planner navigation on opening an item.
+
+New private snapshots carry `sourceScopeVersion: 1` and the projection's `timeZone`. The renderer uses these to recognize verified source filtering and interpret date axes locally. A change in app version can reproject earlier snapshots from saved data.
+
+Setup uses Page, Space and Sources and omits a Projects selector. Existing optional group filters may be identified and cleared explicitly. Keep existing group and saved task organization identifiers compatible. The settings screen, dialogs, field labels and actions follow the app's light/dark mode (app preference, then account preference, then Android system) and the current account's validated palette. The private widget catalog may carry that effective mode plus opaque RGB accent and light/dark palette tokens. Limit that information to colors and mode. Use the app fallback colors for missing tokens. Each widget retains its own appearance preferences.
+
+Calendar, Timeline and Overview provide a readable title for each displayed item, including on compact widgets, dense days and at larger system text sizes. When a chart cannot fit useful labels, default to scrollable named rows; allow choosing the chart and returning to the named rows. Preserve each item's exact open action. Month keeps its selected-day itinerary. Keep existing snapshot limits and an explicit route to further results. Provide accessible tap controls to zoom applicable multi-day charts to a narrower time span and back using the current widget snapshot. Keep zoom state per widget. Draw a red current-time marker within today's visible hours on timed grids and at the local day fraction on continuous work date axes, within plot bounds. Use the device clock at draw time and allow an inexact, local-only quarter-hour redraw for active time charts. Existing scheduling and power limits apply.
+
+### RELEASE-48. Android widget corrections
+
+Package Android 0.6.48/versionCode50 after focused verification and source freeze, including the VIEW-22 dependency and subtask correction. Preserve signing, application and account identities, private widget configurations and prior packages.
+
+### VIEW-22 / EDIT-28. Subtasks, item inspection and native dependency confirmation
+
+A Tasks item may belong to one Deck card. This is planner organization, distinct from an incoming or outgoing scheduling dependency. Store an explicit assignment in the task's existing planner properties as `subtaskParentKey`, using the parent's canonical native Deck key. An explicit null records detachment. Project this as `subtask_of` from task to card for display. Allow assigning, changing and removing the parent through the guarded planner save. Preserve other item properties, source data, dependencies, dates and completion. Never infer a parent from an arbitrary dependency, title, or common tags.
+
+Converting a new checklist row creates a native task with this parent. Record the hierarchy intent in the card's existing properties document as `checklistSubtasks[receiptKey] = true` alongside its reservation. A completed, marked receipt publishes its task identity and parent together through that document. Only that marker or an explicit task parent assignment establishes hierarchy. Unmarked reservations from earlier clients finish under their original dependency contract. A completed unmarked receipt keeps its original meaning even when its matching dependency is still present. Reopening, retrying or reading cached data must never promote it. Users can explicitly assign such a task through Add subtask. Explicit parenting or detachment wins over receipt markers.
+
+A task may be a prerequisite or a follow-up for a card, including a card other than its parent. Incoming and outgoing dependencies operate independently of parent assignment: adding or removing one relationship affects only that relationship. A task with both appears in both applicable sections of Links. Creating a dependent task creates a prerequisite. Checklist conversion can offer a first-time match to an existing linked task. Choosing that match must make the resulting subtask assignment clear and preserve its dependency. Selecting new checklist rows does not select existing matches. Recheck the assignment when saving a first-time match. If it conflicts with an existing parent, an explicit detachment or an unresolved parent, leave the task for review in Links. Replaying a completed receipt preserves its saved outcome.
+
+Timeline and Overview display eligible subtasks directly beneath their visible parent with an indent and a collapse control. Filter and select the work first. Each task appears once and keeps its independent status and schedule. A visible child whose parent is outside the view keeps its ordinary row. Respect saved group, root and sibling order. Only dependencies draw scheduling arrows. The Board's optional grouped presentation gives explicit parenting precedence, retaining existing directional stacks for other linked tasks. When the Timeline work list is collapsed, show the mapped unified status color as a small accent on each task/card in the narrow rail and beside its plot label. Use the existing neutral unmapped appearance, provide the status name accessibly, and retain source and Calendar colors.
+
+The item inspector keeps its item identity, current work status, applicable tabs and footer actions visible while the selected tab content scrolls. Details contains item metadata, assignees, description and organization. Schedule contains dates, bookings and calendar actions. Links distinguishes Subtasks / Subtask of, Waits for, and Needed by, with the applicable existing editing actions. Attachments contains linked files and notes. Present tabs applicable to the item. Preserve drafts on tab changes. Navigating to a related item and back restores the original tab and scroll position. Retain existing edit, retry, delete, navigation and permission gates.
+
+Native Deck dependency saves use the server-confirmed directed pair. Resolve native Deck references across the current account's persisted identities and verified loaded cards, including cards already carrying their transient application ID after a prior read. A verified native prerequisite must resolve to the same application ID from either endpoint after editing or refreshing. Unavailable and ambiguous endpoints must not be guessed. Preserve the draft on an unconfirmed save.
+
+Windows and Android apply normal source refreshes to Overview and Timeline without a second change poll or Refresh Timeline button. Keep bounded Calendar reads, viewport anchors, drafts and selection. The installed Web client retains its scoped change check and manual refresh.
+
+### RELEASE-47. Timeline subtasks and item inspector
+
+Package the three clients shipping the shared interface at 0.6.47/build49 after focused verification and source freeze. Retain prior releases and identities and refresh the stable Windows executable.
+
+### SYNC-31. Closing Android after a checklist save and reopening a saved Space
+
+On eligible directly connected Android accounts, converting selected Deck checklist rows commits one account-bound local intent for the entire selection before announcing the local save. Each entry retains its card native identity, deterministic request identity, immutable draft and destination, and the intended dependency. Display pending entries immediately. A background worker must be able to recover the reservation, conditional task creates, and planner link publication after process exit without a second submission. Confirm the shared reservation before any native create. Reuse verified completed entries and check uncertain writes against the original native identity. Preserve concurrent edits, explicit unlinking and deletion, access revocation and actionable conflicts. A partially delivered selection resumes from the acknowledged steps. Use the existing server receipt and relation format.
+
+An ordinary checklist batch in an existing planner folder must make progress across bounded worker attempts even with thousands of unrelated per-item documents. Foreground and background readers can reuse previously verified documents only for the same account, generation, path and strong server version. A cold or interrupted read retains verified progress for the next attempt. Validate current folder membership, the complete workspace, native identities, dependency graph and card receipts before publication. Preserve unrelated documents, and retain the pending selection when a wider reconciliation is needed.
+
+When reopening the same account and Space, read the relevant saved sources and visible Calendar window before unrelated history. Preserve the saved arrangement and access to other sources on navigation. Once an indexed publication is complete, an identical full publication after process restart writes zero source rows. A changed publication updates the affected rows. Incomplete, revoked, superseded or different-account data cannot certify a generation or resurrect a record.
+
+### RELEASE-46. Verified checklist delivery and scoped saved views
+
+After focused verification, package Android 0.6.46/versionCode48. Package any other affected clients at 0.6.46, with Windows file version 0.6.46.48. Retain previous artifacts and signing and storage identities. Verify the final APK contains both the worker and the matching native index bridge.
+
+### SYNC-30. Indexed Android startup and bounded source sync
+
+Android's validated saved view can load without contacting Nextcloud or opening the full source archive. Store the working view as account-bound, individually keyed native source records and index Calendar rows for an overlap query with an exclusive end. On startup load the active saved date range with the relevant saved Space and stable arrangement. Older windows and native details remain accessible on demand. Keep existing account, pending edits and planner settings. Populate the new view from accepted ordinary source publications, retaining the existing guarded saved view as a fallback while the index is empty. Keep the complete native DAV baseline available for synchronization, including resources without a projected occurrence. A read failure or incomplete publication preserves safe saved data. An explicit revocation or confirmed deletion removes affected rows and cannot be undone by an older publication.
+
+An ordinary standalone task uses the existing account-bound durable queue. After a locally accepted create intent and its provisional record are committed together, publish that one record immediately while history or independent source reads continue. A current live writable destination or valid same-account saved destination evidence under the existing offline-queue rules is required. Stored delivery intent and its frozen deterministic native identity survive process restart. The uploader verifies an uncertain create before retrying, adopts the one confirmed identity, and retains the draft for review on a genuine conflict. Recent access loss overrides saved evidence. Linked bookings, dependency creation and checklist conversion retain their dependent-step guards. An acknowledged single-record change updates the working view without requiring a full archive rebuild before the user sees it. Confirm unchanged data before skipping any write.
+
+Authorized Calendar range reads show saved results before network work and request the visible range independently of historical coverage. Scope, account, date, drafts and saved Timeline arrangement stay fenced. Use validated layout-independent collection checkpoints for periodic reconciliation where supported. After reopening, unchanged resources reuse their verified body or projection, and an ordinary edited resource downloads only its changed body when a complete matching checkpoint is available. An invalid token recovers the affected collection without certifying an incomplete range or advancing the checkpoint. Preserve exact event moves, recurring exceptions, deletions and access changes. The Files connection keeps its supported listing fallback. Keep the saved interval choices and the six-hour periodic default, with interactive queued writes independent of periodic timing.
+
+Planner metadata retains the existing `/Workspace/Nextspace/` split JSON and conflict rules. Reuse strong per-document versions from accepted inventories. A folder marker can skip an unchanged inventory or branch only when the host has verified that the marker covers all relevant nested mutations, including older-client and legacy-file writers. Missing, unverified or unreliable evidence uses the existing inventory path. A checked marker does not change write authorization. The installed Nextcloud client remains session-only. Measure Windows startup/edit application and Web scoped navigation/collaborator visibility before changing their storage or adding a server-side feed. Physical-device and live Nextcloud measurements are distinct from fictional fixtures.
+
+### RELEASE-45. Indexed startup and incremental source sync
+
+After focused checks and source freeze, produce the requested local Android **0.6.45/versionCode47** APK. Package Windows and Nextcloud **0.6.45/build47** only if their shipped host or shared runtime changes, with Windows file version **0.6.45.47** and the stable Windows shortcut refreshed after a successful Windows build. Preserve prior packages and technical identities. Keep these packages local.
+
+### SYNC-29. Android refresh and Calendar creation recovery
+
+On Android, Overview and Timeline use the normal source sync and existing Refresh sources action. They do not run a separate change-notification poll and do not offer Updates available or Refresh Timeline. Keep bounded Calendar date navigation and the saved row and group order from VIEW-21. Windows and Web retain their scoped manual Timeline behavior.
+
+Before adopting an asynchronous Calendar window or Timeline read, detach its baseline from the view's reactive workspace. Keep account, scope, revision, and draft fences. Obsolete reads produce no user-facing error. A failure for the current calendar range shows one user-facing retry path and retains loaded records, selections, and drafts.
+
+Recover Android's acknowledged native edit data independently of the large source archive. A temporary local read timeout is recoverable. Retry in the same authorized account while keeping the saved planner visible, and restore verified write access when recovery succeeds. Allow an ordinary Calendar draft to submit as soon as the exact destination and native save path are verified, even if unrelated historical data is still loading. Keep explicit read-only, revoked access, unverified write authority, and genuine recovery failure gates. Keep pending edits intact and make their temporary or actionable blocker clear without exposing storage exceptions.
+
+### RELEASE-44. Android Calendar and sync recovery
+
+After focused checks and source freeze, package a final local Android APK at **0.6.44/versionCode46**. Preserve the signing, application, account and storage identities and prior APKs. Windows and Nextcloud packages remain at 0.6.43.
+
+### VIEW-21. Stable Timeline refresh and save feedback
+
+Timeline and Overview show the active Space and the dates on screen first. Date navigation may request nearby calendar data without changing saved row or group order. Apply the existing arrangement and grouping to the working set regardless of arrival order. Preserve the first visible row and offset when refresh adds or removes rows above it, where that row remains. The user's selection and open draft stay intact; a genuinely removed or revoked item cannot be edited. Keep complete historical data accessible through date navigation. Windows and Android use available account-private records first. Web remains session-only and reads bounded date windows with independently scheduled source families. Inspector-only resources remain on demand.
+
+On Windows and Web, while Timeline or Overview is visible and authorized, a bounded foreground source revision check may inspect the visible Space's Calendar, Tasks and Deck collections. Its evidence is an opaque revision per scope, never an account/URL/token shown in the UI. After a baseline and a later differing revision, show **Updates available** with **Refresh Timeline**. Debounce and coalesce checks, stop them off the page or offline, and preserve drafts and arrangement. A confirmed refresh applies data for the requested scope under the current account, removes authorized deletions, and keeps existing records outside the relevant source/date scope. Updates from separate Nextcloud accounts follow native source sharing and conditional writes. A failed/unavailable probe alone does not confirm changes or grant edit authority. Full refresh remains a separate action. Private Space definitions and planner metadata keep their current per-account ownership. Multi-user custom Space metadata requires a separately versioned, permissioned shared owner model with tested cross-account identity and graph integrity before publishing those documents for collaboration.
+
+Save feedback follows the active theme's ordinary surface, text and border tokens. Render the dismissible notification in the bottom-left safe area. This placement supersedes VIEW-20's top-right placement. Keep actual local-save, pending, confirmed, and failure outcomes distinct.
+
+### SYNC-28. Narrow checklist and Timeline sync work
+
+Schedule periodic Calendar/Tasks and Deck reconciliation every **360 minutes** by default. Keep saved valid choices (including manual-only, 15, 30, 60 and 240 minutes); also accept and expose 360. Immediate queued uploads, user refresh and authorized foreground revision checks stay independent of this default. Android's OS chooses the execution time.
+
+Checklist recognition parses each card's current Markdown once and looks up existing task identities and card-adjacent links in reusable indexes. Preserve duplicate occurrence keys, ambiguous matches, unavailable receipts and completed states. After a durable local reservation on an eligible installed client, show each requested task beneath the source card as pending. Use provisional identity only for presentation and disallow native edits on it. Replace it with the single verified native task when available, retain the request on interruption, and resolve the original deterministic request on retry. Reservation and relation protocol, authorization, native conditional create, and review of overlapping drafts stay in force. Keep browser state session-only and use the same safe reservation workflow there.
+
+A completed planner read may reuse its verified generation, document inventory, and versions on an unchanged read for the same connection. Transfer validation state only from accepted sync outcomes. Pending or conflicting writes, account changes and generation changes retain the full existing validation path. Keep typed diagnostics free of identifiers and user content. Source transfers and status publication should not rebuild unrelated inspector data or reorder Timeline content.
+
+### RELEASE-43. Responsive checklist and scoped Timeline
+
+After focused checks and source freeze, produce final local Android, Windows and Nextcloud packages at **0.6.43/build45** for VIEW-21 and SYNC-28. Use Windows file version **0.6.43.45** and Android versionCode **45**. Preserve existing technical identities and previous packages and refresh the stable Windows shortcut. The preceding **0.6.42** baseline is pushed before this implementation. Keep the new packages local.
+
 ### VIEW-20. Expanded Markdown editing and save notifications
 
 An editable Deck card description can expand into the same in-app writing dialog as a note. One Markdown draft and original edit baseline follow the editor between the side panel and the dialog. Deck edits keep the card title read-only and do not display note tags or note conflict controls. Source write authority, save, cancellation and genuine conflict behavior are the same in either placement. Keep the format controls and editor mode reachable above the independently scrolling text in both placements, including long Markdown and touch layouts.

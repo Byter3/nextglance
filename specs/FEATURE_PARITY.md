@@ -1,5 +1,145 @@
 # NextGlance feature parity and phased implementation
 
+## Windows Calendar resizing and inspector tab icons — EDIT-29 / VIEW-26
+
+- [x] Edge pointer tests in the Windows renderer exercised start and end handles in Day, Week, Month and Overview. The tests verified the fixed opposite endpoint, timed and all-day edits, native and planner saves, clipped and read-only items, cancellation and concurrent changes. The shared vectors passed in the Windows, Android and Web harnesses.
+- [x] At 360, 768 and 1440 pixels, the shared inspector passed checks for five distinct icons, accessible tab and panel names, mouse and touch targets, keyboard focus and horizontal scrolling. The existing inspector test also passed for deferred tab content.
+
+The [release log](../docs/RELEASES.md) records package verification separately from these interaction tests. The [release notes](../docs/RELEASE-NOTES-0.6.56.md) cover the changes since the 0.6.42 source update.
+
+## Incremental Android refresh and bounded projections — SYNC-35 / PERF-24
+
+- [x] On the desktop 10,000-record fixture, the Calendar, Timeline and List produced identical widget output to 0.6.54. Median time over five interleaved runs fell from 560 ms to 161 ms for Android projections and 1,034 ms to 358 ms for Windows projections. These figures exclude network, tablet storage and rendering.
+- [x] The new shared vector and existing client vectors passed in all three harnesses. The widget fixture checks that only the 25 visible rows are formatted after folding a 50-row group, with exact counts in both headings.
+- [x] The Windows floating List updates independently. Six focused floating-window tests passed. The Web controller released all 21 completed workspace snapshots in the retention fixture and preserved same-item save order across failures. Seventy-five focused Web checks passed.
+- [x] Thirteen shared Calendar rendering and edit tests passed, including snapped pointer moves, overlapping bookings, unaffected day layout identity and drop validation.
+- [x] The foreground DAV fixture verified a depth-zero change report, targeted body reads and collection-local fallback. The background reader and interrupted read tests passed 34 JVM checks. A headless replay of a changed event preserved the other event and published the new bookmark. Changed headless replay still compares the previously validated archive in memory.
+- [x] The 10,000-record reopened index fixture checks that a confirmed unchanged generation skips the record walk. A changed event reused the prior generation's other stored fragments. Fifty-two Android index, segmented archive, scoped denial, headless read and foreground DAV fixture checks passed.
+- [x] Android's foreground Notes reader prunes known unmodified bodies within the same client session. Checks cover an unknown pruned ID, pagination, a conditional response, revocation and concurrent edits. A fresh client initially reads the complete list.
+- [x] Foreground denial fixtures exercised interruptions between cache generations, retaining unrelated calendars and their checkpoints. The Android foreground suite passed 224 fixture checks and the no-emit UI check. The native background suites passed 34 JVM tests. Startup still hydrates the private archive before a broad foreground read.
+- [x] On the physical tablet the initial 0.6.55 candidate opened a saved workspace with five configured widgets. During a source refresh it acknowledged a tagged task locally in 410 ms. After switching away and back, the app showed exactly one matching task with a server ETag. An independent remote edit to a test event caused one event-body download, and both Calendar widgets displayed the revised title.
+- [x] Five consecutive unchanged manual refreshes on that candidate reached five verified sources in 21.7, 17.2, 17.2, 16.3 and 16.0 seconds. A warm trace spent over three seconds publishing the saved view after the private cache check. These measurements prompted a second pass on saved-view publication, source verification and Deck and Collectives requests.
+- [x] A read-only count on the tablet found zero committed index rows. Its workspace was 3.5 MB, exceeding the index's 768 KiB header limit, and each fallback launch slot occupied 10.9 MB. A separately triggered background Calendar/Tasks check reached the 90-second deadline despite previously verified foreground collections. Background and foreground device results are tracked independently.
+- [x] The large-header regression reopens a 10,000-row workspace with a large identity registry and wallpaper intact. A subsequent unchanged refresh uploads one small header to SQLite, rewriting zero projected rows or metadata chunks. Android direct reads overlap two Deck boards or Collectives at a time and preserve inventory order. The background Calendar reader excludes the Deck-generated calendars that the foreground also excludes.
+- [x] Android's foreground controller fixture records five-source freshness after the authoritative source save and durable refresh journal. It also checks the foreground-to-background Calendar proof through the native bridge. Incomplete listings, revoked permissions and partial date windows suppress the proof. Native tests cover verifying fresh discovery before using it.
+- [x] On the same tablet, hashing a synthetic 1 MiB buffer five times produced equal digests each time. Median SHA-256 time was 37.2 ms in the portable implementation and 1.5 ms with WebCrypto. This measurement excludes serialization and disk I/O.
+- [x] The second candidate committed a 9 KiB indexed header with 33 metadata chunks on the tablet. Five isolated Android instrumentation tests passed on the device, including a large Unicode workspace, interrupted commits and foreground Calendar verification across a database reopen.
+- [x] The real background job checked Tasks and Calendar in 1.52 seconds after a verified foreground refresh. It issued four discovery requests, downloaded zero event bodies, read zero local event bodies and published the verified result. All five configured widgets retained populated displays.
+- [x] Five full foreground refreshes on the second candidate took 19.7, 15.7, 15.0, 15.2 and 15.1 seconds to verify all five sources. A cold-start trace also revealed a separate case in which nine stored Calendar and Tasks checkpoints yielded only two usable checkpoints after the visible dates loaded during the private restore.
+- [x] The startup fixture reproduces the race between private restore, visible-date reads and a broad refresh. All nine checkpoints survived an unchanged reopen. A concurrent edit preserved the newer event and invalidated only its collection's obsolete checkpoint.
+- [x] A tablet trace showed 150 unchanged Notes and Collectives entries temporarily acquiring different IDs. The controller fixture checks that partial results use the final IDs and preserve collection order, including for a genuine Notes edit. The Vue fixture checks that a current source-status update preserves a dirty draft and that revoked access takes the full update path.
+- [x] On the installed final Android build, a fresh check after upgrade restored all nine checkpoints and processed zero changed DAV documents. The saved workspace was observable at 6.5 seconds, including attaching the measurement tool. The first manual check reached five verified sources in 41.7 seconds.
+- [x] The first five warm manual checks reached five verified sources in 12.35, 8.15, 8.08, 8.55 and 8.19 seconds. A second set after process restart and a remote edit took 10.54, 8.73, 9.15, 9.58 and 9.12 seconds. The median for all ten was 8.93 seconds. The unchanged native background Calendar and Tasks job took 1.46 seconds with zero event bodies read from the network or local storage.
+- [x] The app acknowledged a task edit in 346 ms with one upload pending. The test stopped the process, confirmed its exit and reopened it. A separate read from Nextcloud found exactly one matching tagged task with the intended completion state and a strong ETag. The tablet's upload queue returned to zero.
+- [x] Changing one tagged event on Nextcloud triggered a change report for one collection and reused the other eight. One of 5,087 documents was reprojected. The tablet showed the verified server description. This check spent 4.44 seconds writing the changed source cache.
+- [ ] Five consecutive unchanged full refreshes under ten seconds remains an open target. Eight of the ten measured warm checks met that threshold. The first manual check after a forced process restart with a pending edit took 25.3 seconds.
+
+## Android widget startup crash — WIDGET-12 / WIDGET-13
+
+- [x] On December 1, Android recorded two widget update crashes on 0.6.52 and five on 0.6.54. The app tried to allocate 144 MiB while serializing widget input in a process with a 256 MiB Java heap. This exception terminated the app while its activity was open.
+- [x] A 10,000-event index fixture exhausted a 48 MiB JVM heap on the previous serialization path. The corrected path passed with a 24 MiB heap. A separate two-slot recovery fixture streamed over 56 MiB of escaped JSON through the corrected writer on the same heap budget and verified the resulting bytes. Tests cover accented text and emoji across chunk boundaries, input limits, cancellation and revision checks.
+- [x] The Android host compiled and 44 targeted JVM tests and 44 JavaScript tests passed. A separate JavaScript fixture recovered 9,974 fictional records from two saved generations and produced both Calendar and Timeline widgets. The widget and background source readers share the bounded input transport.
+- [ ] Reopen the corrected client with configured widgets on the affected tablet and verify that the activity stays open and the launcher widgets populate. The tablet evidence above is from the installed releases.
+
+## List groups, Calendar widgets and Windows item windows — VIEW-25 / WIDGET-13 / DESKTOP-03
+
+- [x] A shared browser fixture with 135 tasks due today exercised the 120-row limit, collapse, flat mode and opening an undated task at phone width. The Web session fixture verified per-Space fold state, the item inspector and session expiry. The isolated Windows floating List restored a folded group after restarting and refilled its rows when expanded. The three vector harnesses and focused shared widget and subtask tests passed 1,733 checks.
+- [x] The Windows renderer drew dependencies with one and two undated endpoints. Folding a card removed its child and associated line while keeping a separate milestone. Android passed 111 widget JVM tests covering the chosen Calendar grids at launcher sizes, row actions, List folds and Timeline geometry. The device test sources compiled. Physical launcher rendering is unverified.
+- [x] An isolated Windows Electron session opened all five record kinds, displayed a card’s explicit subtasks, focused an existing pop-out and restored open items after orderly restart and forced fixture process exit. The host tests checked aliases, permission changes and account switches. System shutdown callbacks were simulated.
+- [x] Windows 0.6.54 passed portable launch, packaged List, native acrylic and item-window restoration checks. Android code 56 passed 263 JVM tests and retained its signer. A fictional session verified the packaged Nextcloud List and expiry handling. All 922 frozen files and 111 earlier packages matched. A physical Android launcher and a live Nextcloud installation were outside this verification run.
+
+## Windows floating view settings and presentation — DESKTOP-02
+
+- [x] The Windows renderer fixture showed Calendar events, task deadlines and Deck work across its grid, agenda and month layouts. An exclusive all-day end stopped at the correct day. Timeline kept a prerequisite separate from an explicit subtask and displayed its dependency, due point and linked booking. An undated row had no date bar. A Board fixture with 81 cards in an earlier native stack kept the item in the later approval stack visible.
+- [x] The settings editor opened a specific saved window and round-tripped its filters, destinations, Calendar layout, Timeline options, Board mode, density, theme and transparency. A deliberately empty source selection stayed empty. Host tests exercised legacy definitions, stable identity and bounds, stale actions and revoked sources. All three client harnesses passed the shared vectors.
+- [x] An isolated Windows Electron session exercised five pages, tray, pinning and restore after restart. A screen sample inside the configured Calendar changed when the test window behind it switched from red to blue. Renderer and host checks also covered the opaque fallback.
+- [x] The packaged 0.6.53 app passed its native acrylic, item navigation, settings, tray, pin and restart checks in an isolated profile. The portable wrapper launched and its stable copy matched. All 49 checked packaged files, 906 frozen source files and 35 earlier Windows executables matched.
+
+## Android refresh, widgets and Windows floating windows — SYNC-34 / WIDGET-12 / DESKTOP-01
+
+- [x] Android passed 184 targeted sync, storage and edit tests. An interrupted direct refresh resumed its four unfinished families after restart and respected Wi-Fi-only settings. Unchanged Notes, Collectives and Deck could finish while Calendar was held open. Changed families and DAV checkpoints are confirmed on durable archive commit. The native compressed staging JVM tests passed and the Android database instrumentation tests compiled.
+- [x] A fictional direct reader reopened a private archive after the Android background Deck transaction. Across five unchanged refreshes of its 5,000 DAV documents and 8,000 projected records, it listed zero calendar resources and fetched and reprojected zero document bodies. A subsequent server change downloaded and reprojected one event document. This fixture measured the DAV reader on a desktop with an in-memory server.
+- [x] Android passed 92 widget projection, index and publication checks and 109 native widget JVM tests. Fixtures covered a readable fallback for multiday titles, undated Timeline tasks, explicit subtask grouping and directed dependency lines. The portable widget projection prepared a Calendar and a Timeline from 2,000 saved tasks and 8,000 events without making a network request or writing a cache slot. This desktop fixture excluded SQLite and launcher time.
+- [x] An isolated Windows Electron session exercised the five floating pages, the hamburger manager, item selection, closing the main window to the tray, pinning and restoring bounds across restart. Windows passed 575 vector, host, refresh and profile checks. A held worker response could not reintroduce a revoked source. Preparing three floating views of 10,000 synthetic items used about 6 ms on the calling thread and about one second in total in a desktop fixture.
+- [x] The main menu browser fixture created a named Timeline window for a chosen Space, then reopened and removed its saved definition. The three client vector harnesses passed 1,666 checks, including the floating-window draft and diagnostic allowlists.
+- [x] Android 0.6.52/code54 passed 261 JVM tests and retained its signer. Its packaged UI and headless assets matched the build outputs. The packaged Windows application exercised its floating-view worker, bounds, pin and restart behavior. The versioned portable launched in an isolated profile and matched the stable executable. All 900 frozen source files matched after packaging.
+- [ ] Time five unchanged manual refreshes from tap to five green sources on a physical tablet. Check widget editing on its launcher during live Calendar sync.
+
+## Edit readiness during Android startup and pending uploads — SYNC-33 / PRESENT-27
+
+- [x] Android startup, indexed-view and durable-edit suites passed 138 checks. With planner restore and Calendar history both held open, edits to an eligible task, card and ordinary event entered the local queue without reading the full archive. A stale card revision was rejected. Older indexes may need a local read to recover an event’s private edit details.
+- [x] On a fictional 5,000-resource Calendar with no complete checkpoint, a desktop fixture rebuilt the projections using verified private event bodies with zero disk body rereads or network downloads. The next unchanged pass reprojected zero resources. Android index fixtures verified that a navigation-only save updates the header without visiting the source rows. Native Java compilation and 33 targeted JVM checks passed.
+- [x] All three client vector harnesses passed 1,648 checks in total. The browser fixture exercised the cloud count, review message, retry, and disappearance after the last acknowledgement at phone and desktop widths. A renderer test verified edit access can be published while a manual refresh is in progress.
+- [x] Verified Android, Windows and Nextcloud 0.6.51 packages against the release record. The Android signer and Windows stable executable were checked. The Windows portable and Nextcloud browser fixtures passed with the packaged UI. All 882 frozen files matched after packaging.
+- [ ] Measure tap-to-edit and Calendar recovery time on a physical tablet with the upgraded index and a live account.
+
+## Unscheduled Timeline rows and Calendar sync recovery — VIEW-24 / SYNC-32
+
+- [x] The browser fixture toggled the checkbox on Overview and Timeline in My overview and a named Space, including undated rows delivered by a saved-date request. Legacy tray geometry, explicit preferences across reopen, the Calendar tray and navigation to a row among 2,000 tasks passed.
+- [x] The three client vector harnesses passed 1,639 checks. Android startup and storage fixtures verified Calendar window and archive overlap, distinct read and write failures, and freshness-only saves. The DAV suites covered invalid collection checkpoints, changed revisions, calendar boundaries and recurring events.
+- [x] In a desktop Node fixture, a direct reader restored 5,000 fictional DAV resources with 8,000 rows across a date change. It read zero bodies from storage or the network and reprojected the 1,000 recurring resources. An unchanged second refresh needed zero body reads or projections.
+- [x] Android 0.6.50/code52 passed 256 JVM tests and its signed APK contained the verified UI and worker assets. The packaged Windows and Web interfaces toggled an undated native task in isolated sessions. The Windows stable executable and Nextcloud checksum matched their versioned packages. All 881 frozen files matched after packaging.
+- [ ] Physical tablet timing and live Nextcloud acceptance.
+
+## Deck card comments — VIEW-23
+
+- [x] All three clients ran the shared card-only tab and read-access vectors. Phone and tablet browser fixtures opened a read-only card, displayed the author, localized timestamp and reply, and exercised older pages, refresh, access loss and retry. Selecting other tabs made zero discussion requests.
+- [x] Windows exercised its Electron preload and IPC against a local OCS fixture. Android exercised its foreground worker and both direct and Files transport configurations. The installed Web client's production session reader exercised cookie-authenticated GET requests on the installation-scoped route. Protocol and lifecycle tests verified empty pages, cross-card results, overlapping pages and late responses after a card or account change.
+- [x] RELEASE-49 packaged all three clients at 0.6.49. The Windows and Web packages displayed read-only Deck discussions from isolated servers, and the Android APK contained the verified Comments interface and foreground worker. The Android signer matched 0.6.48, the Windows stable executable matched the portable, and the Nextcloud archive and its checksum matched. All 881 frozen files were verified after packaging.
+- [ ] Live Nextcloud and physical-device acceptance.
+
+## Android widget sources, titles and chart controls — WIDGET-11
+
+- [x] All five widget pages passed source-selection fixtures, including a saved selection with the old All flag, cross-source linked items, named rows, month itineraries and item actions. The shared projection suite passed 44 tests. Android publication passed six tests and widget routing passed 13 checks.
+- [x] Android JVM fixtures exercised setup palette contrast and selection recovery, compact and tablet chart geometry, named rows, reversible zoom, and the local-time marker. The headless widget-only path populated the account theme catalog from saved data. Android and shared UI type checks passed.
+- [x] RELEASE-48 produced Android 0.6.48/versionCode50. The APK signer matches 0.6.47. Package checks verified foreground and headless assets, native widget settings, source checks, clock and zoom. All 256 JVM tests passed. All 46 prior APK hashes and 875 frozen source files were verified after packaging.
+- [ ] Verify title readability, touch controls, theme and red-line updates on a physical tablet launcher.
+
+## Timeline subtasks, inspector and Deck confirmation — VIEW-22 / EDIT-28
+
+- [x] Post-0.6.47 source correction verified. Windows, Android and Web vectors exercise an unmarked checklist receipt with incoming and outgoing dependencies, a task deliberately assigned both relationships, and a new checklist subtask. Android worker tests replayed older queued work without assigning a parent. Phone and tablet browser fixtures added and removed a parent while preserving a dependency. The correction first shipped in Android 0.6.48 and is included for all three clients in 0.6.49.
+- [x] The shared client vectors exercise local and hosted refresh policy. Timeline component fixtures cover independent dependency arrows, nested rows across sources, filtered parents, expanding and collapsing a card, and the mapped status treatment.
+- [x] Production-protocol fixtures cover repeated Deck add/remove readback and canonical ID resolution. Shared and Android delivery fixtures cover parent assignment, detachment, lost responses and pre-existing checklist reservations.
+- [x] Touch-browser fixtures exercise all four Deck inspector tabs, retained drafts, parent edits, dependency controls and Back navigation with scroll restoration.
+- [x] RELEASE-47 produced all three local packages from the verified source freeze. Android passed 247 JVM tests and package, worker and signer checks. The Windows portable executable launched with an isolated profile and matched the stable shortcut target. The packaged Web session passed tab navigation, draft retention, conditional Deck save and refresh checks.
+- [ ] Physical tablet and live-account acceptance of the Deck edit and subtask flows.
+
+## Android checklist recovery and saved Space startup — SYNC-31
+
+- [x] Android controller fixtures open a saved Deck checklist, enqueue three tasks during Calendar history processing, switch pages, and recover the pending rows and saved Timeline order after closing. Headless delivery fixtures confirm the three native tasks and planner links, including recovery after a lost response.
+- [x] In a 2,000-task, 8,000-event fixture, a scoped saved Timeline reads one matching task and one event. The first identical publication after restarting the adapter writes zero source rows. A changed task patches one row. A saved Space change can read its work offline.
+- [x] Shared App and browser fixtures cover late responses after switching Spaces, provisional checklist rows and the existing foreground retry flow.
+- [x] A folder-protocol fixture with 1,550 unrelated property documents retains verified reads across an interrupted sync. After the cache is warm, a new checklist reader downloads zero unrelated bodies. Changing one property fetches its new version. The complete workspace still passes through schema, graph and folder checks.
+- [x] In a cold Android headless exchange with 1,550 preexisting property documents, the worker retained 1,280 verified documents at its 1,536-operation limit. A fresh worker completed the three tasks and their links with exactly three conditional native creates across both attempts. The equivalent warm run fetched zero unrelated document bodies.
+- [x] RELEASE-46 Android, Windows and Nextcloud packages verified against the frozen application source. The APK includes the matching foreground worker, background worker and native SQLite bridge. Its signer matches 0.6.45, and 246 JVM tests passed. Windows passed unpacked and portable launch checks. The packaged Web assets passed the session, editing and refresh fixture. Prior release hashes and the stable Windows executable were checked.
+- [ ] Physical tablet timings and live Nextcloud delivery.
+
+## Indexed startup and bounded source sync — SYNC-30
+
+- [x] Android controller and SQLite query fixtures verify indexed offline startup and date navigation with 10,000 fictional records. A newer changed background publication can use its guarded saved snapshot until the index is refreshed.
+- [x] A held history and archive fixture verifies immediate local task publication, restart recovery, one native PUT after losing its response, a single-row index patch and no archive rewrite on acknowledgement. The unchanged headless projection fixture stages no archive writes.
+- [x] Shared Calendar protocol fixtures cover bounded first reads, unchanged and single-change body counts, deletion, range movement, interruption and access loss. A validated checkpoint can serve unchanged bodies after reopen.
+- [x] Planner fixtures verify concurrent inventory and legacy checks, reuse of accepted file versions and conflict protection. Full inventory remains in use without verified folder-marker coverage.
+- [x] Isolated 10,000-record Windows measurements show median create acknowledgement falling from about 510 ms to 331 ms. The Web session fixture verifies a bounded first range, older-date navigation and a collaborator edit that downloads one event body.
+- [ ] Physical-device and live Nextcloud timings, folder-marker qualification, and server-side collaboration evidence.
+- [x] RELEASE-45 Android, Windows and Nextcloud packages and identities verified. Android passed 244 JVM tests and signer comparison. Windows passed portable and unpacked startup checks. The packaged Nextcloud browser session passed. The stable Windows shortcut and prior artifact hashes were verified.
+
+## Android refresh and Calendar creation recovery — SYNC-29
+
+- [x] Android host and shared view fixtures verify standard source sync without a separate Timeline refresh or probe. Bounded date navigation stays available.
+- [x] Shared view fixtures verify detached scoped-read baselines, preservation of drafts and newer edits, and cancellation without an error banner.
+- [x] Android host fixtures verify late local recovery, retry on return, and ordinary creation in a verified writable Calendar while the historical archive and planner load. Physical-device and live-server checks remain open.
+- [x] RELEASE-44 Android package identity, signer, Worker commands and preservation of 42 prior APKs verified. Gradle reused existing JVM test results. Tablet and live-server behavior remains open.
+
+## Responsive checklist and scoped Timeline — VIEW-21 / SYNC-28
+
+- [x] Checklist recognition and pending receipt projection pass shared fixtures. The 10,000-record desktop fixture completes in about 1 ms median after indexing. Tablet timing remains open.
+- [x] Host fixtures detect changed native source revisions and apply a bounded refresh. Shared vectors verify viewport anchoring, and existing arrangement logic retains saved row and group order.
+- [x] Windows, Android and Web fixtures verify scoped source/date coverage, stale or denied result fencing, and preservation of unrelated records. Web shell and focused source reads are independent of planner hydration.
+- [x] Shared and Android JVM checks verify the six-hour default and saved choices. The themed bottom-left toast is wired in shared presentation.
+- [x] RELEASE-43 local packages verified. Both Windows packaged startup checks, Android's 244 JVM tests and signer verification, and the Web browser fixture with saved row order, scoped refresh and themed toast passed.
+- [ ] Physical-device timings and different-account live Nextcloud verification.
+
 ## Responsive editing and sync — VIEW-20 / SYNC-27
 
 - [x] Expanded Deck and Note editing, pinned formatting controls, and dismissible save feedback. Touch-browser Markdown composition and shared editor tests passed.

@@ -68,6 +68,26 @@ test('actual Calendar reactive bindings retain focus/drag, refresh in-place tags
     record.tags.splice(0,1,'Updated');await nextTick();assert.equal(bindings.itemTags(record)[0].title,'Updated')
     assert.equal(bindings.dateLabels.value,initialLabels,'in-place tags do not reformat dates')
     assert.ok(initialRendered instanceof Map)
+    const viewport={scrollLeft:0,scrollTop:0,getBoundingClientRect:()=>({left:0,right:900,top:0,bottom:700})}
+    bindings.scroller.value=viewport;bindings.mainScroller.value=viewport
+    const original=bindings.blocksByDay.value,dayKeys=[...original.keys()]
+    const pointer=(x,y)=>({clientX:x,clientY:y,pointerId:1,preventDefault(){},stopPropagation(){}})
+    const moving=original.get(dayKeys[0])[0]
+    bindings.drag.value={item:moving,pointerId:1,originX:100,originY:100,dayWidth:100,scrollLeft:0,scrollTop:0,moved:false,valid:false}
+    bindings.moveItem(pointer(200,112))
+    const shifted=bindings.blocksByDay.value
+    assert.ok(shifted.get(dayKeys[1]).some(block=>block.id===moving.id))
+    assert.ok(!shifted.get(dayKeys[0]).some(block=>block.id===moving.id))
+    assert.equal(shifted.get(dayKeys[2]),original.get(dayKeys[2]),'unrelated day keeps its packed and formatted blocks')
+    bindings.dragTooltip.value={style:{}}
+    bindings.moveItem(pointer(202,114))
+    assert.equal(bindings.blocksByDay.value,shifted,'same snapped slot retains the complete preview')
+    assert.equal(bindings.dragTooltip.value.style.left,'216px','tooltip follows unsnapped pointer')
+    bindings.moveItem(pointer(202,126))
+    assert.notEqual(bindings.blocksByDay.value,shifted,'new 15-minute slot updates the preview')
+    bindings.moveItem(pointer(902,126))
+    assert.equal(bindings.blocksByDay.value.get(dayKeys[0]),original.get(dayKeys[0]),'invalid drop restores saved layout')
+    bindings.drag.value=null;bindings.dragTooltip.value=undefined
     app.unmount();app=undefined
     const {default:Month}=await server.ssrLoadModule('/src/CalendarMonth.vue')
     const monthProps=reactive({...base(),contextRecordIds:[]});let month

@@ -54,8 +54,8 @@ async function waitState(predicate,message){
   assert.fail(message)
 }
 async function savedRelation(fromId,toId,type){return waitState(state=>state.workspace.relations.some(edge=>edge.fromId===fromId&&edge.toId===toId&&edge.type===type),`Relation ${type}: ${fromId} -> ${toId} was not saved`)}
-async function openDependency(){await details().getByRole('button',{name:'Add dependency',exact:true}).click();await dialog('Add dependency').waitFor();return dialog('Add dependency')}
-async function openNotes(){await details().getByRole('button',{name:'Attach',exact:true}).click();await dialog('Attach notes or files').waitFor();return dialog('Attach notes or files')}
+async function openDependency(){await details().getByRole('tab',{name:'Links',exact:true}).click();await details().getByRole('button',{name:'Add dependency',exact:true}).click();await dialog('Add dependency').waitFor();return dialog('Add dependency')}
+async function openNotes(){await details().getByRole('tab',{name:'Attachments',exact:true}).click();await details().getByRole('button',{name:'Attach',exact:true}).click();await dialog('Attach notes or files').waitFor();return dialog('Attach notes or files')}
 try{
   await page.goto('http://127.0.0.1:5173')
   await page.getByRole('heading',{name:'My overview',exact:true}).waitFor()
@@ -113,7 +113,7 @@ try{
   assert.ok((await state()).records.some(record=>record.id==='note-new'),'Unlinking preserves note content')
   checks.push('The attachment popup links notes natively in Deck; unlink removes the attachment and preserves note content')
 
-  await details().getByText('Organization & personal planning',{exact:true}).click()
+  await details().getByRole('tab',{name:'Links',exact:true}).click()
   await details().getByRole('button',{name:'Link another item',exact:true}).click()
   picker=dialog('Link related item')
   await picker.getByLabel('Connection type',{exact:true}).selectOption('event-work')

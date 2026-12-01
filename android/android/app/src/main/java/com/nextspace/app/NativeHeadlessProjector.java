@@ -4,9 +4,9 @@ import android.content.Context;
 import android.os.Build;
 import android.os.SystemClock;
 import com.google.gson.*;
+import com.google.gson.stream.JsonWriter;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
-import java.util.concurrent.TimeUnit;
 
 /** Headless shared core in an isolated JavaScript service; never creates an Activity or WebView. */
 final class NativeHeadlessProjector implements AutoCloseable {
@@ -24,12 +24,16 @@ final class NativeHeadlessProjector implements AutoCloseable {
     private int replyBytes;
     private final java.util.concurrent.atomic.AtomicReference<AutoCloseable> runtime=new java.util.concurrent.atomic.AtomicReference<>();
     private JsonObject denial;
+    private int localBodies;
+    private String mode="full";
+    private String handoffReason="not-checked";
+    String projectionCounts(){return "projection="+mode+" localBodies="+localBodies+" handoff="+handoffReason;}
     NativeHeadlessProjector(NativeSyncRuntime.Session session, NativeResourceCache.Guard guard, long deadline) {this.session=session;this.guard=guard;this.deadline=deadline;}
     static boolean supported() { return Build.VERSION.SDK_INT >= 26 && NativeJavascriptRuntime.supported(); }
     private long remaining() throws Exception {guard.check();long value=deadline-SystemClock.elapsedRealtime();if(value<=0)throw NativeSyncPolicy.failure("TIMEOUT","Background projection reached its time budget.");return value;}
     void capture(String url, String method, NativeSourceTransport.Reply reply) throws Exception {
         guard.check();
-        if (reply.status()==304) return;
+        if (reply.status()==304 || "REPORT".equals(method)) return;
         String etag=reply.headers().getOrDefault("etag", "");
         // Strong/weak validated bodies are already durable resource entries.
         if ("GET".equals(method) && !url.contains("/boards?details=true") && NativeSyncPolicy.cacheEtag(url.contains("/apps/deck/")?"deck":"dav",etag)) return;
@@ -40,72 +44,176 @@ final class NativeHeadlessProjector implements AutoCloseable {
         replies.put(method+"\0"+url,value);
     }
     boolean project(String kind) throws Exception {
-        if(!supported()){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
+        return project(kind,null);
+    }
+    boolean project(String kind,NativeSyncEngine engine) throws Exception {
+        if(Build.VERSION.SDK_INT<26){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
         // Download jobs can overlap. The projection must read the previous
         // source family's committed archive before replacing the shared cache.
-        return NativeSyncRuntime.projectBackgroundSources(guard, () -> projectSources(kind));
+        return NativeSyncRuntime.projectBackgroundSources(guard, () -> projectSources(kind,engine));
     }
-    private boolean projectSources(String kind) throws Exception {
+
+    boolean useForegroundDav(String discovery,int collections) throws Exception {
+        var store=NativeDavForegroundReceipt.store(session);
+        boolean[] used={false};
+        NativeSyncRuntime.commitBackground(session,()->{
+            guard.check();
+            if(!NativeSyncRuntime.readDenials(session.context(),session.account()).isEmpty())return;
+            var environment=store.environment(session);
+            used[0]=store.use(discovery,collections,environment,()->{
+                guard.check();
+                if(!NativeSyncRuntime.readDenials(session.context(),session.account()).isEmpty())
+                    throw NativeSyncPolicy.failure("CANCELLED","Source access changed during the calendar check.");
+                NativeSyncRuntime.downloaded(session,"dav");
+                NativeSyncRuntime.projection(session,"dav","ready",System.currentTimeMillis());
+                NativeSyncRuntime.finished(session,"dav",null);
+            });
+        });
+        handoffReason=store.reason();
+        if(used[0])mode="foreground-receipt";
+        return used[0];
+    }
+    private Map<String,String> revisions(NativeCacheFile cache,List<String> keys)throws Exception{
+        Map<String,String> result=new LinkedHashMap<>();
+        for(String key:keys)for(int slot=0;slot<2;slot++){
+            remaining();
+            String path="cache/"+key+"."+slot+".json";
+            result.put(path,cache.revision(path));
+        }
+        return result;
+    }
+    static String localStamp(Map<String,String> revisions,JsonObject input)throws Exception{
+        long time=input.get("now").getAsLong();
+        String zone=input.get("timeZone").getAsString();
+        // DAV recurrence coverage uses the UTC day. Widgets use the local day.
+        return NativeLoginFlow.digest("dav-v1\n"+new TreeMap<>(revisions)+"\n"+Math.floorDiv(time,86_400_000L)+"\n"
+                +java.time.Instant.ofEpochMilli(time).atZone(java.time.ZoneId.of(zone)).toLocalDate()+"\n"+zone+"\n"
+                +input.get("locale").getAsString()+"\n"+input.get("configRevision").getAsInt()+"\n"+input.get("readDenials"));
+    }
+    private boolean projectSources(String kind,NativeSyncEngine engine) throws Exception {
         remaining();
+        String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
+        List<String> keys=cacheKeys(key);
+        NativeCacheFile cache=new NativeCacheFile(session.context());
+        Map<String,String> revisions=revisions(cache,keys);
+        JsonObject input=new JsonObject();input.add("account",new Gson().toJsonTree(session.account()));input.add("readDenials",NativeSyncRuntime.readDenials(session.context(),session.account()));input.addProperty("kind",kind);input.addProperty("now",System.currentTimeMillis());input.addProperty("seed",UUID.randomUUID().toString());if(denial!=null)input.add("denial",denial);
+        NativeWidgetStore widgetStore=new NativeWidgetStore(session.context());
+        JsonObject widgets=widgetStore.projectionSettings(key);input.add("widgetConfigs",NativeWidgetPolicy.array(widgets,"configs"));input.addProperty("configRevision",NativeWidgetPolicy.number(widgets,"revision",0));input.addProperty("timeZone",java.time.ZoneId.systemDefault().getId());input.addProperty("locale",Locale.getDefault().toLanguageTag());
+        boolean dav="dav".equals(kind)&&engine!=null&&denial==null&&input.getAsJsonArray("readDenials").isEmpty();
+        NativeSyncDatabase database=NativeSyncDatabase.forContext(session.context());
+        input.add("segmentedSlots",database.segmentedSourceSlots(key));
+        var previous=dav?database.readDavProjection(key):null;
+        boolean sameLocal=previous!=null&&previous.localStamp().equals(localStamp(revisions,input));
+        String discovery=dav?engine.discoveryStamp():null;
+        if(sameLocal && engine.reusedAll() && previous.discoveryStamp().equals(discovery)){
+            mode="unchanged";
+            NativeSyncRuntime.commitBackground(session,()->{
+                if(!NativeSyncRuntime.readDenials(session.context(),session.account()).isEmpty())throw NativeSyncPolicy.failure("CANCELLED","Source access changed during the calendar check.");
+                NativeReadGeneration.publish(revisions,cache::revision,guard,()->{});
+            });
+            NativeSyncRuntime.projection(session,kind,"ready",System.currentTimeMillis());
+            return true;
+        }
+        if(!supported()){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
+        if(engine!=null)engine.replayListings();
         NativeJavascriptRuntime active;
         try{active=new NativeJavascriptRuntime(session.context(),this::remaining,MAX_INPUT);}catch(NativeLoginFlow.Failure unavailable){if("UNAVAILABLE".equals(unavailable.code)){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}throw unavailable;}
         runtime.set(active);
         try {
-                String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
-                List<String> keys=cacheKeys(key);
-                NativeCacheFile cache=new NativeCacheFile(session.context());
-                Map<String,String> revisions=new LinkedHashMap<>();JsonObject files=new JsonObject();long loaded=0;
-                for(String slotKey:keys)for(int slot=0;slot<2;slot++){
-                    remaining();String path="cache/"+slotKey+"."+slot+".json";Long size=cache.size(path);String revision=cache.revision(path);revisions.put(path,revision);
-                    if(size==null)continue;loaded+=size;if(loaded>64L*1024*1024)throw NativeSyncPolicy.failure("LIMIT","Saved data exceeds the background projection budget.");
-                    java.io.ByteArrayOutputStream bytes=new java.io.ByteArrayOutputStream(size.intValue());
-                    for(long offset=0;offset<size;offset+=NativeCacheFile.CHUNK){int length=(int)Math.min(NativeCacheFile.CHUNK,size-offset);bytes.write(cache.read(path,offset,length,size,revision,guard::check));}
-                    files.addProperty(path,new String(bytes.toByteArray(),StandardCharsets.UTF_8));
+            String script;try(var asset=session.context().getAssets().open("headless/projector.js")){java.io.ByteArrayOutputStream buffer=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];int length;while((length=asset.read(chunk))!=-1){if(buffer.size()+length>8*1024*1024)throw NativeSyncPolicy.failure("LIMIT","Background runtime asset exceeds its limit.");buffer.write(chunk,0,length);}script=new String(buffer.toByteArray(),StandardCharsets.UTF_8);}
+            var bodies=dav?engine.changedBodies():null;
+            if(bodies!=null)mode="delta";
+            JsonObject selective=evaluate(active,script,input,cache,revisions,kind,bodies);
+            // A foreground write, missing resource or broader display window can make
+            // the archive request more bodies than the native token's delta.
+            boolean missingBodies=bodies!=null && !selective.get("complete").getAsBoolean()
+                    && "PROJECTION_INCOMPLETE".equals(NativeWidgetPolicy.text(selective,"code",""));
+            if(missingBodies)mode="recovery";
+            JsonObject result=missingBodies?evaluate(active,script,input,cache,revisions,kind,null):selective;
+            if(!result.get("complete").getAsBoolean()){NativeSyncRuntime.projection(session,kind,"incomplete",null);return false;}
+            if(!key.equals(result.get("accountKey").getAsString()))throw NativeSyncPolicy.failure("SECURITY","Background projection changed its account.");
+            List<String[]> stages=new ArrayList<>();String owner=UUID.randomUUID().toString();long epoch=session.epoch();
+            try{
+                for(JsonElement element:result.getAsJsonArray("writes")){
+                    JsonObject write=element.getAsJsonObject();String path=write.get("path").getAsString();
+                    if(!revisions.containsKey(path)||!writablePath(path,keys))throw NativeSyncPolicy.failure("SECURITY","Invalid background read-store destination.");
+                    byte[] bytes=write.get("text").getAsString().getBytes(StandardCharsets.UTF_8);String token=cache.begin(path,bytes.length,epoch,owner,guard::check);stages.add(new String[]{path,token});
+                    for(int offset=0;offset<bytes.length;offset+=NativeCacheFile.CHUNK)cache.append(path,token,epoch,owner,offset,Arrays.copyOfRange(bytes,offset,Math.min(bytes.length,offset+NativeCacheFile.CHUNK)),guard::check);
                 }
-                var resources=denial==null?session.cacheBatch(guard).snapshot(kind,Set.of()):List.<NativeSyncPolicy.Entry>of();Set<String> cached=new HashSet<>();for(var resource:resources)cached.add(resource.href());
-                JsonArray captured=new JsonArray();for(var reply:replies.values())if(!"GET".equals(reply.get("method").getAsString())||!cached.contains(reply.get("url").getAsString()))captured.add(reply);
-                JsonObject snapshot=new JsonObject();snapshot.add("replies",captured);snapshot.add("resources",new Gson().toJsonTree(resources));
-                JsonObject input=new JsonObject();input.add("account",new Gson().toJsonTree(session.account()));input.add("files",files);input.add("snapshot",snapshot);input.add("readDenials",NativeSyncRuntime.readDenials(session.context(),session.account()));input.addProperty("kind",kind);input.addProperty("now",System.currentTimeMillis());input.addProperty("seed",UUID.randomUUID().toString());if(denial!=null)input.add("denial",denial);
-                JsonObject widgets=new NativeWidgetStore(session.context()).state(key);input.add("widgetConfigs",NativeWidgetPolicy.array(widgets,"configs"));input.addProperty("configRevision",NativeWidgetPolicy.number(widgets,"revision",0));input.addProperty("timeZone",java.time.ZoneId.systemDefault().getId());input.addProperty("locale",Locale.getDefault().toLanguageTag());
-                byte[] payload=new Gson().toJson(input).getBytes(StandardCharsets.UTF_8);if(payload.length>MAX_INPUT)throw NativeSyncPolicy.failure("LIMIT","Background projection input exceeds its limit.");
-                String script;try(var asset=session.context().getAssets().open("headless/projector.js")){java.io.ByteArrayOutputStream buffer=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];int length;while((length=asset.read(chunk))!=-1){if(buffer.size()+length>8*1024*1024)throw NativeSyncPolicy.failure("LIMIT","Background runtime asset exceeds its limit.");buffer.write(chunk,0,length);}script=new String(buffer.toByteArray(),StandardCharsets.UTF_8);}
-                String output=active.evaluate(script,payload,this::remaining);
-                remaining();JsonObject result=JsonParser.parseString(output).getAsJsonObject();
-                if(!result.get("complete").getAsBoolean()){NativeSyncRuntime.projection(session,kind,"incomplete",null);return false;}
-                if(!key.equals(result.get("accountKey").getAsString()))throw NativeSyncPolicy.failure("SECURITY","Background projection changed its account.");
-                List<String[]> stages=new ArrayList<>();String owner=UUID.randomUUID().toString();long epoch=session.epoch();
-                try{
-                    for(JsonElement element:result.getAsJsonArray("writes")){
-                        JsonObject write=element.getAsJsonObject();String path=write.get("path").getAsString();
-                        if(!revisions.containsKey(path)||!writablePath(path,keys))throw NativeSyncPolicy.failure("SECURITY","Invalid background read-store destination.");
-                        byte[] bytes=write.get("text").getAsString().getBytes(StandardCharsets.UTF_8);String token=cache.begin(path,bytes.length,epoch,owner,guard::check);stages.add(new String[]{path,token});
-                        for(int offset=0;offset<bytes.length;offset+=NativeCacheFile.CHUNK)cache.append(path,token,epoch,owner,offset,Arrays.copyOfRange(bytes,offset,Math.min(bytes.length,offset+NativeCacheFile.CHUNK)),guard::check);
-                    }
-                    // Recheck EVERY input, including settings and acknowledged-edit slots, at publication.
-                    NativeSyncRuntime.commitBackground(session,()->{
-                        remaining();
-                        if (!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))
-                            throw NativeSyncPolicy.failure("CANCELLED","Source access changed during background projection.");
-                        NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
+                // Recheck EVERY input, including settings and acknowledged-edit slots, at publication.
+                NativeSyncRuntime.commitBackground(session,()->{
+                    remaining();
+                    if (!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))
+                        throw NativeSyncPolicy.failure("CANCELLED","Source access changed during background projection.");
+                    NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
+                        database.commitReadStore(key,result.has("archiveParts")?result.getAsJsonObject("archiveParts"):null,revisions,guard::check,()->{
                             for(String[] stage:stages)cache.commit(stage[0],stage[1],epoch,owner,guard::check);
-                            if(result.has("widgetCatalog"))try{new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(result,"configRevision",-1),NativeWidgetPolicy.object(result,"widgetCatalog"),NativeWidgetPolicy.array(result,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
+                            if(dav)database.saveDavProjection(key,new NativeSyncDatabase.DavProjection(localStamp(revisions(cache,keys),input),discovery));
                         });
-                        if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of("deck"));
+                        if(result.has("widgetCatalog"))try{new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(result,"configRevision",-1),NativeWidgetPolicy.object(result,"widgetCatalog"),NativeWidgetPolicy.array(result,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
                     });
-                    NativeSyncRuntime.projection(session,kind,denial==null?"ready":"incomplete",denial==null?System.currentTimeMillis():null);NativeWidgetProvider.refreshAll(session.context());if(!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))NativeWidgetProjector.schedule(session.context());return true;
-                }finally{cache.clearStages();}
+                    if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of("deck"));
+                });
+                NativeSyncRuntime.projection(session,kind,denial==null?"ready":"incomplete",denial==null?System.currentTimeMillis():null);NativeWidgetProvider.refreshAll(session.context());if(!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))NativeWidgetProjector.schedule(session.context());return true;
+            }finally{cache.clearStages();}
         } finally {close();}
+    }
+    private JsonObject evaluate(NativeJavascriptRuntime active,String script,JsonObject input,NativeCacheFile cache,Map<String,String> revisions,String kind,List<NativeSyncPolicy.Locator> bodies)throws Exception{
+        String output=NativeProjectionPayload.evaluate(session.context().getCacheDir(),input,
+                slots -> NativeProjectionCacheFiles.write(slots,cache,revisions,guard::check),
+                (writer,bytesWritten) -> writeSnapshot(writer,kind,bodies),
+                stream -> active.evaluate(script,stream,this::remaining));
+        remaining();
+        return JsonParser.parseString(output).getAsJsonObject();
+    }
+    private void writeSnapshot(JsonWriter writer,String kind,List<NativeSyncPolicy.Locator> bodies) throws Exception {
+        Set<String> cached=new HashSet<>();
+        Gson gson=new Gson();
+        writer.name("snapshot").beginObject();
+        writer.name("resources").beginArray();
+        NativeResourceCache.SnapshotEntry append=entry->{
+            gson.toJson(entry,NativeSyncPolicy.Entry.class,writer);
+            cached.add(entry.href());
+            localBodies++;
+        };
+        if(denial==null){
+            var resources=session.cacheBatch(guard);
+            if(bodies==null)resources.visitSnapshot(kind,Set.of(),append);
+            else for(var locator:bodies){
+                var entry=resources.get(locator);
+                if(entry!=null)append.accept(entry);
+            }
+        }
+        writer.endArray();
+        writer.name("replies").beginArray();
+        for(var reply:replies.values()){
+            remaining();
+            if(!"GET".equals(reply.get("method").getAsString())||!cached.contains(reply.get("url").getAsString()))
+                gson.toJson(reply,writer);
+        }
+        writer.endArray().endObject();
     }
     void deny(String kind,String code,String collection)throws Exception{
         NativeSyncRuntime.cacheOperation(()->{
             NativeSyncRuntime.denyRead(session,kind,code,collection);
             return null;
         });
-        session.cacheBatch(guard).invalidateInventories("AUTH".equals(code)?"dav":kind,"AUTH".equals(code)?null:collection);
-        // Always invalidate the disposable launch view first, including old providers and interrupted projection.
-        String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());String launch=NativeLoginFlow.digest("launch\0"+key);
+        // An indexed view may exist without a legacy launch slot. Revoke both
+        // under the same publication fence before reading or rotating archives.
+        String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
+        String launch=NativeLoginFlow.digest("launch\0"+key);
         NativeCacheFile cache=new NativeCacheFile(session.context());
-        NativeSyncRuntime.commitBackground(session,()->{for(int slot=0;slot<2;slot++)cache.remove("cache/"+launch+"."+slot+".json",guard::check);});
+        NativeSyncRuntime.commitBackground(session,()->{
+            new NativeSourceViewStore(NativeSyncDatabase.forContext(session.context()),key,guard::check).execute("clear",new JsonObject());
+            for(int slot=0;slot<2;slot++)cache.remove("cache/"+launch+"."+slot+".json",guard::check);
+        });
+        var resources=session.cacheBatch(guard);
+        if("AUTH".equals(code))resources.clear();
+        else {
+            resources.invalidateInventories(kind,collection);
+            if(collection==null)resources.retain(kind,Set.of());
+            else resources.prune(kind,collection,Set.of());
+        }
         denial=new JsonObject();denial.addProperty("code",code);if(collection==null)denial.add("collection",JsonNull.INSTANCE);else denial.addProperty("collection",collection);
         replies.clear();NativeSyncRuntime.projection(session,kind,"incomplete",null);project(kind);
     }

@@ -2,13 +2,26 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
 import {normalizeWidgetConfig} from '@nextspace/core/widgets.mjs'
-import {createWidgetPublisher,resolveWidgetAction} from '../src/widgets.mjs'
+import {createWidgetPublisher,resolveWidgetAction,widgetPublication} from '../src/widgets.mjs'
 
 const options={accountKey:'fixture',now:Date.parse('2026-11-23T12:00:00Z'),timeZone:'UTC',locale:'en'}
 const config=extra=>normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page:'list',...extra})
 function fixture(){return {...createEmptyState(),records:[{id:'task',source:'tasks',kind:'task',collectionId:'tasks',title:'Prepare notes',due:'2026-11-23'}],collections:[{id:'tasks',source:'tasks',title:'Example tasks'}]}}
 const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve}}
 const timers=()=>({pending:new Map(),setTimeout(fn){const id={};this.pending.set(id,fn);return id},clearTimeout(id){this.pending.delete(id)}})
+
+test('a folded date refills the local launcher List from the next dates and expands after rereading the widget settings',()=>{
+ const state=fixture()
+ state.records=Array.from({length:60},(_,i)=>({...state.records[0],id:'work-'+i,title:'Work '+i,
+   start:'2026-11-18',due:i<30?'2026-11-22':'2026-11-24'}))
+ const saved=config(), closed={...saved,collapsedListGroups:['heading:overdue']}
+ const [folded,expanded]=widgetPublication(state,[closed,saved],options).snapshots
+ const items=folded.rows.filter(row=>row.type==='item')
+ assert.equal(items.length,25)
+ assert.ok(items.every(row=>row.due==='2026-11-24'))
+ assert.equal(folded.rows.find(row=>row.id==='heading:overdue').sectionCount,30)
+ assert.ok(expanded.rows.some(row=>row.due==='2026-11-22'))
+})
 
 test('saved state coalesces into bounded widget publication and forwards the native revision token',async()=>{
  const state=fixture(),hostCalls=[],clock=timers()

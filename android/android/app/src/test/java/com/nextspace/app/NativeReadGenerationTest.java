@@ -6,6 +6,25 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class NativeReadGenerationTest {
+    @Test public void projectionReceiptExpiresOnCoverageAccessOrSettingsChange()throws Exception{
+        var input=new com.google.gson.JsonObject();
+        input.addProperty("now",java.time.Instant.parse("2026-01-03T22:00:00Z").toEpochMilli());
+        input.addProperty("locale","en");input.addProperty("timeZone","Europe/Budapest");input.addProperty("configRevision",3);
+        input.add("readDenials",new com.google.gson.JsonArray());
+        var slots=Map.of("archive","a","edits","b","settings","c");
+        String old=NativeHeadlessProjector.localStamp(slots,input);
+        input.addProperty("now",java.time.Instant.parse("2026-01-03T22:01:00Z").toEpochMilli());
+        assertEquals(old,NativeHeadlessProjector.localStamp(slots,input));
+        assertNotEquals(old,NativeHeadlessProjector.localStamp(Map.of("archive","a","edits","b","settings","changed"),input));
+        input.addProperty("now",java.time.Instant.parse("2026-01-03T23:00:00Z").toEpochMilli());
+        String localTomorrow=NativeHeadlessProjector.localStamp(slots,input);
+        assertNotEquals(old,localTomorrow);
+        input.addProperty("now",java.time.Instant.parse("2026-01-04T00:01:00Z").toEpochMilli());
+        String utcTomorrow=NativeHeadlessProjector.localStamp(slots,input);
+        assertNotEquals(localTomorrow,utcTomorrow);
+        input.getAsJsonArray("readDenials").add("denied");
+        assertNotEquals(utcTomorrow,NativeHeadlessProjector.localStamp(slots,input));
+    }
     @Test public void permissionScopeComesFromTheActualDeniedEndpoint()throws Exception{
         String base="https://cloud.example/nextcloud";
         assertEquals(base+"/remote.php/dav/calendars/user/work/",NativeSyncPolicy.deniedCollection(base,"dav",base+"/remote.php/dav/calendars/user/work/event.ics"));

@@ -2,6 +2,7 @@
 export const webProblem = (message, code = 'NEXTCLOUD') => Object.assign(new Error(message), {code})
 const nativePaths = /^(?:remote\.php\/dav(?:\/|$)|ocs\/v[12]\.php\/(?:cloud\/(?:user|capabilities)(?:\/|$)|apps\/(?:collectives|files_sharing|related_resources)(?:\/|$))|(?:index\.php\/)?apps\/(?:deck|notes|theming)(?:\/|$)|(?:index\.php\/)?settings\/user\/theming$)/
 const methods = new Set(['GET','HEAD','POST','PUT','DELETE','PROPFIND','REPORT','MKCOL','PROPPATCH','SEARCH'])
+const deckCommentsPath = /^ocs\/v2\.php\/apps\/deck\/api\/v1\.0\/cards\/[1-9]\d*\/comments$/
 const safeUrl = (value, base) => {
   if (typeof value !== 'string' || /[\\\u0000-\u001f]/.test(value) || /(?:^|\/)(?:\.|%2e){1,2}(?:\/|%2f|$)/i.test(value) || /%2f|%5c/i.test(value)) throw webProblem('Unsafe Nextcloud request path.', 'SECURITY')
   const url = new URL(value, base)
@@ -28,7 +29,9 @@ export function createSessionTransport({fetch: fetcher, origin, sessionUrl, requ
     if (!isSession) {
       if (!identity) throw webProblem('Check your Nextcloud session first.', 'AUTH')
       const prefix = new URL(identity.serverUrl).pathname.replace(/\/$/, '') + '/'
-      if (!target.pathname.startsWith(prefix) || !nativePaths.test(target.pathname.slice(prefix.length))) throw webProblem('This request is outside the supported Nextcloud APIs.', 'SECURITY')
+      const path = target.pathname.slice(prefix.length)
+      const supported = nativePaths.test(path) || method === 'GET' && deckCommentsPath.test(path)
+      if (!target.pathname.startsWith(prefix) || !supported) throw webProblem('This request is outside the supported Nextcloud APIs.', 'SECURITY')
     }
     const token = requestToken?.()
     if (typeof token !== 'string' || !token.trim()) { expire('Your Nextcloud session token is unavailable. Reload this page.'); throw webProblem('Nextcloud session token unavailable.', 'AUTH') }

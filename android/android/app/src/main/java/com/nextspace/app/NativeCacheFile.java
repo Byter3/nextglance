@@ -2,6 +2,7 @@ package com.nextspace.app;
 
 import android.content.Context;
 import java.io.File;
+import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.RandomAccessFile;
 import java.nio.charset.StandardCharsets;
@@ -9,10 +10,12 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.zip.GZIPInputStream;
 
 /** Streams bounded staging parts into app-private SQLite slots. The worker validates envelopes. */
 final class NativeCacheFile {
     static final int CHUNK = 256 * 1024, MAX = 50 * 1024 * 1024;
+    static final int MAX_GZIP_BLOCK = 4 * CHUNK;
     private static final long STAGE_TTL_MS = 120_000;
 
     interface Guard { void check() throws Exception; }
@@ -127,6 +130,29 @@ final class NativeCacheFile {
         Stage stage = stage(path, token, epoch, owner);
         if (bytes.length > CHUNK || offset != stage.file.length() || offset + bytes.length > stage.size)
             throw error("CACHE_FORMAT", "Invalid sequential cache chunk.");
+        try (RandomAccessFile output = new RandomAccessFile(stage.file, "rw")) {
+            output.seek(offset);
+            output.write(bytes);
+        }
+        guard.check();
+    }
+
+    synchronized void appendGzip(String path, String token, long epoch, String owner, long offset, int expected, byte[] compressed, Guard guard) throws Exception {
+        guard.check();
+        Stage stage = stage(path, token, epoch, owner);
+        if (compressed.length == 0 || compressed.length > CHUNK || expected <= 0 || expected > MAX_GZIP_BLOCK ||
+                offset != stage.file.length() || offset + expected > stage.size) throw error("CACHE_FORMAT", "Invalid compressed cache block.");
+        byte[] bytes = new byte[expected];
+        try (GZIPInputStream stream = new GZIPInputStream(new ByteArrayInputStream(compressed))) {
+            int position = 0;
+            while (position < bytes.length) {
+                int count = stream.read(bytes, position, bytes.length - position);
+                if (count < 0) throw error("CACHE_FORMAT", "Incomplete compressed cache block.");
+                position += count;
+            }
+            if (stream.read() != -1) throw error("CACHE_FORMAT", "Oversized compressed cache block.");
+        }
+        guard.check();
         try (RandomAccessFile output = new RandomAccessFile(stage.file, "rw")) {
             output.seek(offset);
             output.write(bytes);

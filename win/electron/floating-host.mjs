@@ -1,0 +1,456 @@
+import {fileURLToPath} from 'node:url'
+import {randomUUID} from 'node:crypto'
+import {release} from 'node:os'
+import {widgetAppearance} from '@nextspace/core/theme-cache.mjs'
+import {floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core/floating-windows.mjs'
+import {FloatingLibrary,ItemWindowSession,visibleBounds} from './floating-library.mjs'
+import {FloatingWorker} from './floating-worker.mjs'
+import {floatingItems} from './floating-items.mjs'
+import security from './security.cjs'
+
+const icon = fileURLToPath(new URL('./icon.ico',import.meta.url))
+const preload = fileURLToPath(new URL('./floating-preload.cjs',import.meta.url))
+const itemPreload = fileURLToPath(new URL('./item-preload.cjs',import.meta.url))
+const itemKey = id => 'item:'+id
+const itemAccount = snapshot => JSON.stringify([snapshot.connection?.serverUrl,snapshot.connection?.username])
+
+// DWM's background material API is available from Windows 11 22H2.
+export function floatingAcrylicEnabled(windowsBuild,transparency,nativeTheme) {
+  return windowsBuild>=22621 && transparency>0 && !nativeTheme?.inForcedColorsMode &&
+    !nativeTheme?.shouldUseHighContrastColors && !nativeTheme?.prefersReducedTransparency
+}
+
+export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
+  const children = new Map()
+  let items, pendingItem
+  let library, owner, tray, pendingAction, lastState, publishTimer, midnightTimer, quitting = false, quitReady = false
+  let worker, publication, version=0, snapshotVersion=0, seenCache, seenPresentation, seenDenials
+  const current = lib => lib && library === lib && owner === getStore()
+  const sessionEnding=()=>{quitting=quitReady=true}
+  const report = error => dialog.showErrorBox('Floating windows',error?.message?.startsWith('Saved floating') ? error.message : 'The window settings could not be saved or opened. Check your local storage and try again.')
+  const showMain = () => {
+    const main = getMain()
+    if (!main || main.isDestroyed()) return
+    if (main.isMinimized()) main.restore()
+    main.show()
+    main.focus()
+  }
+  const definitions = () => library.windows.map(({id,title,page,scopeId,options}) => ({id,title,page,scopeId,...(options ? {options} : {}),open:children.has(id)}))
+  const options = () => ({accountKey:owner.scope,now:Date.now(),timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,locale:app.getLocale()})
+  const config = row => ({...floatingWindowConfig(row,owner.scope,row.generation),
+    ...(row.page==='list' && row.collapsedListGroups?.length ? {collapsedListGroups:row.collapsedListGroups} : {})})
+  const useGlass = cfg => floatingAcrylicEnabled(windowsBuild,cfg.transparency,nativeTheme)
+  const entry = (item=false) => new URL(item?'item.html':'floating.html',getEntryUrl()).href
+  function readable(snapshot) {
+    if (!snapshot.statuses.some(status=>status.permissionDenied || status.revokedCollectionIds?.length)) return snapshot
+    const allowed = row => !security.deniedSource(snapshot.statuses,row.source,row.collectionId ?? row.id)
+    return {...snapshot,records:snapshot.records.filter(allowed),collections:snapshot.collections.filter(allowed)}
+  }
+  const projector = () => worker && !worker.closed ? worker : (worker=createWorker())
+  function availableRecord(snapshot,id,index) {
+    const alias=Object.hasOwn(snapshot.recordIdAliases || {},id) ? snapshot.recordIdAliases[id] : undefined
+    const lookup=key=>index ? index.get(key) : snapshot.records.find(row=>row.id===key)
+    const record=lookup(id) || (alias && lookup(alias))
+    return record && !security.deniedSource(snapshot.statuses,record.source,record.collectionId) ? record : null
+  }
+  function applyBackdrop(child,cfg) {
+    const requested = useGlass(cfg)
+    if (child.requestedGlass !== requested) {
+      child.requestedGlass = requested
+      child.glass = false
+      if (requested) {
+        try {
+          child.window.setBackgroundMaterial('acrylic')
+          child.window.setBackgroundColor('#00000000')
+          child.glass = true
+        } catch { /* The compositor may be unavailable even on supported Windows. */ }
+      }
+      if (!child.glass) {
+        try {child.window.setBackgroundMaterial('none')} catch { /* Unsupported compositor. */ }
+        child.window.setBackgroundColor('#172431')
+      }
+    }
+    return child.glass
+  }
+  function stopProjection(){
+    clearTimeout(publishTimer);clearTimeout(midnightTimer)
+    publishTimer=midnightTimer=lastState=publication=seenCache=seenPresentation=seenDenials=undefined
+    version++
+    worker?.close();worker=undefined
+  }
+  function trayMenu() {
+    if (!tray) return
+    const lib = library, saved = lib?.windows || []
+    tray.setContextMenu(Menu.buildFromTemplate([
+      {label:'Show NextGlance',click:showMain},
+      ...(saved.length ? [{label:'Floating windows',submenu:saved.map(row => ({label:row.title.replaceAll('&','&&'),click:() => {if(current(lib))void open(row.id).catch(report)}}))}] : []),
+      {type:'separator'},{label:'Quit NextGlance',click:() => app.quit()},
+    ]))
+  }
+  function scheduleMidnight() {
+    clearTimeout(midnightTimer)
+    if (!children.size) return
+    const next = new Date()
+    next.setHours(24,0,0,100)
+    midnightTimer = setTimeout(invalidate,Math.max(1,next.getTime()-Date.now()))
+    midnightTimer.unref()
+  }
+  async function publish() {
+    clearTimeout(publishTimer); publishTimer = undefined
+    if(publication)return publication
+    if (!current(library) || !children.size) return
+    const lib=library,stampVersion=version
+    // Capture only windows needing a projection and fence each result against
+    // its own requested revision, including close/reopen of the same ID.
+    const requested=new Map()
+    for (const [id,child] of children) if (child.prepared!==child.revision) requested.set(id,child.revision)
+    if (!requested.size) return
+    const snapshot=readable(lastState || getState())
+    const rows=lib.windows.filter(row=>requested.has(row.id))
+    const appearance = widgetAppearance(snapshot)
+    const configs = rows.map(config)
+    const openItems=items.windows.filter(row=>requested.has(itemKey(row.id)))
+    const work=projector().run(snapshot,configs,{...options(),itemIds:openItems.map(row=>row.recordId || row.id)},undefined,'project',lastState ? snapshotVersion : undefined).then(result=>{
+      if (!current(lib)) return
+      const projections=openItems.length ? result.pages : result
+      openItems.forEach((row,index)=>{
+        const child=children.get(itemKey(row.id))
+        if (!child || child.window.isDestroyed() || child.revision!==requested.get(itemKey(row.id))) return
+        const record=result.items[index]
+        if (record && record.id!==(row.recordId || row.id)) {
+          child.recordId=record.id
+          void items.update(row.id,{recordId:record.id}).catch(report)
+        }
+        const glass=applyBackdrop(child,{transparency:32})
+        const data={record,appearance,pinned:row.pinned,glass}
+        const stamp=JSON.stringify(data)
+        child.prepared=child.revision
+        if (stamp===child.stamp) return
+        child.stamp=stamp; child.data=data
+        child.window.setTitle(record?.title || 'Item unavailable')
+        if(child.window.webContents.getURL()===entry(true)) child.window.webContents.send('nextspace:itemUpdated',data)
+      })
+      rows.forEach((row,index)=>{
+        const child=children.get(row.id),view=projections[index]
+        if(!child || child.window.isDestroyed() || child.revision!==requested.get(row.id))return
+        const glass=applyBackdrop(child,configs[index])
+        const stamp=JSON.stringify([view.fingerprint,appearance,row.pinned,row.generation,glass,row.collapsedListGroups])
+        child.prepared=child.revision
+        if(child.stamp===stamp)return
+        child.stamp=stamp; child.data={windowId:row.id,view,config:configs[index],appearance,pinned:row.pinned,glass}
+        if(child.window.webContents.getURL()===entry())child.window.webContents.send('nextspace:floatUpdated',child.data)
+      })
+      scheduleMidnight()
+    })
+    publication=work
+    try {await work}
+    finally{
+      if(publication===work){
+        publication=undefined
+        if(stampVersion!==version && children.size)schedule()
+      }
+    }
+  }
+  function schedule(){
+    if(!publication&&!publishTimer)publishTimer=setTimeout(()=>{void publish().catch(()=>{})},50)
+  }
+  function invalidate(){version++;for(const child of children.values())child.revision=version;schedule()}
+  function invalidateChild(child){child.revision=++version;schedule()}
+  function observe(snapshot) {
+    if (!current(library) || !children.size) return
+    // The store replaces its envelope on every source or Space commit. The
+    // public queue, verification flags and theme can also change independently.
+    const presentation=JSON.stringify([snapshot.revision,snapshot.workspace.updatedAt,snapshot.statuses,snapshot.connection?.connected,
+      snapshot.pendingNativeEdits?.map(edit=>[edit.id,edit.status]),widgetAppearance(snapshot)])
+    if(owner.value && seenCache===owner.value && seenPresentation===presentation) return
+    seenCache=owner.value; seenPresentation=presentation
+    const denials=JSON.stringify(snapshot.statuses.filter(status=>status.permissionDenied||status.revokedCollectionIds?.length)
+      .map(status=>[status.source,status.permissionDenied,status.revokedCollectionIds]))
+    let recordIndex
+    for (const child of children.values()) {
+      if (!child.data || child.window.isDestroyed()) continue
+      if (child.item) {
+        const record=child.data.record
+        recordIndex ??= new Map(snapshot.records.map(record=>[record.id,record]))
+        if (record && ((denials!=='[]' && denials!==seenDenials) || !availableRecord(snapshot,record.id,recordIndex) || record.subtasks.some(task=>!availableRecord(snapshot,task.id,recordIndex)))) {
+          child.stamp=undefined;child.data={...child.data,record:null}
+          child.window.setTitle('Item unavailable')
+          if (child.window.webContents.getURL()===entry(true)) child.window.webContents.send('nextspace:itemUpdated',child.data)
+        }
+      } else if(denials!=='[]' && denials!==seenDenials){
+        child.stamp=undefined
+        const old=child.data.view
+        child.data={...child.data,view:{title:old.title,page:old.page,state:'unavailable',message:'Updating available items…',rows:[]}}
+        if(child.window.webContents.getURL()===entry())child.window.webContents.send('nextspace:floatUpdated',child.data)
+      }
+    }
+    seenDenials=denials
+    lastState = snapshot
+    snapshotVersion++
+    invalidate()
+  }
+  const workAreas = () => [screen.getPrimaryDisplay().workArea,...screen.getAllDisplays().map(display => display.workArea)]
+  async function open(id,{focus=true,item=false}={}) {
+    const lib = library
+    const store = item ? items : lib
+    const key = item ? itemKey(id) : id
+    await store.ready
+    if (!current(lib)) throw Error('The active account changed.')
+    const existing = children.get(key)
+    if (existing) {
+      if (focus) { if (existing.window.isMinimized()) existing.window.restore(); existing.window.show(); existing.window.focus() }
+      return
+    }
+    const row = store.windows.find(item => item.id === id)
+    if (!row) throw Error('This saved floating window is unavailable.')
+    const areas=workAreas()
+    // Stagger newly opened sticky notes so each header remains reachable.
+    const offset=item && !row.bounds ? [...children.values()].filter(child=>child.item).length%8*24 : 0
+    const initial=visibleBounds(row.bounds,areas)
+    const bounds=offset ? visibleBounds({...initial,x:initial.x+offset,y:initial.y+offset},areas) : initial
+    const win = new BrowserWindow({...bounds,minWidth:Math.min(300,bounds.width),minHeight:Math.min(180,bounds.height),show:false,
+      icon,title:row.title||'NextGlance',frame:false,backgroundColor:'#00000000',autoHideMenuBar:true,alwaysOnTop:row.pinned,
+      webPreferences:{preload:item?itemPreload:preload,contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,devTools:!app.isPackaged}})
+    const child = {window:win,item,id,recordId:row.recordId || id,revision:++version}
+    applyBackdrop(child,item?{transparency:32}:config(row))
+    children.set(key,child)
+    win.removeMenu()
+    win.webContents.setWindowOpenHandler(() => ({action:'deny'}))
+    win.webContents.on('will-attach-webview',event => event.preventDefault())
+    const guardNavigation=(event,url)=>{if(url!==entry(item))event.preventDefault()}
+    win.webContents.on('will-navigate',guardNavigation)
+    win.webContents.on('will-redirect',guardNavigation)
+    win.once('ready-to-show',() => {if (current(lib)) { if(focus)win.show();else win.showInactive() }})
+    const saveBounds = () => {
+      if (current(lib) && !win.isDestroyed() && !win.isMaximized() && !win.isMinimized())
+        void store.update(id,{bounds:win.getNormalBounds()}).catch(report)
+    }
+    win.on('moved',saveBounds); win.on('resized',saveBounds)
+    win.on('query-session-end',sessionEnding)
+    win.on('session-end',sessionEnding)
+    win.on('close',event => {
+      if (!current(lib) || quitting) return
+      if (item) {
+        // A dismissed sticky must stay dismissed even if the program exits immediately.
+        event.preventDefault()
+        void store.remove(id).then(()=>{if(!win.isDestroyed())win.destroy()}).catch(report)
+      } else void store.update(id,{bounds:win.getNormalBounds(),open:false}).catch(report)
+    })
+    win.on('closed',() => {
+      if (children.get(key) !== child) return
+      children.delete(key); if(!children.size)stopProjection()
+    })
+    try {
+      if (!item) await lib.update(id,{open:true})
+      if (!current(lib) || win.isDestroyed()) return
+      await win.loadURL(entry(item))
+    } catch (error) {
+      if (!win.isDestroyed()) win.destroy()
+      if (current(lib) && !item) await lib.update(id,{open:false})
+      throw error
+    }
+  }
+  function activate(next) {
+    if (owner === next) return
+    owner = next
+    pendingAction = pendingItem = lastState = undefined
+    stopProjection()
+    for (const {window} of [...children.values()]) window.destroy()
+    children.clear()
+    if (!next?.directory || !next.scope) {items=library=undefined;trayMenu();return}
+    const lib = new FloatingLibrary(next.directory,{writeJson,newId:randomUUID})
+    library = lib
+    items = new ItemWindowSession(next.directory,{writeJson})
+    void items.ready.then(()=>current(lib) && Promise.all(items.windows.map(row=>open(row.id,{item:true,focus:false})))).catch(report)
+    trayMenu()
+    void lib.ready.then(async () => {
+      if (!current(lib)) return
+      trayMenu()
+      await Promise.all(lib.windows.filter(row=>row.open).map(row=>open(row.id,{focus:false})))
+    }).catch(report)
+  }
+  async function manage(event,action,value,input) {
+    if (!security.trustedSender(event,getMain()?.webContents,getEntryUrl())) throw Error('Window access denied.')
+    const lib = library
+    if (!lib) {
+      if(action === 'list')return []
+      if(action === 'take' || action === 'takeItem')return null
+      throw Error('Reconnect the saved account to manage floating windows.')
+    }
+    await (action==='openItem'||action==='takeItem'?items:lib).ready
+    if (!current(lib)) throw Error('The active account changed.')
+    if (action === 'openItem') {
+      const session=items
+      await session.ready
+      if (!current(lib)) throw Error('The active account changed.')
+      const snapshot=getState()
+      const record=availableRecord(snapshot,value)
+      if (itemAccount(snapshot)!==input || !record) throw Error('This item is unavailable.')
+      const existing=session.windows.find(row=>row.recordId===record.id || snapshot.recordIdAliases?.[row.recordId || row.id]===record.id)
+      const id=existing?.id || record.id
+      await session.add(id)
+      if (current(lib)) await open(id,{item:true})
+      return
+    }
+    if (action === 'takeItem') {
+      const request=pendingItem
+      pendingItem=undefined
+      if (!request) return null
+      const snapshot=getState()
+      const result=checkItemNavigation(request.child,request.recordId,snapshot)
+      return result ? {recordId:result.id,account:itemAccount(snapshot)} : null
+    }
+    if (action === 'take') {
+      const request = pendingAction
+      pendingAction = undefined
+      return request && lib.windows.some(row=>row.id === request.id && row.generation===request.payload.config.generation) ? request.payload : null
+    }
+    if (action === 'catalog') {
+      const state = getState(), access = JSON.stringify(state.statuses)
+      const reader = children.size ? projector() : createWorker()
+      try {
+        const catalog = await reader.run(readable(state),[],options(),undefined,'catalog')
+        if (!current(lib) || access!==JSON.stringify(getState().statuses)) throw Error('Available sources changed. Reopen the floating window settings.')
+        return catalog
+      } finally {if (reader!==worker) reader.close()}
+    }
+    if (action === 'create') {
+      const draft = normalizeFloatingWindowDraft(value)
+      if (!draft || draft.scopeId !== 'all' && !getState().workspace.spaces.some(space=>space.id===draft.scopeId)) throw Error('Choose an available Space and page.')
+      const id = await lib.create(draft)
+      if(current(lib)) { trayMenu(); await open(id) }
+    } else if (action === 'update') {
+      const original=lib.windows.find(row=>row.id===value)
+      const draft=normalizeFloatingWindowDraft(input)
+      if (!original || !draft) throw Error('This saved floating window is unavailable.')
+      if (draft.scopeId!==original.scopeId && draft.scopeId!=='all' && !getState().workspace.spaces.some(space=>space.id===draft.scopeId)) throw Error('Choose an available Space.')
+      await lib.configure(value,draft)
+      if (current(lib)) {
+        if (pendingAction?.id===value) pendingAction=undefined
+        const child=children.get(value)
+        if (child) {
+          child.window.setTitle(draft.title)
+          const cfg=config(lib.windows.find(row=>row.id===value))
+          const glass=applyBackdrop(child,cfg)
+          if (child.data) {
+            child.stamp=undefined
+            child.data={...child.data,config:cfg,glass,view:{title:draft.title,page:draft.page,state:'unavailable',message:'Updating this view…',rows:[]}}
+            if (child.window.webContents.getURL()===entry()) child.window.webContents.send('nextspace:floatUpdated',child.data)
+          }
+          invalidateChild(child)
+        }
+        trayMenu()
+      }
+    } else if (action === 'open') await open(value)
+    else if (action === 'remove') {
+      await lib.remove(value)
+      if(current(lib)){if(pendingAction?.id===value)pendingAction=undefined;children.get(value)?.window.destroy();trayMenu()}
+    }
+    if (!current(lib)) throw Error('The active account changed.')
+    return definitions()
+  }
+  for (const [name,act] of Object.entries({listFloatingWindows:'list',listFloatingWindowOptions:'catalog',createFloatingWindow:'create',updateFloatingWindow:'update',openFloatingWindow:'open',removeFloatingWindow:'remove',takeFloatingAction:'take',openItemWindow:'openItem',takeItemWindowNavigation:'takeItem'}))
+    ipcMain.handle('nextspace:'+name,(event,value,input)=>manage(event,act,value,input))
+  async function childAction(event,action,value) {
+    const lib = library
+    const found = [...children.entries()].find(([,child]) => !child.item && security.trustedSender(event,child.window.webContents,entry()))
+    if (!current(lib) || !found) throw Error('Floating window access denied.')
+    const [id,child] = found, row = lib.windows.find(item => item.id===id)
+    if (!row) throw Error('This floating window was removed.')
+    if (action === 'configure') {
+      showMain(); getMain()?.webContents.send('nextspace:floatingSettings',id)
+      return
+    }
+    if (action === 'close') {child.window.close(); return}
+    if (action === 'read') {
+      while(current(lib) && children.get(id)===child && !child.data)await publish()
+      if(!current(lib) || !child.data)throw Error('The active window changed.')
+      return child.data
+    }
+    if (action === 'pin') {
+      if (typeof value !== 'boolean') throw Error('Invalid pin setting.')
+      await lib.update(id,{pinned:value})
+      if (!current(lib) || child.window.isDestroyed()) return
+      child.window.setAlwaysOnTop(value)
+      if(child.data){child.data={...child.data,pinned:value};child.window.webContents.send('nextspace:floatUpdated',child.data)}
+      invalidateChild(child);return
+    }
+    if (action === 'foldGroup') {
+      if (row.page !== 'list' || child.data?.config.generation !== value?.generation ||
+          !child.data?.view.rows.some(item=>item.type==='heading' && item.id===value.heading)) {
+        throw Error('This List changed. Choose the group again.')
+      }
+      await lib.setListGroupCollapsed(id,value.generation,value.heading,value.collapsed)
+      if (current(lib) && children.get(id)===child) invalidateChild(child)
+      return
+    }
+    const checked = config(row), opts = options(), snapshot = readable(getState())
+    const requested = action==='date' ? {action:'date',date:value} : action==='create' ? {action:'create',kind:value} :
+      value===undefined ? {action:'open'} : {action:'item',recordId:value}
+    const intent = {widgetId:checked.widgetId,generation:checked.generation,accountKey:opts.accountKey,...requested}
+    const started=version
+    const navigation = await projector().run(snapshot,[checked],opts,intent)
+    if(!current(lib) || children.get(id)!==child || started!==version)throw Error('The window changed. Select the item again.')
+    if (!navigation.ok) throw Error(navigation.message || 'This item is unavailable.')
+    pendingAction = {id,payload:{action:intent,config:checked,accountKey:opts.accountKey}}
+    showMain(); getMain()?.webContents.send('nextspace:floatingNavigation')
+  }
+  for (const act of ['read','pin','close','navigate','date','create','configure','foldGroup']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
+  function checkItemNavigation(child,recordId,snapshot) {
+    if (children.get(itemKey(child.id))!==child) return null
+    const card=availableRecord(snapshot,child.recordId)
+    if (!card) return null
+    if (recordId===card.id) return card
+    // Revalidate the parent assignment at the time of this action.
+    const record=availableRecord(snapshot,recordId)
+    if (!record || card.kind!=='card' || record.kind!=='task') return null
+    const view=floatingItems(readable(snapshot),[card.id])[0]
+    return view?.subtasks.some(row=>row.id===record.id) ? record : null
+  }
+  async function itemAction(event,action,value) {
+    const lib=library
+    const child=[...children.values()].find(child=>child.item && security.trustedSender(event,child.window.webContents,entry(true)))
+    if (!current(lib) || !child) throw Error('Item window access denied.')
+    if (action==='close') {child.window.close(); return}
+    if (action==='pin') {
+      if (typeof value!=='boolean') throw Error('Invalid pin setting.')
+      await items.update(child.id,{pinned:value})
+      if (current(lib) && !child.window.isDestroyed()) {child.window.setAlwaysOnTop(value);invalidateChild(child)}
+      return
+    }
+    if (action==='read') {
+      while(current(lib) && children.get(itemKey(child.id))===child && !child.data) await publish()
+      if (!current(lib) || children.get(itemKey(child.id))!==child || !child.data) throw Error('This item window closed.')
+      return child.data
+    }
+    const snapshot=getState()
+    const record=checkItemNavigation(child,value,snapshot)
+    if (!record) throw Error('This item is unavailable.')
+    pendingItem={child,recordId:record.id}
+    showMain();getMain()?.webContents.send('nextspace:itemWindowNavigation')
+  }
+  for (const act of ['read','pin','close','navigate']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
+  tray = new Tray(icon)
+  tray.setToolTip('NextGlance'); tray.on('click',showMain); trayMenu()
+  app.on('before-quit',event=>{
+    if (quitReady || !library) {quitting=true;return}
+    event.preventDefault()
+    if (quitting) return
+    quitting = true
+    const bounds = new Map([...children].map(([id,child])=>[id,child.window.getNormalBounds()]))
+    // Close and resize saves can still be queued when the tray Quit is clicked.
+    // Wait for their atomic writes and capture the final geometry before exit.
+    const saveBounds=(store,key)=>store.change(rows=>rows.some(row=>bounds.has(key(row.id))) ? rows.map(row=>bounds.has(key(row.id))?{...row,bounds:bounds.get(key(row.id))}:row) : rows)
+    void Promise.all([saveBounds(library,id=>id),saveBounds(items,itemKey)])
+      .catch(report).finally(()=>{quitReady=true;app.quit()})
+  })
+  const themeChanged=()=>{if(children.size)invalidate()}
+  nativeTheme?.on('updated',themeChanged)
+  app.on('will-quit',()=>{nativeTheme?.off('updated',themeChanged);stopProjection();tray.destroy()})
+  return {activate,observe,showMain,
+    closeMain(event){if (!quitting){event.preventDefault();getMain().hide()}},
+    cancelQuit(){quitting=quitReady=false;showMain()},
+    sessionEnding,
+    plannerSaved(){if (children.size)observe(getState())},
+  }
+}

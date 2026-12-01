@@ -2,9 +2,9 @@
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {Clock3,PanelRightClose,PanelRightOpen} from 'lucide-vue-next'
 import type {RecordTag,WorkspaceRecord} from '@nextspace/contracts'
-import {restoreUnscheduledPresentation,changeUnscheduledPresentation,unscheduledTrayVisible} from '@nextspace/core/unscheduled-presentation.mjs'
+import {restoreUnscheduledPresentation,savedUnscheduledPresentation,changeUnscheduledPresentation,unscheduledTrayVisible,type InlinePreferenceKey} from '@nextspace/core/unscheduled-presentation.mjs'
 import RecordTagMarkers from './RecordTagMarkers.vue'
-const props=withDefaults(defineProps<{records:WorkspaceRecord[];selectedId?:string|null;hoveredId?:string|null;relatedIds?:ReadonlySet<string>;highlightedIds?:ReadonlySet<string>;preferenceKey?:string;persistPresentation?:boolean;disabled?:boolean;allowInline?:boolean;defaultInline?:boolean;colorFor?:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[]}>(),{persistPresentation:true,disabled:false,allowInline:false,defaultInline:false})
+const props=withDefaults(defineProps<{records:WorkspaceRecord[];selectedId?:string|null;hoveredId?:string|null;relatedIds?:ReadonlySet<string>;highlightedIds?:ReadonlySet<string>;preferenceKey?:string;persistPresentation?:boolean;disabled?:boolean;allowInline?:boolean;defaultInline?:boolean;inlinePreferenceKey?:InlinePreferenceKey;colorFor?:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[]}>(),{persistPresentation:true,disabled:false,allowInline:false,defaultInline:false})
 const emit=defineEmits<{open:[record:WorkspaceRecord];placement:[inline:boolean];hover:[id:string|null,event:PointerEvent|FocusEvent]}>()
 const root=ref<HTMLElement>(),list=ref<HTMLElement>(),containerWidth=ref(1000),first=ref(0),active=ref(false)
 const presentation=ref(restoreUnscheduledPresentation(null,props))
@@ -18,14 +18,14 @@ const width=computed(()=>Math.round(Math.max(minimum.value,Math.min(maximum.valu
 const visible=computed(()=>unscheduledTrayVisible(presentation.value,props.records.length,props.disabled))
 const key=computed(()=>props.preferenceKey?`nextspace.unscheduled-tray.v1:${props.preferenceKey}`:null)
 let observer:ResizeObserver|undefined,drag:{id:number;x:number;width:number;target:HTMLElement}|undefined
-function persist(){if(!props.persistPresentation||!key.value)return;try{localStorage.setItem(key.value,JSON.stringify(presentation.value))}catch{/* Presentation remains usable in this session. */}}
+function persist(){if(!props.persistPresentation||!key.value)return;try{localStorage.setItem(key.value,JSON.stringify(savedUnscheduledPresentation(presentation.value,props.inlinePreferenceKey)))}catch{/* Presentation remains usable in this session. */}}
 function restore(){
   let saved:unknown=null;first.value=0
   if(props.persistPresentation&&key.value)try{saved=JSON.parse(localStorage.getItem(key.value)||'null')}catch{/* Ignore damaged presentation geometry only. */}
   presentation.value=restoreUnscheduledPresentation(saved,props)
   emit('placement',inlineItems.value)
 }
-watch(()=>[key.value,props.persistPresentation,props.defaultInline,props.allowInline],restore,{immediate:true})
+watch(()=>[key.value,props.persistPresentation,props.defaultInline,props.allowInline,props.inlinePreferenceKey],restore,{immediate:true})
 function show(){presentation.value=changeUnscheduledPresentation(presentation.value,{type:'show'});persist()}
 function hide(){presentation.value=changeUnscheduledPresentation(presentation.value,{type:'hide'});persist()}
 function setInline(value:boolean){presentation.value=changeUnscheduledPresentation(presentation.value,{type:'inline',value});emit('placement',value);persist()}

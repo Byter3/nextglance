@@ -5,8 +5,9 @@ import {mkdtemp,rm,readFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {WorkspaceStore,accountScope} from '@nextspace/nextcloud-node/workspace.mjs'
-import {FolderWorkspaceClient,splitWorkspace,assembleWorkspace,sharedFolderHash,plannerPublicationDocuments,acknowledgePlannerDocuments} from '@nextspace/nextcloud-node/planner-folder.mjs'
+import {ChecklistFolderWorkspaceClient,FolderWorkspaceClient,splitWorkspace,assembleWorkspace,sharedFolderHash,plannerPublicationDocuments,acknowledgePlannerDocuments} from '@nextspace/nextcloud-node/planner-folder.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
+import {projectNativeIdentities} from '@nextspace/core/identity.mjs'
 import {mergeWorkspaces} from '@nextspace/core/workspace-merge.mjs'
 
 const clone=value=>structuredClone(value)
@@ -48,6 +49,166 @@ function cloud(initialLegacy=null){
   api.legacyClient={readWorkspace:api.readWorkspace,writeWorkspace:api.writeWorkspace}
   return api
 }
+
+function documentCache() {
+  const values = new Map()
+  return {
+    values,
+    async readDocuments(generation, rows) {
+      assert.ok(rows.length <= 64)
+      return rows.flatMap(({path, etag}) => {
+        const row = values.get(`${generation}/${path}`)
+        return row?.etag === etag ? [clone(row)] : []
+      })
+    },
+    async saveDocuments(generation, rows) {
+      for (const row of rows) values.set(`${generation}/${row.path}`, clone(row))
+    },
+  }
+}
+
+test('large checklist planner reads resume partial inventory contributions and reuse normal sync envelopes', async () => {
+  const remote = cloud(), saved = documentCache(), workspace = createPlannerWorkspace()
+  const card = {id:'old-card', source:'deck', kind:'card', identity:{source:'deck',key:'0000000000000001:deck:21'}}
+  const cardId = projectNativeIdentities(workspace, [card]).records[0].id
+  for (let index = 0; index < 1550; index++) workspace.properties[`fixture-${index}`] = {estimate:index}
+  const initialize = new FolderWorkspaceClient(remote)
+  const empty = await initialize.readWorkspace()
+  await initialize.writeWorkspace(workspace, empty.etag)
+
+  const oldRead = remote.readPlannerFile
+  let remaining = 37
+  remote.readPlannerFile = async path => {
+    if (path.includes('/properties/') && --remaining < 0) throw Object.assign(new Error('Fixture disconnect'), {code:'NETWORK'})
+    return oldRead(path)
+  }
+  await assert.rejects(new FolderWorkspaceClient(remote, saved).readWorkspace(), {code:'NETWORK'})
+  const retained = [...saved.values.keys()].filter(path => path.includes('/properties/'))
+  assert.equal(retained.length, 37)
+  remote.readPlannerFile = oldRead
+  remote.reads.length = 0
+  await new FolderWorkspaceClient(remote, saved).readWorkspace()
+  assert.equal(remote.reads.filter(path => path.includes('/properties/')).length, 1550 - retained.length)
+  assert.equal(retained.some(path => remote.reads.includes(path)), false)
+
+  const next = new ChecklistFolderWorkspaceClient(remote, card, saved)
+  remote.reads.length = 0
+  const verified = await next.readWorkspace()
+  assert.equal(verified.workspace.properties['fixture-1299'].estimate, 1299)
+  assert.equal(remote.reads.filter(path => path.includes('/properties/')).length, 0)
+  const unrelated = remote.pathFor('property', 'fixture-13')
+  remote.mutate(unrelated, document => ({...document, value:{estimate:42}}))
+  const before = remote.writes.length
+  verified.workspace.properties[cardId] = {cardTasks:{}}
+  const receipt = await next.writeWorkspace(verified.workspace, verified.etag)
+  assert.equal(receipt.workspace.properties['fixture-13'].estimate, 42)
+  assert.deepEqual(remote.reads.filter(path => path.includes('/properties/')), [unrelated])
+  assert.deepEqual(remote.writes.slice(before).map(write => write.document.key), [cardId])
+  const writeAttempts = remote.attempts.length
+  receipt.workspace.properties['fixture-14'].estimate = 70
+  await assert.rejects(next.writeWorkspace(receipt.workspace, receipt.etag), {code:'FOLDER_CONFLICT'})
+  assert.equal(remote.attempts.length, writeAttempts)
+  remote.files.delete(remote.pathFor('property', 'fixture-15'))
+  await assert.rejects(next.readWorkspace(), {code:'FOLDER_MISSING'})
+})
+
+test('checklist cache validates the full planner, including graph and ETags, and defers outstanding legacy edits', async () => {
+  const remote = cloud(createPlannerWorkspace()), saved = documentCache()
+  const seed = new FolderWorkspaceClient(remote, saved), initial = await seed.readWorkspace()
+  await seed.writeWorkspace(initial.workspace, initial.etag)
+  const card = {id:'old-card', source:'deck', kind:'card', identity:{source:'deck',key:'0000000000000001:deck:21'}}
+  const folder = new ChecklistFolderWorkspaceClient(remote, card, saved)
+  const graph = remote.pathFor('dependencies', 'workspace')
+  const graphDocument = remote.files.get(graph).document
+  saved.values.get(graph).document = {...graphDocument, kind:'property'}
+  remote.reads.length = 0
+  await folder.readWorkspace()
+  assert.ok(remote.reads.includes(graph))
+  assert.deepEqual(saved.values.get(graph).document, graphDocument)
+  remote.mutate(graph, document => ({...document, value:{relations:[
+    {id:'before', type:'depends_on', fromId:'a', toId:'b'},
+    {id:'loop', type:'depends_on', fromId:'b', toId:'a'},
+  ]}}))
+  await assert.rejects(folder.readWorkspace(), /dependency cycle/)
+  remote.mutate(graph, () => graphDocument)
+  remote.mutateLegacy(workspace => ({...workspace, name:'Legacy edit'}))
+  await assert.rejects(folder.readWorkspace(), {code:'PLANNER_RECONCILE'})
+  assert.equal(remote.writes.some(write => write.document?.kind === 'property'), false)
+})
+
+test('checklist publication preserves independent equivalent link documents and defers a legacy alias remap', async () => {
+  const remote = cloud(), seed = new FolderWorkspaceClient(remote)
+  const base = createPlannerWorkspace()
+  base.relations = [link('brief-link', 'item')]
+  const empty = await seed.readWorkspace()
+  await seed.writeWorkspace(base, empty.etag)
+  // Independent clients can publish equivalent links with different IDs.
+  const duplicate = splitWorkspace({...base, relations:[link('brief-copy', 'item')]})
+  const [duplicatePath, document] = [...duplicate].find(([, value]) => value.kind === 'relation')
+  await remote.writePlannerFile(`${remote.manifest().generation}/${duplicatePath}`, document)
+  const card = {id:'old-card', source:'deck', kind:'card', identity:{source:'deck',key:'0000000000000001:deck:21'}}
+  const folder = new ChecklistFolderWorkspaceClient(remote, card)
+  const initial = await folder.readWorkspace()
+  const projected = projectNativeIdentities(initial.workspace, [card])
+  projected.workspace.properties[projected.records[0].id] = {cardTasks:{}}
+  const before = remote.writes.length
+  await folder.writeWorkspace(projected.workspace, initial.etag)
+  assert.deepEqual(remote.writes.slice(before).map(row => row.document.kind), ['property'])
+  for (const id of ['brief-link', 'brief-copy']) assert.ok(!remote.files.get(remote.pathFor('relation', id)).document.deleted)
+
+  const full = await seed.readWorkspace()
+  full.workspace.properties[card.id] = {estimate:10}
+  await seed.writeWorkspace(full.workspace, full.etag)
+  const read = await folder.readWorkspace()
+  const remapped = projectNativeIdentities(read.workspace, [card])
+  const writeCount = remote.attempts.length
+  await assert.rejects(folder.writeWorkspace(remapped.workspace, read.etag), {code:'FOLDER_CONFLICT'})
+  assert.equal(remote.attempts.length, writeCount)
+})
+
+test('confirmed planner write reuses the new file validator while a concurrent change gets read',async()=>{
+  const remote=cloud(),folder=new FolderWorkspaceClient(remote)
+  const empty=await folder.readWorkspace()
+  const workspace=createPlannerWorkspace()
+  await folder.writeWorkspace(workspace,empty.etag)
+  const baseline=await folder.readWorkspace()
+  workspace.properties.card={estimate:30}
+  const list=remote.listPlannerFiles
+  let inventories=0
+  remote.listPlannerFiles=async path=>{if(path===remote.manifest().generation)inventories++;return list(path)}
+  remote.reads.length=0
+  await folder.writeWorkspace(workspace,baseline.etag)
+  assert.equal(inventories,1,'a verified exact write needs only one confirming inventory')
+  assert.ok(!remote.reads.includes(remote.pathFor('property','card')))
+
+  const latest=await folder.readWorkspace()
+  workspace.properties.card={estimate:50}
+  const remoteSettings=remote.pathFor('settings','workspace')
+  remote.beforeWrite=async()=>remote.mutate(remoteSettings,file=>({...file,value:{...file.value,appearance:{...file.value.appearance,mode:'dark'}}}))
+  inventories=0
+  const accepted=await folder.writeWorkspace(workspace,latest.etag)
+  assert.equal(accepted.workspace.appearance.mode,'dark')
+  assert.equal(accepted.workspace.properties.card.estimate,50)
+  assert.equal(inventories,2,'changed sibling validator forces a consistent re-read')
+})
+
+test('checking older-client planner edits does not serialize the folder inventory',async()=>{
+  const remote=cloud(),folder=new FolderWorkspaceClient(remote)
+  const empty=await folder.readWorkspace()
+  await folder.writeWorkspace(createPlannerWorkspace(),empty.etag)
+  const generation=remote.manifest().generation
+  const list=remote.listPlannerFiles, legacy=remote.readWorkspace
+  let releaseLegacy, inventoryStarted=false
+  const pendingLegacy=new Promise(resolve=>{releaseLegacy=resolve})
+  remote.readWorkspace=()=>pendingLegacy.then(legacy)
+  remote.listPlannerFiles=async path=>{if(path===generation)inventoryStarted=true;return list(path)}
+  const reading=folder.readWorkspace()
+  try {
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(inventoryStarted,true)
+  } finally {releaseLegacy()}
+  assert.equal((await reading).format,'folder')
+})
 
 test('scope arrangements publish independently and two devices merge separate fields without settings writes',async t=>{
   const a=await device(t),b=await device(t),remote=cloud()

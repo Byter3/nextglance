@@ -5,6 +5,7 @@ export default defineConfig({
   plugins: [vue()], base: './',
   root:fileURLToPath(new URL('.',import.meta.url)),
   resolve:{dedupe:['vue']},
+  build:{rollupOptions:{input:Object.fromEntries(['index','floating','item'].map(name=>[name,fileURLToPath(new URL('./'+name+'.html',import.meta.url))]))}},
   server: {
     host: '127.0.0.1', port: 5173, strictPort: true,
     watch: { ignored: ['**/.runtime/**', '**/artifacts/**', '**/release/**'] },

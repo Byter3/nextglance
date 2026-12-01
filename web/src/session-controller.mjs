@@ -10,45 +10,67 @@ import {projectNativeIdentities,promoteNativeIdentities,publicTaskIdentity} from
 import {mergeSourceRefresh} from '@nextspace/core/source-refresh.mjs'
 import {eventEditOperation,eventDeleteOperation,eventRespondOperation,taskDeleteOperation} from '@nextspace/core/native-operations.mjs'
 import {taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
+import {canReadCardComments} from '@nextspace/core/card-comments.mjs'
 import {normalizeCalendarWindow} from '@nextspace/core/history.mjs'
+import {mergeTimelineRefresh,normalizeTimelineScope,TIMELINE_SOURCES} from '@nextspace/core/timeline-refresh.mjs'
 import {adoptCalendarSeriesEdit} from '@nextspace/core/event-details.mjs'
 import {createSessionTransport, webProblem} from './session-transport.mjs'
 import {calendarSnapshot,replaceCalendar,mergeCalendarWindow,coversWindow,sameWindow,inCalendarWindow} from './calendar-window.mjs'
 
 const SOURCES = ['tasks','calendar','deck','notes','collectives']
-export const WEB_NATIVE_OPERATIONS = Object.freeze(['createNote','updateNote','setNoteTags','createTask','setTaskCompleted','setTaskDue','updateTaskStatus','deleteTask','createCard','setCardCompleted','moveCard','setDeckDependency','updateDescription','updateRecordDates','updateRecordAppearance','createDeckLabel','createEvent','updateEvent','respondToEvent','deleteEvent','listFiles','readDeckAttachments','attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])
+const SUPPLEMENTAL_SOURCES = ['notes','collectives']
+export const WEB_NATIVE_OPERATIONS = Object.freeze(['createNote','updateNote','setNoteTags','createTask','setTaskCompleted','setTaskDue','updateTaskStatus','deleteTask','createCard','setCardCompleted','moveCard','setDeckDependency','updateDescription','updateRecordDates','updateRecordAppearance','createDeckLabel','createEvent','updateEvent','respondToEvent','deleteEvent','listFiles','readDeckAttachments','readDeckComments','attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])
 const key = record => record.identity ? JSON.stringify([record.identity.source,record.identity.key]) : record.id
 const copy = value => structuredClone(value)
-const serial = () => { let tail = Promise.resolve(); return fn => { const task = tail.then(fn); tail = task.catch(() => {}); return task } }
+function serial() {
+  const tails = new Map()
+  return (action, key) => {
+    const previous = tails.get(key) ?? Promise.resolve()
+    const result = previous.then(action)
+    const release = () => {
+      if (tails.get(key) === tail) tails.delete(key)
+    }
+    const tail = result.then(release, release)
+    tails.set(key, tail)
+    return result
+  }
+}
 
 export function createWebController(options) {
   const now = options.now || (() => new Date()), makeId = options.randomUUID || (() => crypto.randomUUID())
-  let state = createEmptyState(), host = {phase:'opening'}, session, client, folder, viewPreferences, base, etag, initialized, refreshing, disposed = false, epoch = 0, editSequence = 0
+  let state = createEmptyState(), host = {phase:'opening'}, session, client, folder, viewPreferences, base, etag, initialized, refreshing, browserStartup, startupTimeline, timelineReading, disposed = false, epoch = 0, editSequence = 0
   let online = options.online ? options.online() : true, sourceStarted = false, lastPlannerRead=0, lastSourceRefresh=0, readGeneration=0
   let recentCalendar=calendarSnapshot(state),recentWindow,extraCalendar,requestedWindow,calendarReading,windowSequence=0
-  const listeners = new Set(), hostListeners = new Set(), syncListeners = new Set(), edits = new Map(), itemQueues = new Map(), metadata = serial(), preferenceWrites = serial(),sourceReads=serial()
+  const listeners = new Set(), hostListeners = new Set(), syncListeners = new Set(), edits = new Map(), itemWrites = serial(), metadata = serial(), preferenceWrites = serial(),sourceReads=serial()
   const operations = WEB_NATIVE_OPERATIONS.filter(name => name !== 'uploadDeckAttachment' || options.selectUpload)
   const hostEmit = () => { for (const listener of hostListeners) listener({...host}) }
   function setHost(phase,message) {
-    const next = {phase,...(message ? {message} : {}),...(session ? {userId:session.userId,loginUrl:session.loginUrl,sourceUrl:session.sourceUrl,appVersion:session.appVersion} : {})}
+    const next = {phase,...(message ? {message} : {}),...(browserStartup && phase==='ready'?{plannerReady:Boolean(base)}:{}),...(session ? {userId:session.userId,loginUrl:session.loginUrl,sourceUrl:session.sourceUrl,appVersion:session.appVersion} : {})}
     const keys = Object.keys(next)
     if (keys.length === Object.keys(host).length && keys.every(key => next[key] === host[key])) return
     host = next; hostEmit()
   }
   function snapshot() {
-    const write = new Set(online && host.phase === 'ready' ? state.nativeWriteSources || [] : [])
+    const canWrite=online && host.phase==='ready' && Boolean(base)
+    const write = new Set(canWrite ? state.nativeWriteSources || [] : [])
     const collectionsById=new Map(state.collections.map(collection=>[collection.id,collection]))
     const records = state.records.map(value => {
       const {remote,identity,...record}=value, receiptIdentity=publicTaskIdentity(value)
       return {...record,...(receiptIdentity?{identity:receiptIdentity}:{}),...(remote?.category !== undefined ? {remote:{category:remote.category}} : {}),...(write.has(record.source)&&!collectionsById.get(record.collectionId)?.readonly ? {} : {readonly:true})}
     })
     const collections = state.collections.map(({remote,...collection}) => ({...collection,...(write.has(collection.source) ? {} : {readonly:true})}))
-    return copy({...state,records,collections,nativeOperations:online && host.phase === 'ready' ? operations : [],nativeWriteSources:[...write]})
+    const nativeOperations = canWrite ? operations :
+      online && host.phase === 'ready' && records.some(record => canReadCardComments(state, record)) ? ['readDeckComments'] : []
+    return copy({...state,records,collections,nativeOperations,nativeWriteSources:[...write]})
+  }
+  function emitSync() {
+    if(disposed)return
+    for(const listener of syncListeners)listener(copy(state.deviceSync))
   }
   function emit() {
     if (disposed) return
     if (listeners.size) { const value = snapshot(); for (const listener of listeners) listener(value) }
-    for (const listener of syncListeners) listener(copy(state.deviceSync))
+    emitSync()
   }
   function expire(message) {
     epoch++; client = null; folder = null; viewPreferences = null; base = null; etag = null; edits.clear()
@@ -79,8 +101,8 @@ export function createWebController(options) {
   function plannerError(error) {
     state.storage = {...state.storage,syncStatus:'error',message:error.message,errorCode:error.code || 'NETWORK',errorStage:'planner-sync'}
   }
-  async function loadPlanner() {
-    const captured = await verify(), remote = await folder.readWorkspace(); active(captured)
+  async function loadPlanner(authorized) {
+    const captured = authorized ?? await verify(), remote = await folder.readWorkspace(); active(captured)
     // A successful missing-file response alone may initialize an empty planner.
     const workspace = remote.workspace ? validateWorkspace(remote.workspace) : createPlannerWorkspace()
     let visible=workspace
@@ -95,10 +117,22 @@ export function createWebController(options) {
     state.workspace = withDeviceViewPreferences(visible,state.workspace); state.revision++
     state.storage = {remotePath:PLANNER_FOLDER,syncStatus:'synced',lastSyncedAt:now().toISOString()}
   }
-  async function initialize() {
+  function initialize(authorized) {
     if (!initialized) initialized = (async () => {
-      try { await loadPlanner(); active(); state.mode = 'live'; setHost('ready'); emit() }
-      catch (error) { if (host.phase !== 'expired') { plannerError(error); setHost(online ? 'error' : 'offline',error.message); emit() }; throw error }
+      try {
+        await loadPlanner(authorized); active()
+        if(state.records.length){reconcileIdentities();reconcileCalendarIdentities()}
+        state.mode = 'live'; if(online)setHost('ready'); emit()
+      } catch (error) {
+        if(host.phase!=='expired'&&!disposed){
+          plannerError(error)
+          // An authenticated shell can keep native reads available; the
+          // unverified organization never becomes writable after a read error.
+          if(!browserStartup||!session||!online)setHost(online?'error':'offline',error.message)
+          emit()
+        }
+        throw error
+      }
     })().catch(error => { initialized = null; throw error })
     return initialized
   }
@@ -146,23 +180,28 @@ export function createWebController(options) {
     if(!current&&!creating)throw webProblem('This item is no longer available. Refresh its source.', 'UNAVAILABLE')
     return current
   }
-  async function identify(persist=true) {
-    const reconcile=()=>{
-      active();const resolved=projectNativeIdentities(state.workspace,state.records,makeId)
-      state.records=resolved.records
-      const aliases=[...resolved.remap].filter(([id,target])=>id!==target&&/^native-[a-f0-9]{64}$/.test(id))
-      if(aliases.length)state.recordIdAliases={...state.recordIdAliases,...Object.fromEntries(aliases)}
-      const workspace=validateWorkspace(resolved.workspace)
-      if(sharedFolderHash(workspace)!==sharedFolderHash(state.workspace))state.revision++
-      state.workspace=workspace
-    }
-    if(!persist){reconcile();return}
+  function reconcileIdentities() {
+    active();const resolved=projectNativeIdentities(state.workspace,state.records,makeId)
+    state.records=resolved.records
+    const aliases=[...resolved.remap].filter(([id,target])=>id!==target&&/^native-[a-f0-9]{64}$/.test(id))
+    if(aliases.length)state.recordIdAliases={...state.recordIdAliases,...Object.fromEntries(aliases)}
+    const workspace=validateWorkspace(resolved.workspace)
+    if(sharedFolderHash(workspace)!==sharedFolderHash(state.workspace))state.revision++
+    state.workspace=workspace
+  }
+  function reconcileCalendarIdentities() {
+    const current = new Map(state.records.filter(record=>record.source==='calendar').map(record=>[key(record),record]))
+    const adopt = record=>current.get(key(record))||record
+    recentCalendar.records=recentCalendar.records.map(adopt)
+    if(extraCalendar)extraCalendar.snapshot.records=extraCalendar.snapshot.records.map(adopt)
+  }
+  async function identify() {
     // Compute identities inside the same queue as remote organization writes.
     // A preceding save must not erase an identity discovered while it was pending.
     await metadata(async()=>{
       try {
         for(;;){
-          reconcile()
+          reconcileIdentities()
           if(sharedFolderHash(state.workspace)===sharedFolderHash(base))break
           await savePlanner(state.workspace)
           // Other acknowledged native creates may have arrived during I/O.
@@ -171,62 +210,124 @@ export function createWebController(options) {
       }catch(error){if(host.phase!=='expired')plannerError(error);else throw error}
     })
   }
-  async function refresh() {
-    await initialize()
-    if (refreshing) return refreshing
-    sourceStarted = true
-    windowSequence++;recentWindow=undefined;extraCalendar=undefined
-    Object.assign(state,replaceCalendar(state,recentCalendar))
-    refreshing = sourceReads(async()=>{
-      const captured = await verify(), native = client, startedSequence = editSequence, scan=++readGeneration,primaryWindow={from:now().getTime()-14*86400000,to:now().getTime()+90*86400000}
-      setHost('ready'); state.deviceSync = {settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false},restoring:false,background:{supported:false,scheduled:false},activity:{sources:SOURCES,stage:'source-read',startedAt:now().toISOString(),lastProgressAt:now().toISOString(),completed:0}}
-      emit()
-      try {
-        const result = await native.readAll({calendarWindow:primaryWindow,isActive:()=>!disposed&&captured===epoch&&scan===readGeneration&&online,onCollections:part=>{
-          if(captured!==epoch||scan!==readGeneration||!online)return
-          const ids = new Set(part.collections.map(value=>value.id))
-          state.collections = [...state.collections.filter(value=>!ids.has(value.id)),...part.collections]
-          state.nativeWriteSources = [...new Set([...(state.nativeWriteSources||[]),...part.collections.filter(value=>!value.readonly).map(value=>value.source)])]; emit()
-        }})
-        active(captured)
-        if(scan!==readGeneration)return snapshot()
-        const merged = mergeSourceRefresh(state,result)
-        // An old scan cannot undo an acknowledged edit or resurrect a deletion.
-        for (const [nativeKey,change] of edits) if(change.sequence>startedSequence||change.record.source==='calendar'&&!inCalendarWindow(change.record,primaryWindow)) {
-          merged.records = merged.records.filter(value=>key(value)!==nativeKey)
-          const denied = merged.statuses.some(status=>status.source===change.record.source&&(status.permissionDenied||status.revokedCollectionIds?.includes(change.record.collectionId)))
-          if(!change.deleted&&!denied)merged.records.push(change.record)
-        }
-        Object.assign(state,merged)
-        recentWindow=result.statuses.some(status=>status.source==='calendar'&&status.state==='connected'&&!status.permissionDenied)?primaryWindow:undefined
-        state.nativeWriteSources = SOURCES.filter(source=>!result.statuses.some(status=>status.source===source&&status.permissionDenied)&&(state.collections.some(collection=>collection.source===source&&!collection.readonly)||source==='notes'&&result.statuses.some(status=>status.source==='notes'&&status.state==='connected')))
-        await identify(); active(captured)
-        recentCalendar=calendarSnapshot(state)
-        lastSourceRefresh=now().getTime()
-        for(const [nativeKey,change] of edits)if(change.sequence<=startedSequence&&(change.record.source!=='calendar'||inCalendarWindow(change.record,recentWindow)))edits.delete(nativeKey)
-      } catch(error) {
-        active(captured)
-        if(scan!==readGeneration)return snapshot()
-        state.statuses = state.statuses.map(status=>({...status,state:'error',message:error.message,errorCode:error.code||'NETWORK'}))
-        if(error.code==='AUTH')transport.expire(error.message)
-        else if(error.code==='NETWORK'||error.code==='OFFLINE')setHost('offline',error.message)
-      } finally { if(captured===epoch&&state.deviceSync) { delete state.deviceSync.activity; emit() } }
-      return snapshot()
-    }).finally(()=>{refreshing=null;if(requestedWindow&&online&&host.phase==='ready')void readCalendarWindow(requestedWindow).catch(()=>{})})
-    return refreshing
+  function updateWritableSources(selected) {
+    const existing=(state.nativeWriteSources||[]).filter(source=>!selected.includes(source))
+    state.nativeWriteSources = [...existing,...selected.filter(source=>!state.statuses.some(status=>status.source===source&&status.permissionDenied)&&(state.collections.some(collection=>collection.source===source&&!collection.readonly)||source==='notes'&&state.statuses.some(status=>status.source==='notes'&&status.state==='connected')))]
   }
-  function overlayEdits(result,startedSequence) {
-    for(const [nativeKey,change] of edits)if(change.record.source==='calendar'&&change.sequence>startedSequence){
+  function overlayAcknowledged(result, selected, startedSequence, outside = () => false) {
+    for(const [nativeKey,change] of edits)if(selected.includes(change.record.source)&&(change.sequence>startedSequence||outside(change.record))){
       result.records=result.records.filter(value=>key(value)!==nativeKey)
       const denied=result.statuses.some(status=>status.source===change.record.source&&(status.permissionDenied||status.revokedCollectionIds?.includes(change.record.collectionId)))
       if(!change.deleted&&!denied)result.records.push(change.record)
     }
     return result
   }
+  async function readSourceGroup({captured,selected,primaryWindow,startup=false,startSupplemental,calendarReady}) {
+    const native=client,startedSequence=editSequence,scan=readGeneration,sources=selected||SOURCES
+    const published=new Set()
+    const current=()=>!disposed&&captured===epoch&&scan===readGeneration&&online
+    async function accept(result, arrived) {
+      const merged=mergeSourceRefresh(state,result,arrived)
+      Object.assign(state,overlayAcknowledged(merged,arrived,startedSequence,record=>record.source==='calendar'&&!inCalendarWindow(record,primaryWindow)))
+      updateWritableSources(arrived)
+      if(arrived.includes('calendar')){
+        recentWindow=result.statuses.some(status=>status.source==='calendar'&&status.state==='connected'&&!status.permissionDenied)?primaryWindow:undefined
+        recentCalendar=calendarSnapshot(state)
+      }
+      // A source read can project identities without waiting for planner
+      // hydration or writing anything to the planner folder.
+      if(startup)reconcileIdentities()
+      else await identify()
+      if(!current())return
+      if(arrived.includes('calendar'))recentCalendar=calendarSnapshot(state)
+      emit()
+    }
+    try {
+      const result=await native.readAll({...(selected?{sources:selected}:{}),...(primaryWindow?{calendarWindow:primaryWindow}:{}),isActive:current,onCollections:part=>{
+        if(!current())return
+        startSupplemental?.()
+        const ids=new Set(part.collections.map(value=>value.id))
+        state.collections=[...state.collections.filter(value=>!ids.has(value.id)),...part.collections]
+        state.nativeWriteSources=[...new Set([...(state.nativeWriteSources||[]),...part.collections.filter(value=>!value.readonly).map(value=>value.source)])]
+        if(!startup)emit()
+      },...(startup?{onSource:part=>{
+        if(!current())return
+        startSupplemental?.()
+        const arrived=part.statuses.map(status=>status.source).filter(source=>sources.includes(source))
+        if(arrived.length)void accept(part,arrived).then(()=>{
+          for(const source of arrived)published.add(source)
+          if(arrived.includes('calendar'))calendarReady?.()
+        }).catch(()=>{})
+      }}:{})})
+      active(captured)
+      if(!current())return
+      const remaining=sources.filter(source=>!published.has(source))
+      if(remaining.length)await accept(result,remaining)
+      if(!current())return
+      for(const [nativeKey,change] of edits)if(change.sequence<=startedSequence&&sources.includes(change.record.source)&&(change.record.source!=='calendar'||inCalendarWindow(change.record,recentWindow)))edits.delete(nativeKey)
+    }catch(error){
+      active(captured)
+      if(!current())return
+      state.statuses=state.statuses.map(status=>sources.includes(status.source)?{...status,state:'error',message:error.message,errorCode:error.code||'NETWORK'}:status)
+      if(error.code==='AUTH')transport.expire(error.message)
+      else if(error.code==='NETWORK'||error.code==='OFFLINE')setHost('offline',error.message)
+      emit()
+    }
+  }
+  function startRefresh(authorized) {
+    if(refreshing)return refreshing
+    sourceStarted=true
+    windowSequence++;recentWindow=undefined;extraCalendar=undefined
+    Object.assign(state,replaceCalendar(state,recentCalendar))
+    refreshing=(async()=>{
+      const captured=authorized??await verify(),primaryWindow={from:now().getTime()-14*86400000,to:now().getTime()+90*86400000}
+      setHost('ready');state.deviceSync={settings:{caldavMinutes:0,deckMinutes:0,wifiOnly:false},restoring:false,background:{supported:false,scheduled:false},activity:{sources:SOURCES,stage:'source-read',startedAt:now().toISOString(),lastProgressAt:now().toISOString(),completed:0}}
+      emitSync()
+      try{
+        if(authorized===undefined)await sourceReads(()=>readSourceGroup({captured,primaryWindow}))
+        else{
+          let supplemental
+          const startSupplemental=()=>supplemental||=(readSourceGroup({captured,selected:SUPPLEMENTAL_SOURCES,startup:true}))
+          let calendarReady
+          const calendarGate=new Promise(resolve=>{calendarReady=resolve})
+          // Historical navigation waits only for the primary Calendar result.
+          // Other source families continue on their original requests.
+          void sourceReads(()=>calendarGate)
+          const primary=readSourceGroup({captured,selected:TIMELINE_SOURCES,primaryWindow,startup:true,startSupplemental,calendarReady}).finally(()=>{
+            calendarReady()
+            if(startupTimeline===primary)startupTimeline=null
+          })
+          startupTimeline=primary
+          await Promise.all([primary,primary.then(startSupplemental)])
+        }
+        active(captured);lastSourceRefresh=now().getTime()
+      }finally{if(captured===epoch&&state.deviceSync){delete state.deviceSync.activity;emitSync()}}
+      return snapshot()
+    })().finally(()=>{refreshing=null;if(requestedWindow&&online&&host.phase==='ready')void readCalendarWindow(requestedWindow).catch(()=>{})})
+    return refreshing
+  }
+  async function refresh(){await initialize();return startRefresh()}
+  async function getStartupState(){
+    if(!browserStartup)browserStartup=(async()=>{
+      try{
+        const captured=await verify();active(captured)
+        state.mode='live';state.storage={remotePath:PLANNER_FOLDER,syncStatus:'syncing'}
+        setHost('ready')
+        void initialize(captured).catch(()=>{})
+        void startRefresh(captured).catch(()=>{})
+      }catch(error){
+        if(host.phase!=='expired'&&!disposed)setHost(online?'error':'offline',error.message)
+        throw error
+      }
+    })().catch(error=>{browserStartup=null;throw error})
+    await browserStartup;return snapshot()
+  }
+  const prepareRead=()=>browserStartup||initialize()
+  const overlayEdits=(result,startedSequence)=>overlayAcknowledged(result,['calendar'],startedSequence)
   async function readCalendarWindow(input) {
     const window=normalizeCalendarWindow(input)
     if(!window)throw webProblem('Choose a calendar period of at most 120 days.', 'VALIDATION')
-    await initialize();active()
+    await prepareRead();active()
     if(!sameWindow(window,requestedWindow)){requestedWindow=window;windowSequence++}
     if(coversWindow(recentWindow,window)){
       if(extraCalendar){extraCalendar=undefined;Object.assign(state,replaceCalendar(state,recentCalendar));emit()}
@@ -240,7 +341,7 @@ export function createWebController(options) {
         if(!target||!online||host.phase==='expired'||disposed)break
         await sourceReads(async()=>{
           if(sequence!==windowSequence||coversWindow(recentWindow,target)||extraCalendar?.complete&&coversWindow(extraCalendar.window,target))return
-          const captured=await verify(),native=client,startedSequence=editSequence,scan=++readGeneration
+          const captured=await verify(),native=client,startedSequence=editSequence,scan=readGeneration
           if(extraCalendar&&!sameWindow(extraCalendar.window,target)){extraCalendar=undefined;Object.assign(state,replaceCalendar(state,recentCalendar));emit()}
           try{
             const result=await native.readAll({sources:['calendar'],calendarWindow:target,isActive:()=>!disposed&&captured===epoch&&scan===readGeneration&&sequence===windowSequence&&online})
@@ -251,10 +352,8 @@ export function createWebController(options) {
             Object.assign(state,replaceCalendar(state,overlayEdits(merged.snapshot,startedSequence)))
             const writable=state.collections.some(collection=>collection.source==='calendar'&&!collection.readonly)&&!state.statuses.some(status=>status.source==='calendar'&&status.permissionDenied)
             state.nativeWriteSources=[...(state.nativeWriteSources||[]).filter(source=>source!=='calendar'),...(writable?['calendar']:[])]
-            await identify();active(captured)
-            const current=new Map(state.records.map(record=>[key(record),record]))
-            recentCalendar.records=recentCalendar.records.map(record=>current.get(key(record))||record)
-            if(extraCalendar)extraCalendar.snapshot.records=extraCalendar.snapshot.records.map(record=>current.get(key(record))||record)
+            reconcileIdentities();active(captured)
+            reconcileCalendarIdentities()
           }catch(error){
             active(captured)
             if(scan!==readGeneration||sequence!==windowSequence||error.code==='CANCELLED')return
@@ -268,6 +367,62 @@ export function createWebController(options) {
       return snapshot()
     })().finally(()=>{calendarReading=null})
     return calendarReading
+  }
+  function checkedTimelineScope(input) {
+    const scope=normalizeTimelineScope(input)
+    if(!scope)throw webProblem('Choose a valid Timeline scope.','VALIDATION')
+    return scope
+  }
+  async function checkTimeline(input) {
+    const scope=checkedTimelineScope(input)
+    await prepareRead()
+    const captured=await verify(),native=client,scan=readGeneration
+    const current=()=>captured===epoch&&scan===readGeneration&&online&&!disposed
+    const revision=await native.checkTimeline(scope,{isActive:current})
+    return current()?revision:null
+  }
+  async function refreshTimeline(input) {
+    const scope=checkedTimelineScope(input),scopeKey=JSON.stringify(scope)
+    await prepareRead();active()
+    if(timelineReading?.scopeKey===scopeKey)return timelineReading.promise
+    const request={scopeKey}
+    timelineReading=request
+    request.promise=(async()=>{
+      // Explicit Timeline refresh can replace any of the three primary
+      // families, so fence it behind their already running startup result.
+      if(startupTimeline)await startupTimeline
+      return sourceReads(async()=>{
+        if(timelineReading!==request)return snapshot()
+        const captured=await verify(),native=client,startedSequence=editSequence,scan=readGeneration
+        const current=()=>captured===epoch&&scan===readGeneration&&online&&!disposed&&timelineReading===request
+        const result=await native.readTimeline(scope,{isActive:current})
+        active(captured)
+        if(!current())throw webProblem('The requested Timeline changed.','CANCELLED')
+        const sources=result.statuses.map(status=>status.source)
+        const merged=mergeTimelineRefresh(state,result,scope)
+        Object.assign(state,overlayAcknowledged(merged,sources,startedSequence))
+        updateWritableSources(sources)
+        reconcileIdentities()
+        if(sources.includes('calendar')){
+          // Preserve the recent cache and its established range, while keeping
+          // only the current additional range in browser session memory.
+          const beforeKeys=new Set(recentCalendar.records.map(key)),calendar=calendarSnapshot(state)
+          recentCalendar={...calendar,records:calendar.records.filter(value=>beforeKeys.has(key(value))||inCalendarWindow(value,recentWindow)||edits.has(key(value)))}
+          if(!coversWindow(recentWindow,scope)){
+            const window=extraCalendar?.window&&coversWindow(extraCalendar.window,scope)?extraCalendar.window:{from:scope.from,to:scope.to}
+            const complete=Boolean(extraCalendar?.complete&&sameWindow(extraCalendar.window,window)&&result.statuses.some(status=>status.source==='calendar'&&status.state==='connected'&&!status.permissionDenied))
+            extraCalendar={window,snapshot:{...calendar,records:calendar.records.filter(value=>inCalendarWindow(value,window))},complete}
+            const retained=new Set([...recentCalendar.records,...extraCalendar.snapshot.records].map(key))
+            state.records=state.records.filter(value=>value.source!=='calendar'||retained.has(key(value)))
+          }else if(extraCalendar)extraCalendar={...extraCalendar,snapshot:{...calendar,records:calendar.records.filter(value=>inCalendarWindow(value,extraCalendar.window))}}
+          if(result.statuses.some(status=>status.source==='calendar'&&(status.permissionDenied||status.revokedCollectionIds?.length)))recentWindow=undefined
+        }
+        emit()
+        if(result.statuses.some(status=>status.state!=='connected'||status.metadataStale||status.permissionDenied))throw webProblem('Some Timeline sources could not refresh. Check your access or retry.','UNAVAILABLE')
+        return snapshot()
+      })
+    })().finally(()=>{if(timelineReading===request)timelineReading=null})
+    return request.promise
   }
   function recordFor(id,source,write=true) {
     const value = state.records.find(record=>record.id===id)
@@ -313,7 +468,7 @@ export function createWebController(options) {
       return copy(result)
     })
   }
-  function mutation(id,action) { let queue=itemQueues.get(id); if(!queue){queue=serial();itemQueues.set(id,queue)}return queue(()=>invoke(action)) }
+  function mutation(id,action) { return itemWrites(()=>invoke(action),id) }
   async function commit(record,saved,native) {
     const collection=collectionFor(record.collectionId,record.source,false)
     const current = await native.savedRecord(record,collection,saved); active()
@@ -363,6 +518,24 @@ export function createWebController(options) {
       return {...snapshot(),createdRecordId:adopted?.id,...(warning?{creationWarning:warning}:{})}
     })
   }
+  async function readDeckComments(input) {
+    const captured = await verify()
+    const card = recordFor(input?.id, 'deck', false)
+    if (card.kind !== 'card') throw webProblem('Choose a loaded Deck card.', 'UNAVAILABLE')
+    const checkActive = () => {
+      active(captured)
+      if (!online) throw webProblem('Reconnect to Nextcloud to read comments.', 'OFFLINE')
+      const current = currentProjection(card)
+      if (!canReadCardComments(state, current)) throw webProblem('Access to these Deck comments changed.', 'PERMISSION')
+      if (current.collectionId !== card.collectionId || String(current.remote?.nativeId) !== String(card.remote?.nativeId)) {
+        throw webProblem('The selected Deck card changed. Reopen its comments.', 'CANCELLED')
+      }
+    }
+    checkActive()
+    const page = await client.readDeckComments(card, {offset: input.offset, checkActive})
+    checkActive()
+    return page
+  }
   async function attachments(input,method) {
     return mutation(input?.id,async (native,checkActive)=>{
       const record=recordFor(input?.id,'deck',method!=='readDeckAttachments');let result
@@ -391,16 +564,27 @@ export function createWebController(options) {
     subscribeHost(listener){hostListeners.add(listener);return()=>hostListeners.delete(listener)},
     subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
     getHostState:()=>({...host}),
+    getStartupState,
     async getState(){await initialize();if(!sourceStarted){sourceStarted=true;void refresh().catch(()=>{})}return snapshot()},
     refresh,
     readCalendarWindow,
-    async resumeSync(reason){await initialize();if(!online||host.phase==='expired')return snapshot();const elapsed=now().getTime();if(elapsed-lastPlannerRead>=(reason==='resume'?30000:60000))await api.syncWorkspace();if(refreshing||elapsed-lastSourceRefresh>=(reason==='resume'?30000:60000))return refresh();return snapshot()},
+    checkTimeline,
+    refreshTimeline,
+    async resumeSync(reason){
+      if(browserStartup&&reason==='open'){await browserStartup;return snapshot()}
+      await initialize()
+      if(!online||host.phase==='expired')return snapshot()
+      const elapsed=now().getTime(),interval=reason==='resume'?30000:60000
+      if(elapsed-lastPlannerRead>=interval)await api.syncWorkspace()
+      if(refreshing||elapsed-lastSourceRefresh>=interval)return refresh()
+      return snapshot()
+    },
     async retryConnection(){if(host.phase==='expired')return unavailable();await initialize();await verify();setHost('ready');return refresh()},
-    async setOnline(value){online=Boolean(value);if(!online&&host.phase!=='expired'){state.nativeWriteSources=[];setHost('offline','You are offline. Reconnect to edit.');emit()}else if(online&&host.phase!=='expired'){try{await initialize();await verify();setHost('ready');await refresh()}catch(error){if(host.phase!=='expired')setHost('offline',error.message)}}},
+    async setOnline(value){online=Boolean(value);if(!online&&host.phase!=='expired'){readGeneration++;state.nativeWriteSources=[];setHost('offline','You are offline. Reconnect to edit.');emit()}else if(online&&host.phase!=='expired'){try{await initialize();await verify();setHost('ready');await refresh()}catch(error){if(host.phase!=='expired')setHost('offline',error.message)}}},
     dispose(){disposed=true;epoch++;windowSequence++;transport.dispose();listeners.clear();hostListeners.clear();syncListeners.clear();state=createEmptyState();recentCalendar=calendarSnapshot(state);recentWindow=extraCalendar=requestedWindow=undefined;client=null;folder=null;viewPreferences=null;base=null;edits.clear()},
     beginLogin:unavailable,pollLogin:unavailable,cancelLogin:unavailable,connect:unavailable,disconnect:unavailable,
     saveWorkspace:(workspace,expectedRevision)=>metadata(async()=>{const result=await savePlanner(workspace,expectedRevision);return {workspace:result.workspace,revision:result.revision,storage:result.storage}}),
-    syncWorkspace:()=>metadata(async()=>{await initialize();await loadPlanner();await identify(false);if(sharedFolderHash(state.workspace)!==sharedFolderHash(base))await savePlanner(state.workspace);emit();return snapshot()}),
+    syncWorkspace:()=>metadata(async()=>{await initialize();await loadPlanner();reconcileIdentities();if(sharedFolderHash(state.workspace)!==sharedFolderHash(base))await savePlanner(state.workspace);emit();return snapshot()}),
     getViewPreferences:()=>preferencesOperation(store=>store.read()),
     saveViewPreferences:input=>{const draft=copy(input);return preferencesOperation(store=>store.save(draft))},
     async exportWorkspace(){await initialize();if(!options.exportPlanner)return {exported:false};await options.exportPlanner(copy(state.workspace));return {exported:true}},
@@ -410,7 +594,7 @@ export function createWebController(options) {
     readNote:input=>invoke(async native=>{const record=recordFor(input?.id,'notes',false),note=await native.readNote(record);active();return {...note,id:record.id,readonly:Boolean(note.readonly)}}),
     readPage:input=>invoke(native=>native.readPage(recordFor(input?.id,'collectives',false))),readPageAsset:input=>invoke(native=>native.readPageAsset(recordFor(input?.id,'collectives',false),input.path)),
     listFiles:input=>invoke(native=>native.listFiles(input||{})),readRelatedResources:input=>invoke(native=>native.readRelatedResources(recordFor(input?.id,undefined,false))),
-    readDeckAttachments:input=>attachments(input,'readDeckAttachments'),attachDeckFile:input=>attachments(input,'attachDeckFile'),removeDeckAttachment:input=>attachments(input,'removeDeckAttachment'),uploadDeckAttachment:input=>attachments(input,'uploadDeckAttachment'),
+    readDeckComments,readDeckAttachments:input=>attachments(input,'readDeckAttachments'),attachDeckFile:input=>attachments(input,'attachDeckFile'),removeDeckAttachment:input=>attachments(input,'removeDeckAttachment'),uploadDeckAttachment:input=>attachments(input,'uploadDeckAttachment'),
     createDeckLabel:input=>mutation(`labels:${input?.collectionId}`,async native=>{const collection=collectionFor(input?.collectionId,'deck'),result=await native.createDeckLabel(input,collection);active();const label=result.label||result;state.collections=state.collections.map(value=>value.id===collection.id?{...value,labels:[...(value.labels||[]).filter(item=>item.id!==label.id),label]}:value);emit();return {label,state:snapshot()}}),
     setDeckDependency:input=>mutation(input?.fromId,async native=>{const from=recordFor(input?.fromId,'deck'),to=recordFor(input?.toId,'deck',false);return commit(from,await native.setDeckDependency(input,from,to),native)}),
     deleteEvent:input=>mutation(input?.id,async native=>{const {record,collection}=eventFor(input?.id,'deleteEvent'),result=await native.deleteEvent(input,record,collection);active();if(result?.deleted!==true)throw webProblem('Nextcloud did not confirm deletion. Refresh before retrying.');remember(record,true);emit();return snapshot()}),

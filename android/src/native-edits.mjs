@@ -47,30 +47,34 @@ export function completionUpdate(input) {
 
 /** Keep acknowledged edits/new items over reads that began before those edits.
  * Per-native-identity clocks avoid serializing network reads behind source writes. */
-export function mergeEditedRefresh(state, incoming, before, current, tagsBefore = new Map(), tagsCurrent = new Map(), selected, labelsBefore = new Map(), labelsCurrent = new Map()) {
-  const merged = mergeSourceRefresh(state, incoming, selected)
+export function mergeEditedRefresh(state, incoming, before, current, tagsBefore = new Map(), tagsCurrent = new Map(), selected, labelsBefore = new Map(), labelsCurrent = new Map(), merged = mergeSourceRefresh(state, incoming, selected)) {
+  const changed = (previous, latest) => [...latest].some(([id, version]) => version !== previous.get(id))
+  const recordsChanged = changed(before, current), tagsChanged = changed(tagsBefore, tagsCurrent), labelsChanged = changed(labelsBefore, labelsCurrent)
+  if (!recordsChanged && !tagsChanged && !labelsChanged) return merged
   const allowed = item => !incoming.statuses.some(status => status.source === item.source && (status.permissionDenied || status.revokedCollectionIds?.includes(item.collectionId)))
   const records = new Map(merged.records.map(record => [nativeKey(record), record]))
   const collections = new Map(merged.collections.map(collection => [collection.id, collection]))
-  for (const record of state.records) if (allowed(record) && (before.get(nativeKey(record)) || 0) !== (current.get(nativeKey(record)) || 0)) {
+  if (recordsChanged) for (const record of state.records) if (allowed(record) && (before.get(nativeKey(record)) || 0) !== (current.get(nativeKey(record)) || 0)) {
     records.set(nativeKey(record), record)
     const collection = state.collections.find(item => item.id === record.collectionId)
     if (collection) collections.set(collection.id, collection)
   }
   // Tag reads/assignments must not pin an old body, category or ETag. Overlay
   // only Files-tag metadata on whichever representation won the source merge.
-  for (const record of state.records) if (record.source === 'notes' && allowed(record) && (tagsBefore.get(nativeKey(record)) || 0) !== (tagsCurrent.get(nativeKey(record)) || 0)) {
+  if (tagsChanged) for (const record of state.records) if (record.source === 'notes' && allowed(record) && (tagsBefore.get(nativeKey(record)) || 0) !== (tagsCurrent.get(nativeKey(record)) || 0)) {
     const latest = records.get(nativeKey(record))
     if (latest) records.set(nativeKey(record), {...latest, fileTags: record.fileTags, tagDetails: record.tagDetails, tags: [...new Set([...(latest.tags?.includes('Favorite') ? ['Favorite'] : []), ...(record.fileTags || []).map(tag => tag.title)])]})
   }
   // Label definitions belong to the board. Retain only this acknowledged field
   // across an older read; do not pin old cards, permissions or stack membership.
-  for (const collection of state.collections) if (collection.source === 'deck' && allowed(collection) && (labelsBefore.get(collection.id) || 0) !== (labelsCurrent.get(collection.id) || 0)) {
+  if (labelsChanged) for (const collection of state.collections) if (collection.source === 'deck' && allowed(collection) && (labelsBefore.get(collection.id) || 0) !== (labelsCurrent.get(collection.id) || 0)) {
     const latest = collections.get(collection.id)
     if (latest && !incoming.statuses.some(status => status.source === 'deck' && status.revokedCollectionIds?.includes(collection.id))) collections.set(collection.id, {...latest, labels: collection.labels})
   }
   merged.records = [...records.values()]
   merged.collections = [...collections.values()]
-  merged.statuses = merged.statuses.map(status => ({...status, count: merged.records.filter(record => record.source === status.source).length}))
+  const counts = new Map()
+  for (const record of merged.records) counts.set(record.source, (counts.get(record.source) || 0) + 1)
+  merged.statuses = merged.statuses.map(status => ({...status, count: counts.get(status.source) || 0}))
   return merged
 }

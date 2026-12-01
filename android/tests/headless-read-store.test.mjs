@@ -8,6 +8,7 @@ import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {checkedLaunchCheckpoint} from '../src/launch-cache.mjs'
 import {checkedSourceCache} from '../src/foundation.mjs'
 import {normalizeWidgetConfig} from '@nextspace/core/widgets.mjs'
+import {sourceViewDigest} from '../src/indexed-source-header.mjs'
 
 const account={name:'fixture',username:'fixture',serverUrl:'https://cloud.example.test'},key=cacheKey(account)
 const envelope=value=>JSON.stringify({version:1,generation:1,value})
@@ -23,6 +24,16 @@ test('headless actual shared Deck projection creates readable archive and read-o
   const launch=checkedLaunchCheckpoint(JSON.parse(launchWrite.text).value,key)
   assert.equal(launch.state.records[0].title,'Example assignment');assert.equal(launch.state.records[0].readonly,true)
   assert.equal(result.writes.some(write=>write.path.includes(sourceEditsKey(account))),false)
+})
+
+test('unchanged complete headless source data keeps the current archive and launch slots',async()=>{
+  const fixture=input(),first=await prepareHeadlessReadStore(fixture)
+  for(const write of first.writes)fixture.files[write.path]=write.text
+  fixture.now+=1000
+  const result=await prepareHeadlessReadStore(fixture)
+  assert.equal(result.complete,true)
+  assert.equal(result.count,1)
+  assert.deepEqual(result.writes,[])
 })
 
 test('background projection replaces cached provenance only for successfully refreshed source families',async()=>{
@@ -64,15 +75,56 @@ test('packaged portable runtime executes real projection without browser or Node
 })
 
 test('widget-only configuration reads durable native state without network, source projection or cache writes',async()=>{
-  const fixture=input(),first=await prepareHeadlessReadStore(fixture)
+  const fixture=input(),saved=JSON.parse(fixture.files[slot(key)])
+  saved.value.theme={mode:'dark',color:'#7482b4',darkPalette:{surfaceColor:'#121326'},backgroundUrl:account.serverUrl+'/private-theme-image'}
+  fixture.files[slot(key)]=JSON.stringify(saved)
+  const first=await prepareHeadlessReadStore(fixture)
   for(const write of first.writes)fixture.files[write.path]=write.text
   fixture.kind='widgets';fixture.widgetConfigs=[normalizeWidgetConfig({widgetId:3,accountKey:key,page:'board'})];fixture.configRevision=9;fixture.timeZone='UTC';fixture.locale='en'
   const result=await prepareHeadlessReadStore(fixture,{project:()=>{throw new Error('No source work permitted')}})
   assert.equal(result.complete,true);assert.deepEqual(result.writes,[]);assert.equal(result.configRevision,9)
   assert.equal(result.widgetCatalog.accountKey,key);assert.equal(result.widgetSnapshots[0].rows.find(row=>row.type==='item').title,'Example assignment')
+  assert.deepEqual(result.widgetCatalog.appearance,{mode:'dark',color:'#7482b4',darkPalette:{surfaceColor:'#121326'}})
   assert.equal(result.widgetSnapshots[0].acknowledgedEditWatermark,3)
 })
 
+test('widget setup reads an account-wide index without the active Space, private archive or network',async()=>{
+  const fixture=input(),baseline=await prepareHeadlessReadStore(fixture)
+  const header=JSON.parse(baseline.writes.find(write=>write.path===slot(launchKey(account))).text).value
+  const records=header.state.records
+  header.state.records=[]
+  header.acknowledgedSequence=3
+  const collection=header.state.collections.find(item=>item.source==='deck')
+  const other={...collection,id:'other-board',title:'Second board'}
+  header.state.collections.push(other)
+  const offscreen={...records[0],id:'different-card',collectionId:other.id,title:'A saved card'}
+  const widgetIndex={header,records:[...records,offscreen]}
+  const workspace=JSON.stringify(header.state.workspace)
+  const digest=await sourceViewDigest(workspace)
+  const mid=Math.floor(workspace.length/2)
+  widgetIndex.fields={[digest]:[workspace.slice(0,mid),workspace.slice(mid)]}
+  header.headerParts={workspace:{digest,parts:2}}
+  delete header.state.workspace
+  Object.assign(fixture,{kind:'widgets',widgetIndex,configRevision:4,files:{[slot(key)]:'archive must not be opened'},
+    widgetConfigs:[normalizeWidgetConfig({widgetId:3,accountKey:key,page:'timeline',sourceMode:'selected',collectionIds:[other.id]})]})
+  const result=await prepareHeadlessReadStore(fixture,{project:()=>assert.fail('no network')})
+  assert.deepEqual(result.writes,[])
+  assert.deepEqual(result.widgetSnapshots[0].rows.filter(row=>row.type==='item').map(row=>row.title),['A saved card'])
+  assert.equal(result.widgetSnapshots[0].acknowledgedEditWatermark,3)
+  widgetIndex.fields[digest][0]+='x'
+  await assert.rejects(prepareHeadlessReadStore(fixture),{code:'CACHE_FORMAT'})
+  widgetIndex.fields[digest][0]=workspace.slice(0,mid)
+  fixture.readDenials=[{source:'deck',code:'PERMISSION',collection:account.serverUrl+'/index.php/apps/deck/api/v1.0/boards/12'}]
+  assert.equal((await prepareHeadlessReadStore(fixture)).widgetSnapshots[0].rows.some(row=>row.type==='item'),false)
+  delete fixture.readDenials
+  widgetIndex.records.push(offscreen)
+  await assert.rejects(prepareHeadlessReadStore(fixture),/Invalid saved widget index/)
+  widgetIndex.records.pop()
+  fixture.files[slot(sourceEditsKey(account))]=envelope({version:1,accountKey:key,sequence:4,entries:[]})
+  assert.equal((await prepareHeadlessReadStore(fixture)).code,'ARCHIVE_REQUIRED')
+  delete header.acknowledgedSequence
+  assert.equal((await prepareHeadlessReadStore(fixture)).code,'ARCHIVE_REQUIRED')
+})
 test('confirmed background access denial removes widget contents with the native read generation',async()=>{
   const fixture=input(),first=await prepareHeadlessReadStore(fixture)
   for(const write of first.writes)fixture.files[write.path]=write.text
@@ -91,7 +143,7 @@ for (const denied of [false,true]) test(`widget presentation failure cannot veto
   const result=await prepareHeadlessReadStore(fixture)
   assert.equal(result.complete,true);assert.equal(result.acknowledgedSequence,3)
   assert.equal(result.widgetCatalog,undefined);assert.equal(result.widgetSnapshots,undefined);assert.equal(result.configRevision,undefined)
-  assert.equal(result.writes.length,denied?4:2)
+  assert.equal(result.writes.length,denied?4:0)
   for(const write of result.writes){
     if(write.path.startsWith(`cache/${key}.`)){
       const saved=checkedSourceCache(JSON.parse(write.text).value,key,account.serverUrl)
@@ -121,6 +173,88 @@ function calendarInput(history){
   if(history!==undefined)fixture.files[slot(syncSettingsKey(account))]=envelope({caldavMinutes:60,deckMinutes:60,wifiOnly:false,calendarHistoryDays:history})
   return fixture
 }
+
+test('one changed event publishes its body, membership and rows while reusing unrelated SQLite fragments',async()=>{
+  const fixture=calendarInput(null)
+  const {resources,replies}=fixture.snapshot,original=resources[0]
+  const second=original.body.replace('historic-review','independent-event').replace('Historic review','Independent booking')
+  const other={...original,href:original.href.replace('old.ics','other.ics'),body:second,bytes:Buffer.byteLength(second)}
+  resources.push(other)
+  const entry=replies[3].body.match(/<d:response><d:href>[^<]+old\.ics<\/d:href>.*?<\/d:response>/)[0]
+  replies[3].body=replies[3].body.replace(entry,entry+entry.replaceAll(original.href,other.href))
+  fixture.segmentedSlots=[false,false]
+  const initial=await prepareHeadlessReadStore(fixture)
+  assert.equal(initial.complete,true)
+  assert.ok(initial.archiveParts.parts.every(part=>typeof part==='string'))
+  const firstParts=initial.archiveParts.parts
+  fixture.files[`cache/${key}.${initial.archiveParts.slot}.json`]=firstParts.join('')
+  for(const write of initial.writes)fixture.files[write.path]=write.text
+  fixture.segmentedSlots[initial.archiveParts.slot]=true
+
+  replies[2].body=replies[2].body.replace('token:1','token:2')
+  replies[3].body=replies[3].body.replace(entry,entry.replace('&quot;1&quot;','&quot;2&quot;'))
+  const edited=original.body.replace('Historic review','Updated booking')
+  fixture.snapshot.resources=[{...original,etag:'"2"',body:edited,bytes:Buffer.byteLength(edited)}]
+  const result=await prepareHeadlessReadStore(fixture)
+  assert.equal(result.complete,true)
+  assert.ok(result.archiveParts.parts.some(Array.isArray))
+  const writes=result.archiveParts.parts.filter(part=>typeof part==='string').join('')
+  assert.ok(writes.includes('Updated booking'))
+  assert.ok(!writes.includes('Independent booking'))
+  const finalParts=result.archiveParts.parts.flatMap(part=>Array.isArray(part)?firstParts.slice(part[0],part[0]+part[1]):[part])
+  const final=checkedSourceCache(JSON.parse(finalParts.join('')).value,key,account.serverUrl)
+  assert.deepEqual(final.records.map(record=>record.title).sort(),['Independent booking','Updated booking'])
+  assert.equal(final.davCheckpoint.collections[0].token.value,'token:2')
+})
+
+test('revoking one DAV collection purges both saved slots and preserves the other verified bookmark',async()=>{
+  const fixture=calendarInput(null)
+  const {resources,replies}=fixture.snapshot
+  const first=resources[0].collection, second=first.replace('example/','second/')
+  const resource=resources[0]
+  const body=resource.body.replace('historic-review','separate-review')
+  resources.push({...resource,collection:second,href:second+'old.ics',body,bytes:Buffer.byteLength(body)})
+  const home=replies[2]
+  const response=home.body.match(/<d:response>.*?<\/d:response>/)[0]
+  home.body=home.body.replace(response,response+response.replaceAll(first,second))
+  replies.push({...replies[3],url:second,body:replies[3].body.replaceAll(first,second)})
+  const initial=await prepareHeadlessReadStore(fixture)
+  const saved=JSON.parse(initial.writes.find(write=>write.path===`cache/${key}.1.json`).text).value
+  assert.equal(saved.davCheckpoint.collections.length,2)
+  for(const write of initial.writes)fixture.files[write.path]=write.text
+  fixture.denial={code:'PERMISSION',collection:first}
+  const denied=await prepareHeadlessReadStore(fixture)
+  assert.equal(denied.denied,true)
+  const archives=denied.writes.filter(write=>write.path.startsWith(`cache/${key}.`))
+  assert.equal(archives.length,2)
+  for(const write of archives){
+    const restored=checkedSourceCache(JSON.parse(write.text).value,key,account.serverUrl)
+    assert.deepEqual(restored.davCheckpoint.collections,[saved.davCheckpoint.collections.find(entry=>entry.href===second)])
+    assert.deepEqual(restored.records.map(row=>row.remote.href),[second+'old.ics'])
+  }
+  fixture.denial={code:'AUTH',collection:null}
+  const lost=await prepareHeadlessReadStore(fixture)
+  for(const write of lost.writes.filter(write=>write.path.startsWith(`cache/${key}.`))){
+    const restored=checkedSourceCache(JSON.parse(write.text).value,key,account.serverUrl)
+    assert.equal(restored.davCheckpoint,undefined)
+    assert.deepEqual(restored.records,[])
+  }
+})
+
+test('a background Deck-only publication preserves a complete Calendar checkpoint even with an empty reader',async()=>{
+  const dav=await prepareHeadlessReadStore(calendarInput(null))
+  const prior=dav.writes.find(write=>write.path===`cache/${key}.1.json`)
+  const priorValue=JSON.parse(prior.text).value
+  assert.ok(priorValue.davCheckpoint.collections.length)
+  const deck=input()
+  deck.files[slot(key)]=envelope(priorValue)
+  const preceding=checkedSourceCache(priorValue,key,account.serverUrl)
+  const changed=await prepareHeadlessReadStore(deck,{project:async()=>({...preceding,complete:true,
+    statuses:[...preceding.statuses,{source:'deck',state:'connected',count:0}],
+    davCheckpoint:{...priorValue.davCheckpoint,collections:[]}})})
+  const saved=JSON.parse(changed.writes.find(write=>write.path===`cache/${key}.1.json`).text).value
+  assert.deepEqual(checkedSourceCache(saved,key,account.serverUrl).davCheckpoint,priorValue.davCheckpoint)
+})
 
 for(const history of [undefined,null,0,36500])test(`headless Calendar reads the same saved history ${history} and never writes its preferences`,async()=>{
   const fixture=calendarInput(history),result=await prepareHeadlessReadStore(fixture)

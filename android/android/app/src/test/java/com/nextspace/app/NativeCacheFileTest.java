@@ -8,6 +8,23 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 public class NativeCacheFileTest {
+    @Test public void boundedCompressedTransferProducesOrdinarySlotAndRejectsBadLength()throws Exception{
+        NativeCacheFile cache=cache(Files.createTempDirectory("compressed-cache").toFile());
+        byte[] source="Fictional recurring event 😀".repeat(22000).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        var buffer=new java.io.ByteArrayOutputStream();
+        try(var gzip=new java.util.zip.GZIPOutputStream(buffer)){gzip.write(source);}
+        byte[] compressed=buffer.toByteArray();
+        String token=cache.begin(path,source.length,0,owner,guard);
+        assertThrows(Exception.class,()->cache.appendGzip(path,token,0,owner,0,source.length-1,compressed,guard));
+        assertThrows(Exception.class,()->cache.appendGzip(path,token,0,owner,0,source.length,new byte[]{1,2},guard));
+        assertThrows(Exception.class,()->cache.appendGzip(path,token,0,owner,1,source.length,compressed,guard));
+        cache.appendGzip(path,token,0,owner,0,source.length,compressed,guard);
+        cache.commit(path,token,0,owner,guard);
+        for(int i=0;i<source.length;i+=NativeCacheFile.CHUNK){
+            int n=Math.min(NativeCacheFile.CHUNK,source.length-i);
+            assertArrayEquals(Arrays.copyOfRange(source,i,i+n),cache.read(path,i,n,source.length,cache.revision(path),guard));
+        }
+    }
     @Test public void slotStatReturnsBoundedRevisionMatchedPrefixWithoutInterpretingEnvelope()throws Exception{
         File root=Files.createTempDirectory("cache-fixture").toFile();NativeCacheFile cache=cache(root);
         assertNull(cache.stat(path,guard).size());

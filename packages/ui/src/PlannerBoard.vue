@@ -11,13 +11,15 @@ import type { Collection, Relation, StatusMapping, WorkspaceRecord } from '@next
 import { dayKey, isOverdue, shortDate, sourceLabels } from './planner-ui'
 import BoardChecklist from './BoardChecklist.vue'
 import BoardTaskLayers from './BoardTaskLayers.vue'
+import PendingCardTasks from './PendingCardTasks.vue'
+import type {PendingCardTaskPreview} from '@nextspace/core/card-tasks.mjs'
 import {boardTaskStacks,boardOrderKey,orderBoardRecords,reorderIds,buildLinkIndex,boardHighlightState,boardColumnDropAllowed} from '@nextspace/core/planning-order.mjs'
 import {useListReorder,type ListReorderPoint,type ListReorderVisual} from './useListReorder'
 import {useBoardWindow} from './useBoardWindow'
 import type {ScopeArrangement} from '@nextspace/contracts'
 
 const isWeekend=useIsWeekend()
-const props=withDefaults(defineProps<{records:WorkspaceRecord[];collections:Collection[];relations:Relation[];workflow:Record<string,string>;scopeId:string;selectedId?:string|null;username?:string;canCreateCard?:boolean;createCardReason?:string;canMoveNative?:boolean;canCompleteNative?:boolean;canMoveTasks?:boolean;canMoveSavedRecord?:(record:WorkspaceRecord, mode:'native'|'unified')=>boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;locked?:boolean;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>{id:string;title:string;color?:string}[];statusMapping?:StatusMapping;hasCustomMapping?:boolean;toolbarTarget?:string;arrangement?:ScopeArrangement;groupTasks?:boolean}>(),{hasCustomMapping:undefined,canCompleteNative:undefined})
+const props=withDefaults(defineProps<{pendingCardTasks?:Map<string,PendingCardTaskPreview[]>;records:WorkspaceRecord[];collections:Collection[];relations:Relation[];workflow:Record<string,string>;scopeId:string;selectedId?:string|null;username?:string;canCreateCard?:boolean;createCardReason?:string;canMoveNative?:boolean;canCompleteNative?:boolean;canMoveTasks?:boolean;canMoveSavedRecord?:(record:WorkspaceRecord, mode:'native'|'unified')=>boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;locked?:boolean;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>{id:string;title:string;color?:string}[];statusMapping?:StatusMapping;hasCustomMapping?:boolean;toolbarTarget?:string;arrangement?:ScopeArrangement;groupTasks?:boolean}>(),{hasCustomMapping:undefined,canCompleteNative:undefined})
 const emit=defineEmits<{open:[record:WorkspaceRecord];createCard:[boardId?:string];workflow:[id:string,column:'inbox'|'planned'|'doing'|'done'];move:[id:string,stackId:string];checklistEdit:[edit:{id:string;body:string}];configureStatuses:[];statusMove:[intent:StatusMoveIntent];reorder:[intent:{key:string;ids:string[]}];resetOrder:[];'update:groupTasks':[value:boolean]}>()
 const configuredMapping=computed(()=>props.hasCustomMapping??Boolean(props.statusMapping))
 const boardId=ref(configuredMapping.value?'__unified__':'')
@@ -49,9 +51,9 @@ const windowed=useBoardWindow(boardRoot,columns,retainedStacks)
 const renderedColumns=computed(()=>columns.value.map(column=>({...column,height:windowed.layouts.value.get(column.id)?.totalHeight||0,rows:(windowed.windows.value.get(column.id)||[]).map(position=>({position,record:column.records[position.index]!}))})))
 const linkIndex=computed(()=>buildLinkIndex(props.relations))
 const highlights=computed(()=>boardHighlightState(linkIndex.value,[hovered.value,focused.value,props.selectedId]))
-const emptyChildren={incoming:[] as WorkspaceRecord[],outgoing:[] as WorkspaceRecord[]}
+const emptyChildren={incoming:[] as WorkspaceRecord[],outgoing:[] as WorkspaceRecord[],subtasks:[] as WorkspaceRecord[]}
 const children=(id:string)=>stacks.value.byCard[id]||emptyChildren
-const childCount=(id:string)=>children(id).incoming.length+children(id).outgoing.length
+const childCount=(id:string)=>children(id).incoming.length+children(id).outgoing.length+(children(id).subtasks?.length||0)
 const expandedStackIds=computed(()=>{const ids=new Set(expanded.value);for(const id of [hovered.value,focused.value,props.selectedId])if(id)ids.add(stacks.value.parentByTask[id]||id);return ids})
 const stackExpanded=(id:string)=>expandedStackIds.value.has(id)
 function toggleStack(id:string){const value=new Set(expanded.value);value.has(id)?value.delete(id):value.add(id);expanded.value=value}
@@ -203,6 +205,8 @@ function assigneeLabel(record:WorkspaceRecord){if(!record.assignmentKnown)return
             <BoardChecklist v-if="record.kind==='card'&&record.body" :body="record.body" :record-id="record.id" :title="record.title" :editable="canEditChecklist(record)" @edit="editChecklist(record,$event)"/>
             <footer v-if="planning||native||unified" class="board-card-controls"><span v-if="record.kind==='card'" class="card-assignee"><UserRound :size="12"/>{{assigneeLabel(record)}}</span><span v-else class="card-assignee">Task</span><select :value="column.id" :disabled="!canMove(record)" :aria-label="`Move ${record.title}`" @change="moveSelect($event,record.id,column.id)"><option v-for="target in columns" :key="target.id" :value="target.id" :disabled="planning&&target.id==='cancelled'||unified&&(target.id===UNMAPPED_COLUMN||!moveTargets(record,target.id).length)">{{target.title}}</option></select></footer>
           </article>
+          <PendingCardTasks v-if="record.kind==='card'" :items="pendingCardTasks?.get(record.id)"/>
+          <BoardTaskLayers :records="children(record.id).subtasks||[]" placement="subtasks" :expanded="stackExpanded(record.id)" :selected-id="selectedId" :primary-ids="highlights.primary" :highlighted="highlights.linked" :color-for="colorFor" :source-color-for="sourceColorFor" :status-for="nativeLabel" @open="emit('open',$event)" @hover="hovered=$event||record.id" @focus="focused=$event"/>
           <BoardTaskLayers :records="children(record.id).outgoing" placement="outgoing" :expanded="stackExpanded(record.id)" :selected-id="selectedId" :primary-ids="highlights.primary" :highlighted="highlights.linked" :color-for="colorFor" :source-color-for="sourceColorFor" :status-for="nativeLabel" @open="emit('open',$event)" @hover="hovered=$event||record.id" @focus="focused=$event"/>
           </div>
           <div v-if="!column.records.length" class="empty-column">No items</div>

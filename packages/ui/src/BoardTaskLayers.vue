@@ -3,11 +3,11 @@ import {CheckCircle2, Circle, CircleX, CalendarDays} from 'lucide-vue-next'
 import type {WorkspaceRecord} from '@nextspace/contracts'
 import {isClosed} from '@nextspace/core/planner.mjs'
 import {shortDate,sourceLabels} from './planner-ui'
-defineProps<{records:WorkspaceRecord[];placement:'incoming'|'outgoing';expanded:boolean;selectedId?:string|null;primaryIds:Set<string>;highlighted:Set<string>;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;statusFor:(record:WorkspaceRecord)=>string}>()
+defineProps<{records:WorkspaceRecord[];placement:'incoming'|'outgoing'|'subtasks';expanded:boolean;selectedId?:string|null;primaryIds:Set<string>;highlighted:Set<string>;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;statusFor:(record:WorkspaceRecord)=>string}>()
 const emit=defineEmits<{open:[record:WorkspaceRecord];hover:[id:string|null];focus:[id:string|null]}>()
 </script>
 <template>
-  <div v-if="records.length" class="board-task-layers" :class="[placement,{expanded}]" :aria-label="placement==='incoming'?'Prerequisite tasks':'Dependent tasks'">
+  <div v-if="records.length" class="board-task-layers" :class="[placement,{expanded,outgoing:placement==='subtasks'}]" :aria-label="placement==='subtasks'?'Subtasks':placement==='incoming'?'Prerequisite tasks':'Dependent tasks'">
     <button v-for="(task,index) in records" :key="task.id" class="board-task-layer" :class="{completed:isClosed(task),selected:task.id===selectedId,primary:primaryIds.has(task.id),linked:highlighted.has(task.id)}" :style="{'--item-color':colorFor(task),'--source-color':sourceColorFor?.(task)||colorFor(task),'--layer':index}" :data-task-id="task.id" @click.stop="emit('open',task)" @pointerenter="$event.pointerType!=='touch'&&emit('hover',task.id)" @pointerleave="emit('hover',null)" @focus="emit('focus',task.id)">
       <span class="task-title"><component :is="task.completed?CheckCircle2:isClosed(task)?CircleX:Circle" :size="14" aria-hidden="true"/><strong :title="task.title">{{task.title}}</strong></span>
       <span class="task-detail">{{statusFor(task)}} · {{task.collectionTitle||sourceLabels[task.source]}}<span v-if="task.due"><CalendarDays :size="11"/>{{shortDate(task.due)}}</span></span>

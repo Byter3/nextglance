@@ -15,10 +15,10 @@ assert.ok(profile.startsWith(runtime+path.sep))
 const user='fixture-user',home=`/remote.php/dav/calendars/${user}/`,taskList=home+'tasks/'
 const metadataRoot=`/remote.php/dav/files/${user}/Workspace`,plannerRoot=metadataRoot+'/Nextspace'
 const directories=new Set([metadataRoot]),files=new Map(),tasks=new Map(),requests=[],failures=[]
-let fileVersion=0,app,page,serverUrl,loseNextTaskResponse=false
+let fileVersion=0,taskRevision=0,app,page,serverUrl,loseNextTaskResponse=false
 const xmlEscape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const row=(href,props)=>`<d:response><d:href>${xmlEscape(href)}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
-const xml=value=>`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">${value}</d:multistatus>`
+const xml=value=>`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">${value}</d:multistatus>`
 const privileges='<d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>'
 const collectionProps='<d:displayname>Example tasks</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>'+privileges
 const ocs=data=>({ocs:{meta:{status:'ok',statuscode:200},data}})
@@ -57,7 +57,7 @@ const server=createServer(async(req,res)=>{
     if(method==='PROPFIND'){
       if(route==='/remote.php/dav/')return sendXml(res,row(route,`<d:current-user-principal><d:href>/remote.php/dav/principals/users/${user}/</d:href></d:current-user-principal>`))
       if(route===`/remote.php/dav/principals/users/${user}/`)return sendXml(res,row(route,`<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>`))
-      if(route===home||route===taskList)return sendXml(res,row(taskList,collectionProps))
+      if(route===home||route===taskList)return sendXml(res,row(taskList,`${collectionProps}<cs:getctag>fixture-${taskRevision}</cs:getctag>`))
     }
     if(method==='REPORT'&&route===taskList)return sendXml(res,[...tasks].map(([href,value])=>row(href,`<d:getetag>"task-${value.version}"</d:getetag><c:calendar-data>${xmlEscape(value.raw)}</c:calendar-data>`)).join(''))
     if(route.startsWith(taskList)&&route.endsWith('.ics')){
@@ -66,7 +66,7 @@ const server=createServer(async(req,res)=>{
       if(method==='PUT'){
         if(existing?req.headers['if-match']!==etag:req.headers['if-none-match']!=='*')return send(res,'',412)
         new ICAL.Component(ICAL.parse(body));const version=(existing?.version||0)+1
-        tasks.set(route,{raw:body,version})
+        tasks.set(route,{raw:body,version});taskRevision++
         if(loseNextTaskResponse){loseNextTaskResponse=false;res.destroy();return}
         return send(res,'',existing?204:201,{ETag:`"task-${version}"`})
       }
@@ -85,6 +85,7 @@ async function launch(){
   await page.waitForFunction(()=>Boolean(window.workspaceApi),null,{timeout:30000})
   await page.evaluate(async()=>{
     window.workspaceApi.subscribe(state=>{window.latestNativeEditState=state})
+    window.workspaceApi.subscribeNativeQueue(update=>{window.latestNativeQueue=update})
     window.latestNativeEditState??=await window.workspaceApi.getState()
   })
 }
@@ -105,10 +106,25 @@ try{
   assert.equal(nativePuts()[0].headers['if-none-match'],'*')
   const beforeInvalid=nativePuts().length
   for(const extra of [{requestId:'not-a-uuid'},{completed:'true'},{completed:null}])await assert.rejects(invoke('createTask',{...input,...extra}))
+  const priorAccount={serverUrl,username:'not-the-active-user'}
+  await assert.rejects(invoke('createTask',{...input,expectedAccount:priorAccount}),/active account changed/i)
+  await assert.rejects(invoke('saveWorkspace',state.workspace,state.revision,priorAccount),/active account changed/i)
+  await assert.rejects(invoke('syncWorkspace',priorAccount),/active account changed/i)
   assert.equal(nativePuts().length,beforeInvalid)
+  const scope={from:Date.parse('2026-11-10'),to:Date.parse('2026-11-21'),collectionIds:[collection.id]}
+  const startedProbe=requests.length,probe=await invoke('checkTimeline',scope)
+  assert.match(probe,/^[a-f0-9]{64}$/)
+  assert.ok(requests.slice(startedProbe).every(value=>value.method==='PROPFIND'))
+  const freshness=state.statuses.find(value=>value.source==='tasks').lastSyncedAt
   // A later native edit belongs to Tasks, not to the original create request.
   todo.updatePropertyWithValue('summary','Reviewed and renamed natively');todo.updatePropertyWithValue('status','IN-PROCESS');todo.updatePropertyWithValue('percent-complete',40);todo.removeAllProperties('completed')
-  tasks.set(location,{raw:component.toString(),version:2})
+  tasks.set(location,{raw:component.toString(),version:2});taskRevision++
+  assert.notEqual(await invoke('checkTimeline',scope),probe)
+  const startedScopedRead=requests.length
+  state=await invoke('refreshTimeline',scope)
+  assert.equal(state.records.find(value=>value.id===firstId).title,'Reviewed and renamed natively')
+  assert.equal(state.statuses.find(value=>value.source==='tasks').lastSyncedAt,freshness)
+  assert.ok(requests.slice(startedScopedRead).every(value=>value.route.startsWith('/remote.php/dav/')))
   state=await invoke('createTask',input)
   assert.equal(state.createdRecordId,firstId);assert.equal(tasks.size,1);assert.equal(tasks.get(location).version,2)
   assert.equal(state.records.filter(value=>value.source==='tasks').length,1);assert.equal(state.statuses.find(value=>value.source==='tasks').count,1)
@@ -127,6 +143,12 @@ try{
   assert.ok(queuedId);assert.equal(state.createdRecordId,undefined)
   assert.equal(state.pendingNativeEdits.find(edit=>edit.id===queuedId)?.status,'pending')
   assert.equal(state.records.find(value=>value.id===`pending:${queuedId}`)?.title,queued.title)
+  const queueUpdate=await page.waitForFunction(id=>{
+    const update=window.latestNativeQueue
+    return update?.pendingNativeEdits.some(edit=>edit.id===id&&edit.status==='sending')?update:null
+  },queuedId).then(result=>result.jsonValue())
+  assert.deepEqual(Object.keys(queueUpdate).sort(),['expectedAccount','pendingNativeEdits'])
+  assert.deepEqual(queueUpdate.expectedAccount,{serverUrl,username:state.connection.username})
   await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.some(edit=>edit.id===id&&edit.status==='waiting'),queuedId)
   assert.equal(tasks.size,3);assert.ok(tasks.has(queuedLocation))
   await app.close();app=undefined;await launch()
@@ -142,7 +164,7 @@ try{
   assert.equal(queuedTodo.getFirstPropertyValue('description'),queued.description)
   assert.equal(queuedTodo.getFirstPropertyValue('categories'),'Studio')
   assert.deepEqual(failures,[]);assert.deepEqual(errors,[])
-  console.log('PASS: Windows preload/IPC validates task creation, preserves native identity, and restores a locally saved task after restart without duplicating an acknowledged remote write. No UI build or live account used.')
+  console.log('PASS: Windows preload/IPC scopes Timeline checks and refresh, guards the active account, publishes compact queue progress, and restores a local task after restart without creating a duplicate. No UI build or live account used.')
 }finally{
   await app?.close().catch(()=>{})
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve))

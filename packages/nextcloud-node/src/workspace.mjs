@@ -60,11 +60,11 @@ export async function atomicWriteJson(path, value, { backup = true, fileOperatio
   }
 }
 
-function validateCache(cache) {
+function validateCache(cache, { alreadyDecoded = false } = {}) {
   if (!cache || !Array.isArray(cache.records) || !Array.isArray(cache.collections) || !Array.isArray(cache.statuses)) throw new Error('Invalid cached source data.')
   const encoded = JSON.stringify(cache)
-  if (Buffer.byteLength(encoded) > 50 * 1024 * 1024) throw new Error('Cached source data exceeds the 50 MB prototype limit.')
-  const normalized = JSON.parse(encoded)
+  validateCacheSize(encoded)
+  const normalized = alreadyDecoded ? cache : JSON.parse(encoded)
   if (Object.hasOwn(normalized, 'theme')) {
     const theme = normalizeTheme(normalized.theme)
     if (theme) normalized.theme = theme
@@ -73,9 +73,17 @@ function validateCache(cache) {
   jsonValue(normalized, 0, 24, 4 * 1024 * 1024)
   return normalized
 }
+function validateCacheSize(encoded) {
+  if (Buffer.byteLength(encoded) > 50 * 1024 * 1024) throw new Error('Cached source data exceeds the 50 MB prototype limit.')
+}
+function checkedCacheMember(value) {
+  const normalized = JSON.parse(JSON.stringify(value))
+  jsonValue(normalized, 2, 24, 4 * 1024 * 1024)
+  return normalized
+}
 function validateEnvelope(value) {
   if (!value || value.schemaVersion !== 1 || !Number.isSafeInteger(value.revision) || value.revision < 0) throw new Error('Unsupported saved workspace format.')
-  value.workspace = validateWorkspace(value.workspace); value.cache = validateCache(value.cache)
+  value.workspace = validateWorkspace(value.workspace); value.cache = validateCache(value.cache, {alreadyDecoded:true})
   if (!value.sync || !['local', 'synced', 'pending', 'conflict', 'error'].includes(value.sync.status)) throw new Error('Invalid saved sync information.')
   for (const key of ['baseHash', 'initialHash']) if (value.sync[key] !== null && !/^[a-f0-9]{64}$/.test(value.sync[key] || '')) throw new Error('Invalid saved sync hash.')
   if (value.sync.etag !== null && (typeof value.sync.etag !== 'string' || value.sync.etag.length > 1000)) throw new Error('Invalid saved sync version.')
@@ -246,31 +254,70 @@ export class WorkspaceStore {
       // native bodies again merely to hand this snapshot to the update callback.
       if (typeof cache === 'function') cache = cache(next.cache)
       next.cache = validateCache({ ...(!Object.hasOwn(cache, 'theme') && next.cache.theme ? { theme: next.cache.theme } : {}), ...cache })
-      const beforeHash = workspaceHash(next.workspace)
-      const untouched = !next.sync.baseHash && beforeHash === next.sync.initialHash
-      const resolved = projectNativeIdentities(next.workspace, next.cache.records)
-      let metadataError
-      try { next.workspace = validateWorkspace(resolved.workspace) }
-      catch(error) {
-        if(!error.message?.startsWith('Invalid workspace:'))throw error
-        // Verified native reads and planner metadata have separate outcomes.
-        // Keep the last valid customization document and its exact revision.
-        metadataError='Planner metadata could not be updated. Your previous planner customizations are preserved. Native source data was saved; reduce planner metadata before retrying its sync.'
-      }
-      next.cache.records = resolved.records
-      const afterHash = workspaceHash(next.workspace)
-      if (beforeHash !== afterHash) {
-        next.revision++
-        if (untouched) { next.sync.initialHash = afterHash; if (next.sync.initialWorkspace) next.sync.initialWorkspace = clone(next.workspace) }
-        if (next.sync.status === 'synced') next.sync.status = 'pending'
-      }
-      if(metadataError){next.sync.status='error';next.sync.message=metadataError}
-      await this.commit(next, {returnSnapshot:false})
+      await this.#commitSourceCache(next)
       // A normal backup retains the former cache. After confirmed permission
       // revocation, replace that backup too so recovery cannot expose old content.
       if (purgeBackup) await atomicWriteJson(`${this.path}.bak`, next, { backup: false })
       return returnSnapshot ? this.snapshot() : undefined
     })
+  }
+  adoptCreatedRecord(record, verifiedCollection) {
+    return this.exclusive(async () => {
+      const {cache} = this.value
+      const {id, source, collectionId, identity} = record
+      if (typeof identity?.key !== 'string' || !identity.key || identity.source !== source) throw new Error('The new item has no verified native identity.')
+      if (cache.statuses.some(status => status.source === source && (status.permissionDenied || status.revokedCollectionIds?.includes(collectionId)))) return undefined
+      const destination = cache.collections.find(item => item.id === collectionId && item.source === source)
+      if (destination?.readonly || !destination && source !== 'notes') return undefined
+      let collections = cache.collections
+      if (destination && verifiedCollection?.id === destination.id && verifiedCollection.source === source && verifiedCollection.remote?.href === destination.remote?.href) {
+        const replacement = checkedCacheMember(verifiedCollection)
+        collections = collections.map(item => item === destination ? replacement : item)
+      } else if (!destination) {
+        const collection = checkedCacheMember({id:collectionId,source,title:record.collectionTitle,remote:{category:record.remote?.category}})
+        collections = [...collections,collection]
+      }
+      // The existing rows already passed cache validation. Normalize only the
+      // new item and use the same size, identity and atomic persistence checks.
+      const item = checkedCacheMember(record)
+      const sameIdentity = candidate => candidate.source === source && candidate.identity?.key === identity.key
+      const records = cache.records.slice()
+      const index = records.findIndex(sameIdentity)
+      if (index === -1) records.push(item)
+      else records[index] = item
+      const distinctRecords = records.filter(candidate => candidate === item || candidate.id !== id && !sameIdentity(candidate))
+      if (distinctRecords.length > 20000 || collections.length > 20000) throw new Error('Invalid workspace: array is too large')
+      const count = distinctRecords.reduce((sum,candidate) => sum + Number(candidate.source === source), 0)
+      const statuses = cache.statuses.map(status => status.source === source ? {...status,count} : status)
+      const updatedCache = {...cache,records:distinctRecords,collections,statuses}
+      validateCacheSize(JSON.stringify(updatedCache))
+      const next = {...this.value,cache:updatedCache,sync:{...this.value.sync}}
+      await this.#commitSourceCache(next, {skipUnchanged:true})
+      return next.cache.records.find(sameIdentity)?.id
+    })
+  }
+  async #commitSourceCache(next, {skipUnchanged = false} = {}) {
+    const beforeHash = workspaceHash(next.workspace)
+    const untouched = !next.sync.baseHash && beforeHash === next.sync.initialHash
+    const resolved = projectNativeIdentities(next.workspace, next.cache.records)
+    let metadataError
+    try { next.workspace = validateWorkspace(resolved.workspace) }
+    catch(error) {
+      if(!error.message?.startsWith('Invalid workspace:'))throw error
+      // Verified native reads and planner metadata have separate outcomes.
+      // Keep the last valid customization document and its exact revision.
+      metadataError='Planner metadata could not be updated. Your previous planner customizations are preserved. Native source data was saved; reduce planner metadata before retrying its sync.'
+    }
+    next.cache.records = resolved.records
+    const afterHash = workspaceHash(next.workspace)
+    if (beforeHash !== afterHash) {
+      next.revision++
+      if (untouched) { next.sync.initialHash = afterHash; if (next.sync.initialWorkspace) next.sync.initialWorkspace = clone(next.workspace) }
+      if (next.sync.status === 'synced') next.sync.status = 'pending'
+    }
+    if(metadataError){next.sync.status='error';next.sync.message=metadataError}
+    if (skipUnchanged && isDeepStrictEqual(next, this.value)) return
+    await this.commit(next, {returnSnapshot:false})
   }
   syncWith(client, { returnSnapshot = true } = {}) {
     // Network work must not hold the local persistence lock. Only snapshot and

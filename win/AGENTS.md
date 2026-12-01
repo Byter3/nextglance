@@ -6,9 +6,27 @@ Visible branding is **NextGlance**. A display-name change must preserve the exis
 
 ## Stack and boundaries
 
-RELEASE-42 targets Windows **0.6.42/build44** after fast checks and source freeze. Use file version **0.6.42.44**. Verify VIEW-20 and SYNC-27, preserve native and package identities, the app icon and earlier releases, and update the permanent Windows shortcut EXE.
+RELEASE-56 targets Windows **0.6.56/build58** (file version **0.6.56.58**). Verify Calendar boundary dragging and inspector tab icons before packaging and refresh the stable portable.
 
-Private pnpm workspace package `@nextspace/windows`, version 0.6.42, build 44. Electron 44, Vue 3.5, TypeScript 5.9, Vite 7, electron-builder 26. Shared UI uses Tiptap, Markdown-it, DOMPurify and Lucide. Use the locked framework versions.
+RELEASE-54 packages the updated floating views, List and item windows at **0.6.54/build56** (file version **0.6.54.56**).
+
+RELEASE-53 packages DESKTOP-02 at **0.6.53/build55** with Windows file version **0.6.53.55**.
+
+RELEASE-52 packages DESKTOP-01 at **0.6.52/build54** with Windows file version **0.6.52.54**. Retain prior executables and refresh the stable shortcut after packaging.
+
+RELEASE-51 packages the pending-upload indicator at **0.6.51/build53** with Windows file version **0.6.51.53**. Preserve versioned packages and refresh the stable executable.
+
+RELEASE-50 packages the Timeline and calendar sync fixes at **0.6.50/build52** with Windows file version **0.6.50.52**. Preserve versioned packages and refresh the stable executable.
+
+RELEASE-49 packages the Deck card Comments tab at **0.6.49/build51** with Windows file version **0.6.49.51**. Preserve versioned packages and refresh the stable executable.
+
+RELEASE-47 packages Timeline subtasks, status accents, item inspector tabs and verified Deck dependencies at **0.6.47/build49**. Use file version **0.6.47.49**, preserve versioned packages and refresh the stable executable.
+
+RELEASE-46 packages the shared checklist interface for Windows at **0.6.46/build48**. Verify the existing Windows workflow and refresh the stable executable.
+
+RELEASE-45 targets Windows **0.6.45/build47** after fast checks and source freeze. Use file version **0.6.45.47**. Verify SYNC-30, preserve native and package identities, the app icon and earlier releases, and update the permanent Windows shortcut EXE.
+
+Private pnpm workspace package `@nextspace/windows`, version 0.6.53, build 55. Electron 44, Vue 3.5, TypeScript 5.9, Vite 7, electron-builder 26. Shared UI uses Tiptap, Markdown-it, DOMPurify and Lucide. Use the locked framework versions.
 
 `electron/main.cjs` owns host operations; the preload exposes the typed WorkspaceApi. The sandboxed renderer must not receive Node access, credentials or unrestricted IPC. The host owns secure credential storage, networking, account-local durable storage and scheduling recovery. Operation lanes coordinate background reads, native mutations and account changes.
 

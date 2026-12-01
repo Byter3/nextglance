@@ -189,6 +189,13 @@ export function validateWorkspace(workspace) {
   for(const properties of Object.values(workspace.properties)){
     if(properties?.cardTasks!==undefined)validateCardTaskReceipts(properties.cardTasks)
     if(properties?.cardTaskCategories!==undefined)validateCardTaskCategories(properties.cardTaskCategories,properties.cardTasks)
+    if(properties?.subtaskParentKey!==undefined && properties.subtaskParentKey!==null)text(properties.subtaskParentKey,'subtask parent identity',4096)
+    if(properties?.checklistSubtasks!==undefined){
+      object(properties.checklistSubtasks,'checklist subtasks')
+      for(const [key,flag] of Object.entries(properties.checklistSubtasks)){
+        if(flag!==true || !properties.cardTasks?.[key]?.checklist)invalid('checklist subtask requires its checklist receipt')
+      }
+    }
   }
   if (Object.keys(workspace.properties).length > 20000) invalid('too many custom property records')
   keys(workspace.appearance, ['mode', 'calendarColors'], 'appearance')

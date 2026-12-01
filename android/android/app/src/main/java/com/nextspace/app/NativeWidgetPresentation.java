@@ -18,7 +18,7 @@ final class NativeWidgetPresentation {
     record Tick(double offset, String label) {}
     record Range(double offset, double length) {}
     record Choices(List<String> ids, List<String> labels) {}
-    record Timeline(NativeWidgetPlotLinks.Plan dependencies, List<Integer> rowTops, long chartBudget,
+    record Timeline(NativeWidgetPlotLinks.Plan dependencies, List<Integer> rowTops, List<Integer> rowHeights, long chartBudget,
                     NativeWidgetWorkLayout.Columns columns, int titleWidth, int chartWidth,
                     int headerHeight, int groupHeight, int rowHeight, boolean alignedRaster) {
         boolean split() { return columns.split(); }
@@ -31,34 +31,65 @@ final class NativeWidgetPresentation {
     }
 
     static Timeline timeline(JsonObject snapshot, int width, float fontScale, long budget, boolean canSizeColumns) {
+        return timeline(snapshot,width,fontScale,budget,canSizeColumns,(title,available)->0);
+    }
+
+    interface TitleHeight { int measure(String title,int availableWidth); }
+    static Timeline timeline(JsonObject snapshot, int width, float fontScale, long budget, boolean canSizeColumns, TitleHeight measure) {
+        return planTimeline(snapshot,width,fontScale,budget,canSizeColumns,false,measure);
+    }
+
+    /** Legacy RemoteViews use the fixed XML column and tile heights. These match across every scrolling row. */
+    static Timeline launcherTimeline(JsonObject snapshot,int width,float fontScale,long budget,boolean resizable,boolean compact,TitleHeight measure){
+        if(compact)return timeline(snapshot,width,fontScale,budget,false);
+        boolean fixed=!resizable && width>=172 && fontScale<=1.5f;
+        return planTimeline(snapshot,width,fontScale,budget,resizable,fixed,measure);
+    }
+
+    private static Timeline planTimeline(JsonObject snapshot,int width,float fontScale,long budget,boolean resizable,boolean fixed,TitleHeight measure){
         JsonObject axis = NativeWidgetPolicy.object(snapshot, "timelineAxis");
         int days = NativeWidgetPolicy.array(axis, "ticks").size() - 1;
-        var columns = NativeWidgetWorkLayout.columns(canSizeColumns ? width : 0, days, fontScale);
-        int header = plotSize(NativeWidgetWorkLayout.dateHeadingHeight(fontScale));
-        int group = plotSize(NativeWidgetWorkLayout.sectionHeight(fontScale));
-        int row = plotSize(NativeWidgetWorkLayout.workRowHeight(fontScale));
+        var columns = fixed && days>0 ? new NativeWidgetWorkLayout.Columns(116,0,0) :
+            NativeWidgetWorkLayout.columns(resizable ? width : 0, days, fontScale);
+        if(resizable && !columns.split() && days>0 && width>=Math.round(168*Math.max(1,fontScale)))
+            columns=new NativeWidgetWorkLayout.Columns(Math.round(width*.48f),0,0);
+        int header = fixed ? 20 : plotSize(NativeWidgetWorkLayout.dateHeadingHeight(fontScale));
+        int group = fixed ? 20 : plotSize(NativeWidgetWorkLayout.sectionHeight(fontScale));
+        int row = fixed ? 52 : plotSize(NativeWidgetWorkLayout.workRowHeight(fontScale));
         int chartWidth = columns.split() ? (width - columns.labelWidth()) / PLOT_UNIT * PLOT_UNIT : width;
         int titleWidth = columns.split() ? width - chartWidth - columns.statusWidth() - columns.dueWidth() : 0;
         List<NativeWidgetPlotLinks.Row> rows = new ArrayList<>();
         List<Integer> rowTops = new ArrayList<>();
+        List<Integer> rowHeights = new ArrayList<>();
+        int tallest = row;
         int itemCount = 0;
         int top = 0;
         for (JsonElement element : NativeWidgetPolicy.array(snapshot, "rows")) {
             JsonObject entry = element.isJsonObject() ? element.getAsJsonObject() : new JsonObject();
             boolean item = "item".equals(NativeWidgetPolicy.text(entry, "type", ""));
             int height = item ? row : group;
+            if(item && columns.split() && !fixed){
+                int indent=Math.min(5+Math.min(5,Math.max(0,NativeWidgetPolicy.number(entry,"depth",0)))*5,titleWidth/5);
+                int textHeight=measure.measure(NativeWidgetPolicy.text(entry,"title",""),Math.max(1,titleWidth-indent-23-(entry.has("foldKey")?30:0)));
+                height=plotSize(Math.max(row,textHeight+(int)Math.ceil(16*fontScale)+3));
+            }
+            rowHeights.add(height);
+            tallest=Math.max(tallest,height);
             rowTops.add(top);
+            JsonObject dates=NativeWidgetPolicy.object(entry,"timeline");
+            boolean undated=NativeWidgetPolicy.text(entry,"rangeStartDay","").isEmpty()
+                && !NativeWidgetPolicy.flag(dates,"outsideFocus",false);
             rows.add(new NativeWidgetPlotLinks.Row(item ? NativeWidgetDependencies.workId(entry) : "",
-                range(NativeWidgetPolicy.object(entry, "timeline")), top + height / 2f));
+                range(dates),top + height / 2f,undated));
             top += element.isJsonObject() ? height : 0;
             if (item) itemCount++;
         }
         long chartBudget = budget / (1 + (columns.split() ? rows.size() : itemCount));
-        long minimumTile = 4L * (chartWidth / PLOT_UNIT) * (Math.max(row, header) / PLOT_UNIT);
+        long minimumTile = 4L * (chartWidth / PLOT_UNIT) * (Math.max(tallest, header) / PLOT_UNIT);
         boolean alignedRaster = columns.split() && chartBudget >= minimumTile;
         var dependencies = NativeWidgetPlotLinks.plan(snapshot, rows, alignedRaster ? chartWidth : 0, fontScale);
-        return new Timeline(dependencies, List.copyOf(rowTops), chartBudget, columns, titleWidth, chartWidth,
-            header, group, row, alignedRaster);
+        return new Timeline(dependencies, List.copyOf(rowTops), List.copyOf(rowHeights), chartBudget, columns, titleWidth, chartWidth,
+            header, group, tallest, alignedRaster);
     }
 
     private static int plotSize(int size) { return (size + PLOT_UNIT - 1) / PLOT_UNIT * PLOT_UNIT; }
@@ -82,6 +113,7 @@ final class NativeWidgetPresentation {
         String due = "event".equals(NativeWidgetPolicy.text(row, "kind", "")) ? "" : NativeWidgetPolicy.text(row, "trailingLabel", oldLabel);
         boolean overdue = due.startsWith("Overdue · ");
         String secondary = metadataColumns ? source : String.join(" · ", List.of(status, due, source).stream().filter(value -> !value.isBlank()).toList());
+        if(!NativeWidgetPolicy.text(row,"parentId","").isEmpty())secondary=timelineContext(secondary,"Subtask");
         return new TimelineLabel(source, status, overdue ? due.substring("Overdue · ".length()) : due, overdue, secondary);
     }
 
@@ -113,13 +145,17 @@ final class NativeWidgetPresentation {
         String cardId=NativeWidgetPolicy.text(card,"recordId","");int end=parent+1;
         while(end<rows.size()&&rows.get(end).isJsonObject()&&cardId.equals(NativeWidgetPolicy.text(rows.get(end).getAsJsonObject(),"parentId","")))end++;
         int count=end-parent-1;if(count==0||index>=end)return Cluster.none();
-        String relationship="outgoing".equals(NativeWidgetPolicy.text(value,"direction",""))?"Follow-up to":"Prerequisite for";
+        String relationship=switch (NativeWidgetPolicy.text(value,"direction","")) {
+            case "incoming" -> "Prerequisite for";
+            case "outgoing" -> "Follow-up to";
+            default -> parentId.isEmpty() ? "" : "Subtask of";
+        };
         return new Cluster(index==parent,index!=parent,index==end-1,NativeWidgetPolicy.text(card,"title",""),NativeWidgetPolicy.text(card,"color","#70bfce"),count,relationship);
     }
     static Choices calendarChoices(String page, String saved) {
         return "overview".equals(page)
             ? new Choices(List.of("day", Set.of("agenda", "month").contains(saved) ? saved : "week"), List.of("Today", "Week"))
-            : new Choices(List.of("agenda", "day", "week", "month"), List.of("Agenda", "Today", "Week", "Month"));
+            : new Choices(List.of("agenda", "day", "week", "month"), List.of("Agenda", "Day", "Week", "Month"));
     }
 
     static Layout layout(String page, int width, int height) {
@@ -127,6 +163,9 @@ final class NativeWidgetPresentation {
             "timeline".equals(page), Math.max(104, width - (width < 240 && height < 240 ? 8 : 20)));
     }
     static boolean compactFooter(String page, int height) { return !"timeline".equals(page) || height >= 220; }
+    static int monthCellHeight(int height,int weeks){
+        return Math.max(16,Math.min(44,(height-104)/Math.max(1,weeks+1)));
+    }
     static boolean monthAgenda(int height, int weeks) {
         return monthAgenda(height,weeks,1);
     }

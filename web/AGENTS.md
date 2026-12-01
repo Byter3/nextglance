@@ -2,6 +2,24 @@
 
 ## Current authorization — WEB-01 (2026-11-14)
 
+RELEASE-56 packages the shared labeled inspector icons for the session client at **0.6.56**. Publish the release archive and matching source on GitHub after verification. Installation on a Nextcloud server remains a separate action.
+
+RELEASE-54 packages the shared List date groups in the session client at **0.6.54** after checks and source freeze.
+
+RELEASE-51 packages the shared pending upload indicator in the session client at **0.6.51** after verification and source freeze.
+
+RELEASE-50 packages the session client at **0.6.50** with the shared Timeline correction after verification and source freeze.
+
+RELEASE-49 packages the session client at **0.6.49** with the VIEW-23 Deck card Comments tab after verification and source freeze.
+
+RELEASE-47 packages the session client at **0.6.47** with VIEW-22 and EDIT-28 after focused checks and source freeze.
+
+RELEASE-46 packages the shared checklist interface at **0.6.46** after focused session and protocol checks.
+
+RELEASE-45 authorizes final local 0.6.45 assets and archive after SYNC-30 checks and source freeze. Preserve the session-only client, native permissions and prior archives.
+
+RELEASE-43 authorizes final local 0.6.43 assets and archive after VIEW-21 and SYNC-28 checks and source freeze. Preserve session-only reads, the established native permissions and prior archives.
+
 RELEASE-42 authorizes final local 0.6.42 assets and archive after VIEW-20 and SYNC-27 shared presentation checks and source freeze. Preserve online session behavior, app identity and prior archives.
 
 RELEASE-40 authorizes final local 0.6.40 assets and archive after EDIT-26 verification and source freeze. Preserve Nextcloud session behavior, app identity and prior archives. Keep the archive local.

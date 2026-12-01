@@ -14,7 +14,7 @@ import {useDateCanvas} from './useDateCanvas'
 import type { CreationRange } from '@nextspace/core/range-selection.mjs'
 
 const props = defineProps<{
-  preferenceKey?:string;persistPresentation?:boolean;contextRecordIds?:string[];records:WorkspaceRecord[]; relations:Relation[]; plans:PlanSession[]; anchor:Date
+  resizeIntervals?:boolean;preferenceKey?:string;persistPresentation?:boolean;contextRecordIds?:string[];records:WorkspaceRecord[]; relations:Relation[]; plans:PlanSession[]; anchor:Date
   selectedId?:string|null; colorFor:(record:WorkspaceRecord)=>string; sourceColorFor?:(record:WorkspaceRecord)=>string; tagsFor?:(record:WorkspaceRecord)=>RecordTag[]
   spaces:Space[]; categories:Category[]; projects:Project[]; collections:Collection[]
   arrangement?:ScopeArrangement;canReorder?:boolean;listCollapsed?:boolean;statusMapping?:StatusMapping
@@ -23,8 +23,7 @@ const props = defineProps<{
 const emit = defineEmits<{open:[record:WorkspaceRecord];create:[range:CreationRange];focusDate:[date:string];rangeChange:[range:{anchor:string;days:number}];dateEdit:[edit:TimelineDateEdit];planEdit:[edit:{id:string;start:string;end:string}];link:[edge:{fromId:string;toId:string}];reorder:[intent:{kind:'timelineRows'|'timelineGroups';ids:string[]}];resetOrder:[];'update:listCollapsed':[value:boolean]}>()
 const unscheduledTray=ref<InstanceType<typeof UnscheduledTray>>()
 const unscheduled=computed(()=>unscheduledRecords(props.records,props.plans,props.relations))
-const unscheduledIds=computed(()=>new Set(unscheduled.value.map(record=>record.id)))
-const scheduledRecords=computed(()=>props.records.filter(record=>!unscheduledIds.value.has(record.id)))
+const inlineUnscheduled=ref(true)
 const container = ref<HTMLElement>(), ratio = ref(50), height = ref(800), dragging = ref(false)
 const timeline = ref<InstanceType<typeof PlannerTimeline>>(), calendar = ref<InstanceType<typeof PlannerCalendar>>()
 const width = ref(1200), timelineGutter = ref(15), calendarGutter = ref(15)
@@ -128,7 +127,9 @@ async function revealRecord(id:string){
   ++focusGeneration
   const record=props.records.find(item=>item.id===id)
   if(!record)return false
-  if(await unscheduledTray.value?.revealRecord(id))return true
+  if(unscheduled.value.some(item=>item.id===id)){
+    return inlineUnscheduled.value?Boolean(await timeline.value?.revealRecord(id)):Boolean(await unscheduledTray.value?.revealRecord(id))
+  }
   canvas.position(0);await nextTick()
   if(record.start||record.due)revealDay(record.start||record.due!)
   if(record.kind==='event')await calendar.value?.revealRecord(id)
@@ -172,15 +173,15 @@ onBeforeUnmount(()=>{focusGeneration++;observer?.disconnect()})
 </script>
 
 <template>
-  <UnscheduledTray ref="unscheduledTray" class="overview-split overview-split-host" :records="unscheduled" :preference-key="preferenceKey" :persist-presentation="persistPresentation" :selected-id="selectedId" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :hovered-id="hoveredId" @hover="hoveredId=$event" @open="openRecord">
+  <UnscheduledTray ref="unscheduledTray" class="overview-split overview-split-host" :records="unscheduled" :preference-key="preferenceKey" :persist-presentation="persistPresentation" allow-inline default-inline inline-preference-key="showTimelineRows" @placement="inlineUnscheduled=$event" :selected-id="selectedId" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :hovered-id="hoveredId" @hover="hoveredId=$event" @open="openRecord">
   <div ref="container" class="overview-panels unified-overview" :class="{'is-resizing':dragging}" :style="{gridTemplateRows:`minmax(0, ${ratio}fr) 4px minmax(0, ${100-ratio}fr)`}" @wheel.capture="surfaceWheel">
     <section id="overview-work-pane" class="overview-work-pane" aria-label="Overview work timeline">
-      <PlannerTimeline :status-mapping="statusMapping" :list-collapsed="listCollapsed" @update:list-collapsed="emit('update:listCollapsed',$event)" :arrangement="arrangement" :can-reorder="canReorder" @reorder="emit('reorder',$event)" @reset-order="emit('resetOrder')" :context-record-ids="contextRecordIds" ref="timeline" :minimum-day-width="minimumDayWidth" @date-pan="scrollDateDelta" @touch-range-change="touchRangeChange" :can-edit-record="canEditRecord" :can-edit-plans="canEditPlans" :can-link="canLink" :can-link-records="canLinkRecords" :saving="saving" @date-edit="emit('dateEdit',$event)" @plan-edit="emit('planEdit',$event)" @link="emit('link',$event)" @range-change="emit('rangeChange',$event)" :axis="axis" :active-day="activeDay" :hovered-id="hoveredId" :highlighted-ids="highlightedIds" :can-create-event="canCreate" :records="scheduledRecords" :relations="relations" :plans="plans" :anchor="anchor" :selected-id="selectedId" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :spaces="spaces" :categories="categories" :projects="projects" :collections="collections" :scope-id="scopeId" :days-count="daysCount" focused task-only @hover="hoveredId=$event" @open="openRecord" @create-event="emit('create',$event)" @horizontal-scroll="setScroll" @scrollbar-width="timelineGutter=$event"/>
+      <PlannerTimeline :status-mapping="statusMapping" :list-collapsed="listCollapsed" @update:list-collapsed="emit('update:listCollapsed',$event)" :arrangement="arrangement" :can-reorder="canReorder" @reorder="emit('reorder',$event)" @reset-order="emit('resetOrder')" :context-record-ids="contextRecordIds" ref="timeline" :minimum-day-width="minimumDayWidth" @date-pan="scrollDateDelta" @touch-range-change="touchRangeChange" :can-edit-record="canEditRecord" :can-edit-plans="canEditPlans" :can-link="canLink" :can-link-records="canLinkRecords" :saving="saving" @date-edit="emit('dateEdit',$event)" @plan-edit="emit('planEdit',$event)" @link="emit('link',$event)" @range-change="emit('rangeChange',$event)" :axis="axis" :active-day="activeDay" :hovered-id="hoveredId" :highlighted-ids="highlightedIds" :can-create-event="canCreate" :records="records" :unscheduled-work="unscheduled" :hide-unscheduled-rows="!inlineUnscheduled" :relations="relations" :plans="plans" :anchor="anchor" :selected-id="selectedId" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :spaces="spaces" :categories="categories" :projects="projects" :collections="collections" :scope-id="scopeId" :days-count="daysCount" focused task-only @hover="hoveredId=$event" @open="openRecord" @create-event="emit('create',$event)" @horizontal-scroll="setScroll" @scrollbar-width="timelineGutter=$event"/>
     </section>
     <div class="overview-divider" role="separator" tabindex="0" aria-label="Resize timeline and calendar" aria-orientation="horizontal" aria-controls="overview-work-pane overview-calendar-pane" :aria-valuemin="minimum" :aria-valuemax="maximum" :aria-valuenow="ratio" :aria-valuetext="`${ratio}% timeline, ${100-ratio}% calendar`" title="Drag to resize · double-click or press Enter to reset" @pointerdown="beginDrag" @pointermove="drag" @pointerup="endDrag" @pointercancel="endDrag" @lostpointercapture="endDrag" @keydown="keyboard" @dblclick="resize(50)">
     </div>
     <div id="overview-calendar-pane" class="overview-calendar-pane">
-      <PlannerCalendar :context-collapsed="listCollapsed" :context-record-ids="contextRecordIds" ref="calendar" :scope-id="scopeId" @date-pan="scrollDateDelta" @date-zoom-start="beginCalendarZoom" @date-zoom="zoomCalendarDates" :can-edit-record="canEditRecord" :can-edit-plans="canEditPlans" @date-edit="emit('dateEdit',$event)" @plan-edit="emit('planEdit',$event)" :axis="axis" :active-day="activeDay" :context-title="contextTitle" :context-detail="contextDetail" :hovered-id="hoveredId" :highlighted-ids="highlightedIds" :relations="relations" :records="records" :plans="plans" :days="days" :selected-id="selectedId" :related-ids="relatedIds" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :can-create="canCreate" embedded @hover="hoveredId=$event" @open="openRecord" @create="emit('create',$event)" @horizontal-scroll="setScroll" @scrollbar-width="calendarGutter=$event"/>
+      <PlannerCalendar :resize-intervals="resizeIntervals" :context-collapsed="listCollapsed" :context-record-ids="contextRecordIds" ref="calendar" :scope-id="scopeId" @date-pan="scrollDateDelta" @date-zoom-start="beginCalendarZoom" @date-zoom="zoomCalendarDates" :can-edit-record="canEditRecord" :can-edit-plans="canEditPlans" @date-edit="emit('dateEdit',$event)" @plan-edit="emit('planEdit',$event)" :axis="axis" :active-day="activeDay" :context-title="contextTitle" :context-detail="contextDetail" :hovered-id="hoveredId" :highlighted-ids="highlightedIds" :relations="relations" :records="records" :plans="plans" :days="days" :selected-id="selectedId" :related-ids="relatedIds" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :can-create="canCreate" embedded @hover="hoveredId=$event" @open="openRecord" @create="emit('create',$event)" @horizontal-scroll="setScroll" @scrollbar-width="calendarGutter=$event"/>
     </div>
   </div>
   </UnscheduledTray>
