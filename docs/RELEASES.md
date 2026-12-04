@@ -1,6 +1,64 @@
 # NextGlance releases and package checksums
 
-Versioned builds are kept in `win/release/`, `android/release/` and `web/release/`. Checksums identify the packages built from each release. Beginning with 0.6.56, the Windows portable, Android debug APK and Nextcloud app archive are also available as [GitHub release downloads](https://github.com/Byter3/nextglance/releases).
+Versioned builds are kept in `win/release/`, `android/release/` and `web/release/`. Checksums identify the packages built from each release. Published packages are also available as [GitHub release downloads](https://github.com/Byter3/nextglance/releases).
+
+## 0.6.60 — Faster pages and item confirmation
+
+The GitHub source update covers 0.6.57 through 0.6.60. [Changes since v0.6.56](RELEASE-NOTES-0.6.60.md) · [Maintainer handoff](MAINTAINER-HANDOFF.md)
+
+All six pages reuse the current Space membership and relationships. The Board avoids repeated layout measurements while scrolling. Overview ranks its first three agenda entries while keeping the full section counts. List reuses date conversions. Updates to a selected note can refresh its title and body after its tags have loaded.
+
+On Windows and Android, creating an eligible item closes the form on durable local acceptance. Native task and event deletion closes the dialog on confirmed removal. The form can close before the workspace redraws or additional links finish saving. Failed submissions preserve the form. A failed follow-up identifies the unfinished work on the existing item. The installed Web app continues to use the signed-in Nextcloud session for its writes.
+
+The Android worker sends the changed rows for ordinary inserts and deletes. Windows uses a targeted update for verified native creation and deletion. The installed Web app can reuse readable records and the Board's measured row heights. [Performance and verification results](../specs/FEATURE_PARITY.md)
+
+Android Calendar reads nearby saved appointments and dated work while you swipe. The settled date range controls the check against Nextcloud. Once Nextcloud confirms a newly created task, its inspector can use the saved task's current permissions and revision, including when a refresh overlapped creation.
+
+On busy weeks, Calendar gives the dates on screen priority and reads the closest additional days within a fixed storage budget. A quick swipe across an empty time slot can still scroll when Android delivers the movement together with finger release.
+
+Local packages built on **2026-12-04**. The signed Android APK is versionCode 62. The Windows portable has file version 0.6.60.62.
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Windows portable | 101,380,136 | `93a46dc7ede9d9a3b156ccf7e2e155b9f95704006be01205a5103bf3ac6e80c0` |
+| Android APK | 13,899,406 | `7352dc9b8011a7ead9b4f20907df2963fcee05d7dc44358d17a1e45db956804a` |
+| Installed Nextcloud app | 2,320,715 | `2e61abd10cc8cebee5529b9f02bc0a598d46a3eed73b8c76ca1ba4a6d1748697` |
+
+## 0.6.59 — Notes, floating windows and Android background sync
+
+Notes follows List in My overview and each Space. Quick note saves to a native Nextcloud Notes folder, including nested folders, and supports multiple Files tags. Notes can be searched and filtered by folder, favourite and tag. On Android and Windows you can display a Notes collection or pin a single note. On Windows you can edit the sticky directly. On Android tapping a note opens the editor.
+
+Windows item windows give tasks a completion control, events a booking layout and Deck cards their Board subtasks. Calendar reuses date layout and label measurements as you pan. Android restores the saved page and combines locally queued dates with its indexed Calendar view. Its background readers handle valid empty Deck stacks and Calendar resources that change during a read.
+
+On a 10,000-record Windows fixture, an unrelated note edit fell from 172 ms to 8–10 ms and caused zero floating-window content rebuilds. In the packaged Windows app, aggregate private memory was 288 MiB for the main window, 339 MiB with one card open and 475 MiB with four floating windows. Closing the four released all four renderer processes. The previous package used 285, 334 and 470 MiB in the same three configurations.
+
+Local packages built on **2026-12-04**. The signed Android build is versionCode 61.
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Windows portable | 101,378,381 | `24a2239aa9025653784fb468c322b29c4c0e3a1a649c89c437ea639d689e7632` |
+| Android APK | 13,884,624 | `2d58b8c8d3d78b4a99f722e890ea668ba94cf855dc6162e4d98274f72edaddc3` |
+| Installed Nextcloud app | 2,300,064 | `2e73440171cf95924ebb148a57d0fefbabf8e9ff176915d1a2d87f870d9b634c` |
+
+## 0.6.58 — Android checks for changes when opened
+
+Local Android release built on **2026-12-01**. Opening NextGlance or returning from another app displays the saved view and checks enabled sources and planner files for changes. The cloud indicator shows when the app is checking or waiting for Wi-Fi.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `android/release/NextGlance-0.6.58-Android-debug.apk` | 13,540,146 bytes | `55fbd89b022e52e7d0174fa2fda6191f8414cac15e7f13a7e731c09fc8a4d93c` |
+
+The APK has versionCode 60 and the same signing certificate as 0.6.56. All 1,139 Android JavaScript checks passed. Gradle reused its passing result for 281 native unit tests. Package verification matched all 49 frontend assets and the headless worker to the build outputs. Foreground sync was verified with a simulated server. Physical tablet verification remains open.
+
+## 0.6.57 — Schedule Deck cards on Windows
+
+Local Windows release built on **2026-12-01**. Scheduling a Deck card now preserves unrelated edits to the card. Retry edit checks the current schedule and keeps competing changes available for review. The date editor also checks for a schedule change while the dialog is open.
+
+| Package | Size | SHA-256 |
+| --- | ---: | --- |
+| `win/release/NextGlance-0.6.57-Windows.exe` | 101,359,645 bytes | `edfde3dcb52ed8ed139c7a575e8c24bc065f1e9eeaa2679af7b935ca1493b14c` |
+
+An isolated Electron client exercised both the successful save and the conflict against a fictional Deck board. Nine browser checks covered the date editor and its Retry action. The packaged client opened in a disconnected profile, its 49 renderer assets matched the build, and the native bridge and Deck connector matched the verified source. The stable Windows executable matched the versioned download and reported file version 0.6.57.59.
 
 ## 0.6.56 — Windows Calendar resizing and inspector tab icons
 

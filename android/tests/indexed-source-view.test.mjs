@@ -2,13 +2,18 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {performance} from 'node:perf_hooks'
 import {DatabaseSync} from 'node:sqlite'
+import {Worker} from 'node:worker_threads'
 import {createEmptyState,scopeRecordIds} from '@nextspace/core/planner.mjs'
 import {checklistTaskCandidates,prepareCardTask} from '@nextspace/core/card-tasks.mjs'
 import {NextcloudClient} from '@nextspace/nextcloud-client'
 import {checkedDavCheckpoint,DAV_PROJECTION_VERSION,davProjectionWindow} from '@nextspace/nextcloud-client/dav-checkpoint-policy.mjs'
 import {createMobileController, cacheKey, launchKey, metadataKey} from '../src/controller.mjs'
+import {createLaunchHints} from '../src/launch-hints.mjs'
+import {scopePreferenceStorageKey} from '@nextspace/core/scope-preferences.mjs'
 import {createIndexedSourceView} from '../src/indexed-source-view.mjs'
 import {runHeadlessNativeEdit} from '../src/headless-native-edit.mjs'
+import {createWorkerApi} from '../src/worker/client.mjs'
+import {chunkPort} from './fixtures/chunk-cache-port.mjs'
 
 const account = {name:'fixture',serverUrl:'https://cloud.example.test/nextcloud',username:'fixture'}
 const taskUrl = account.serverUrl + '/remote.php/dav/calendars/fixture/work/'
@@ -50,7 +55,11 @@ function storagePort() {
     assert.equal(input.accountName,account.name)
     operations.push(input.operation)
     switch(input.operation) {
-      case 'header': return clone({stamp,...(publishedStamp===stamp?{header,revision}:{})})
+      case 'clear':
+        rows.clear();headerParts.clear();header=revision=stage=publishedStamp=undefined
+        stamp=crypto.randomUUID()
+        return {}
+      case 'header': return clone({stamp,...(publishedStamp===stamp?{...(input.ifRevision===revision?{}:{header}),revision}:{})})
       case 'putHeaderPart':
         if(input.stamp!==stamp || input.revision!==revision)throw stale()
         assert.ok(input.text.length<=128000 && input.text.isWellFormed())
@@ -64,12 +73,25 @@ function storagePort() {
         if(publishedStamp!==stamp||input.revision!==revision)throw stale()
         const scope = input.collectionIds && new Set(input.collectionIds)
         const related = new Set(input.recordIds)
-        const matching=[...rows.values()].filter(row=>row.position>input.after&&
+        const range=(from,to)=>[...rows.values()].filter(row=>row.position>input.after&&
           (!scope||scope.has(row.record.collectionId)||related.has(row.id)||input.linkedNotes&&row.record.source==='notes')&&
-          (row.record.source==='calendar'?row.starts<input.to&&row.ends>input.from:input.includeWork&&(input.includeResources||['tasks','deck'].includes(row.record.source)))).sort((a,b)=>a.position-b.position)
-        const page=matching.slice(0,256)
-        afterCount+=page.length
-        return clone({records:page.map(row=>row.record),...(matching.length>256?{after:page.at(-1).position}:{})})
+          (input.notesOnly?row.record.source==='notes':row.record.source==='calendar'?row.starts<to&&row.ends>from:input.includeWork&&(input.includeResources||['tasks','deck'].includes(row.record.source))&&(!input.visibleWork||row.starts<to&&row.ends>from||input.workIds.includes(row.id)))).sort((a,b)=>a.position-b.position)
+        const bounded=input.maxRows!==undefined
+        let from=input.from,to=input.to
+        for(let attempt=0;;attempt++){
+          const matching=range(from,to),page=matching.slice(0,256)
+          const bytes=bounded||input.reportBytes?page.reduce((sum,row)=>sum+Buffer.byteLength(JSON.stringify(row.record)),0):undefined
+          if(!bounded || (matching.length<=input.maxRows && bytes<=input.maxBytes)){
+            afterCount+=page.length
+            return clone({records:page.map(row=>row.record),bytes,...(attempt?{coveredFrom:from+day,coveredTo:to-day}:{}),
+              ...(matching.length>256?{after:page.at(-1).position}:{})})
+          }
+          const span=to-from-2*day
+          if(!input.edgeDirection || span<=day || attempt>=4)return {records:[],overBudget:true}
+          const next=attempt===3?day:Math.max(day,Math.floor(span/2))
+          if(input.edgeDirection>0)to=from+next+2*day
+          else from=to-next-2*day
+        }
       }
       case 'manifest': {
         if(publishedStamp!==stamp||input.revision!==revision)throw stale()
@@ -137,12 +159,12 @@ function storagePort() {
   return {sourceView,durableSync,outbox,writes,operations,count:()=>afterCount,headlessPublication:()=>{stamp=crypto.randomUUID()}}
 }
 
-function mobile(port, {denials, online=false, readTimeline,readAll,readSourceAccess,primeDavState,davCheckpoint,cache,confirmSourceReads,metadataReady,workspace=state.workspace}={}) {
+function mobile(port, {denials, online=false, readTimeline,readAll,readSourceAccess,primeDavState,davCheckpoint,cache,confirmSourceReads,metadataReady,launchHints,workspace=state.workspace}={}) {
   const archive=deferred(), history=deferred(), historyStarted=deferred(), counts={archiveReads:0,launchReads:0,launchWrites:0,archiveWrites:0,auth:0,history:0}
   const values = new Map()
   const metadata={workspace,revision:0,metadata:{ready:true},storage:{syncStatus:'synced'},deviceState:{}}
   const api = createMobileController({
-    native:{sourceView:port.sourceView,durableSync:port.durableSync,confirmSourceReads,getSavedAccount:async()=>({account,authorizationMethod:'direct',readDenials:denials}),
+    launchHints,native:{sourceView:port.sourceView,durableSync:port.durableSync,confirmSourceReads,getSavedAccount:async()=>({account,authorizationMethod:'direct',readDenials:denials}),
       getAccount:async()=>{++counts.auth;return {account,authorizationMethod:'direct',capabilities:{davReadMode:'report',nativeEdits:'notes-dates-scheduling'}}}},
     cache:cache??{load:async key=>{
       if(key===cacheKey(account)) {++counts.archiveReads;return archive.promise}
@@ -158,6 +180,52 @@ function mobile(port, {denials, online=false, readTimeline,readAll,readSourceAcc
   const close = () => {api.dispose();archive.resolve(null);history.resolve({records:[],collections:[],statuses:[]})}
   return {api,open,close,counts,historyStarted,archive,setOnline:value=>{online=value}}
 }
+
+test('selecting an offline note reads its single indexed body and recovers oversized bodies on demand',async t=>{
+  const folder={id:'folder',source:'notes',title:'Notes'}
+  for(const body of ['Example note', 'Saved text '.repeat(20000)]){
+    const oversized=body.length>192*1024
+    const note={id:'note-1',kind:'note',source:'notes',title:'Example',collectionId:folder.id,body,etag:'revision-1',readonly:true,remote:{nativeId:12,category:'Reports'}}
+    const saved={...state,collections:[...state.collections,folder],records:[...state.records,note],statuses:[...state.statuses,{source:'notes',state:'connected',count:1}]}
+    const port=storagePort()
+    await createIndexedSourceView(port.sourceView).save(account,saved)
+    const storage={getItem:()=>JSON.stringify({version:2,scopes:{all:{view:'notes',pages:{}}}})}
+    const device=mobile(port,{launchHints:createLaunchHints(storage)})
+    t.after(device.close)
+    const first=await device.open()
+    assert.deepEqual(first.records.map(row=>row.id),[note.id])
+    assert.equal(await device.api.readSavedRecordDetails({id:note.id}),null)
+    assert.equal(device.counts.archiveReads,0)
+    const read=device.api.readNote({id:note.id})
+    if(oversized){
+      await until(()=>device.counts.archiveReads,count=>count===1)
+      device.archive.resolve({version:1,accountKey:cacheKey(account),records:saved.records,collections:saved.collections,statuses:saved.statuses})
+    }
+    assert.equal((await read).content,body)
+    assert.equal(port.operations.filter(op=>op==='detail').length,1)
+    assert.equal(device.counts.archiveReads,oversized?1:0)
+  }
+})
+
+test('a process restart queries only the saved Calendar month or Notes page for this account',async t=>{
+  const publicNotes={id:'folder',source:'notes',title:'Notes'}
+  const note={id:'note-1',title:'Production note',kind:'note',source:'notes',collectionId:'folder'}
+  const saved={...state,collections:[...state.collections,publicNotes],records:[task,today,note,
+    {...task,id:'due',due:'2026-11-05'}, {...task,id:'later',due:'2027-01-01'}]}
+  for(const [view,ids] of [['calendar',['today','due']],['notes',['note-1']]]){
+    const port=storagePort()
+    await createIndexedSourceView(port.sourceView).save(account,saved)
+    const storage={getItem(key){
+      assert.equal(key,scopePreferenceStorageKey(account)+':android-local-first')
+      return JSON.stringify({version:2,scopes:{all:{view,calendarMode:'month',pages:{}}}})
+    }}
+    const device=mobile(port,{launchHints:createLaunchHints(storage)})
+    t.after(device.close)
+    const first=await device.open()
+    assert.deepEqual(first.records.map(record=>record.id),ids)
+    assert.equal(port.count(),ids.length)
+  }
+})
 
 test('direct foreground refresh passes its exact committed source and index to the background receipt bridge',async t=>{
   const port=storagePort(),index=port.sourceView,saved=new Map(),receipts=[],captures=[]
@@ -585,7 +653,7 @@ test('an early Calendar scope preserves newer data and its deletion after a late
   }})
   t.after(()=>f.close())
   assert.ok((await f.open()).records.some(row=>row.id===gone.id))
-  const fresh=await f.api.readCalendarWindow(window)
+  const fresh=await f.api.readCalendarWindow({...window,changesOnly:true})
   assert.deepEqual(requested,window)
   assert.equal(fresh.records.find(row=>row.id===today.id).title,'Verified more recent title')
   assert.ok(!fresh.records.some(row=>row.id===gone.id))
@@ -609,11 +677,221 @@ test('reopening a covered indexed window during a broad refresh avoids a competi
   await until(()=>app.counts,n=>n.archiveReads===1)
   const view=await app.api.readCalendarWindow({from:now-day,to:now+day})
   assert.ok(view.records.some(r=>r.id===today.id))
+  assert.equal(await app.api.readCalendarWindow({from:now-day,to:now+day,changesOnly:true}),null)
   assert.equal(narrowReads,0)
   app.archive.resolve({version:1,accountKey:cacheKey(account),records:saved.records,collections:saved.collections,statuses:saved.statuses,calendarHistoryDays:null})
   await app.historyStarted.promise
   app.close()
   await full
+})
+
+test('an indexed Calendar swipe publishes newly visible dates, tasks and cards once and skips unrelated rows',async t=>{
+  const workspace=clone(state.workspace)
+  Object.assign(workspace.planner,{scopeId:'all',view:'calendar'})
+  const eventAt=(id,offset)=>({...today,id,start:new Date(now+offset*day).toISOString(),end:new Date(now+offset*day+60000).toISOString()})
+  const past=eventAt('event-before-launch-window',-30),future=eventAt('event-after-launch-window',40)
+  const due={...task,id:'due-before-launch-window',due:past.start}
+  const board={id:'board',source:'deck',title:'Example board'}
+  const card={id:'dated-card',kind:'card',source:'deck',title:'Book time',collectionId:board.id,due:future.start}
+  const saved={...state,workspace,collections:[...state.collections,board],records:[today,past,future,due,card,
+    ...Array.from({length:2000},(_,i)=>({...task,id:'undated-'+i}))]}
+  const port=storagePort(),requests=[], updates=[]
+  await createIndexedSourceView(port.sourceView).save(account,saved,{calendarHistoryDays:null})
+  const app=mobile(port,{workspace,online:false,readTimeline:async scope=>{
+    requests.push(scope)
+    return {records:[],collections:[calendar],statuses:[{source:'calendar',state:'connected',count:0}]}
+  }})
+  t.after(app.close)
+  const opened=await app.open()
+  assert.deepEqual(opened.records.map(item=>item.id),[today.id])
+  await until(app.api.getState,s=>!s.deviceSync.restoring)
+  const window=offset=>({from:now+(offset-1)*day,to:now+(offset+1)*day,scopeId:'all',view:'calendar'})
+  const unsub=app.api.subscribe(value=>updates.push(value.records.map(item=>item.id)))
+  t.after(unsub)
+  assert.equal(await app.api.readSavedCalendarWindow({...window(-30),publishOnly:true}),null)
+  assert.deepEqual(updates.at(-1),[today.id,past.id,due.id])
+  assert.equal(requests.length,0)
+  const afterFirst=port.count()
+  assert.equal(await app.api.readSavedCalendarWindow(window(-30)),null)
+  assert.equal(port.count(),afterFirst,'a verified previously published slice transfers no rows again')
+  app.setOnline(true)
+  const other=await app.api.readCalendarWindow({...window(40),changesOnly:true})
+  assert.deepEqual(other.records.map(item=>item.id),[today.id,past.id,due.id,future.id,card.id])
+  assert.equal(requests.length,0,'settling beyond first paint can serve a populated verified slice from SQLite')
+  const missing=window(20)
+  assert.equal(await app.api.readSavedCalendarWindow(missing),null)
+  assert.equal(requests.length,0,'panning into an empty slice only reads this device')
+  assert.equal(await app.api.readCalendarWindow({...missing,changesOnly:true,publishOnly:true}),null)
+  assert.deepEqual(requests,[{from:missing.from,to:missing.to,collectionIds:[calendar.id]}])
+  assert.equal(await app.api.readCalendarWindow({...missing,changesOnly:true}),null)
+  assert.equal(requests.length,1,'confirmed empty dates do not trigger another network request')
+  assert.equal(app.counts.archiveReads,0)
+  assert.ok(port.count()<12,'unrelated undated rows never crossed the native bridge')
+})
+
+test('overlapping Calendar prefetches share one indexed read and the actual Worker publishes one change without a state RPC result',async t=>{
+  const at=Date.now()-50*day,target={...today,id:'target',start:new Date(at).toISOString(),end:new Date(at+60000).toISOString()}
+  const port=storagePort(),messages=[],entered=deferred(),release=deferred()
+  await createIndexedSourceView(port.sourceView).save(account,{...state,records:[target]},{calendarHistoryDays:null})
+  const requested={from:at-day,to:at+day,scopeId:'all',view:'calendar',publishOnly:true}
+  let scopedReads=0, notifications=0
+  const effects={
+    'native.getSavedAccount':async()=>({account,authorizationMethod:'direct'}),'native.durableSync':async()=>({supported:true,entries:[]}),
+    'native.cacheFile':chunkPort({size:async()=>null,write:async()=>{},remove:async()=>{}}),
+    'native.sourceView':async input=>{
+      if(input.operation==='rows'&&input.from<at&&input.to>at){++scopedReads;entered.resolve();await release.promise}
+      return port.sourceView(input)
+    },
+    'hints.navigation':async()=>({view:'calendar'}),'network.status':async()=>({connected:false,connectionType:'none'}),
+  }
+  const api=createWorkerApi({isNative:true,effects,createWorker:()=>{
+    const worker=new Worker(new URL('./fixtures/data-worker.mjs',import.meta.url))
+    worker.on('message',message=>messages.push(message))
+    return {postMessage:message=>worker.postMessage(message),terminate:()=>worker.terminate(),
+      addEventListener(type,listener){worker.on(type,type==='message'?data=>listener({data}):listener)}}
+  }})
+  t.after(()=>{release.resolve();api.dispose()})
+  const saved=await until(api.getState,value=>value&&!value.deviceSync.restoring)
+  assert.equal(saved.records.some(row=>row.id===target.id),false)
+  const unsubscribe=api.subscribe(value=>{if(value.records.some(row=>row.id===target.id))++notifications})
+  messages.length=0
+  const broad=api.readSavedCalendarWindow(requested)
+  await entered.promise
+  const inside=api.readSavedCalendarWindow({...requested,from:at-1000,to:at+1000})
+  release.resolve()
+  assert.deepEqual(await Promise.all([broad,inside]),[null,null])
+  await until(()=>notifications,count=>count>=1)
+  assert.equal(scopedReads,1)
+  assert.equal(notifications,1)
+  assert.equal(messages.filter(message=>message.type==='result'&&message.value===null).length,2)
+  assert.ok(messages.filter(message=>message.type==='result').every(message=>!message.value?.$nextglanceState))
+  unsubscribe()
+})
+
+test('a permission change during a changes-only Calendar read still publishes the revocation',async t=>{
+  const port=storagePort(),saved={...state,records:[today,task]}
+  await createIndexedSourceView(port.sourceView).save(account,saved)
+  const app=mobile(port,{online:true,readTimeline:async()=>({records:[],collections:[],
+    statuses:[{source:'calendar',state:'error',permissionDenied:true,errorCode:'PERMISSION',count:0}]})})
+  t.after(()=>app.close())
+  assert.ok((await app.open()).records.some(row=>row.id===today.id))
+  app.archive.resolve({version:1,accountKey:cacheKey(account),records:saved.records,collections:saved.collections,statuses:saved.statuses})
+  const result=await app.api.readCalendarWindow({from:now-day,to:now+day,changesOnly:true})
+  assert.equal(result.records.some(row=>row.id===today.id),false)
+  assert.equal(result.statuses.find(row=>row.source==='calendar').permissionDenied,true)
+})
+
+test('a sparse 12,000-event Calendar warms nearby dates after first paint and reuses the union of adjacent slices',async t=>{
+  const workspace={...state.workspace,planner:{...state.workspace.planner,view:'calendar',scopeId:'all'}}
+  const dayEvent=index=>({...today,id:'sample-'+index,start:new Date(now+(index-80)*day).toISOString(),end:new Date(now+(index-80)*day+60000).toISOString()})
+  const records=Array.from({length:12000},(_,i)=>dayEvent(i))
+  const port=storagePort(),reads=[],call=port.sourceView
+  await createIndexedSourceView(call).save(account,{...state,workspace,records},{calendarHistoryDays:null})
+  port.sourceView=async input=>{
+    if(input.operation==='rows')reads.push({from:input.from,to:input.to,maxRows:input.maxRows})
+    return call(input)
+  }
+  const app=mobile(port,{workspace})
+  t.after(app.close)
+  const first=await app.open()
+  assert.ok(first.records.length<27)
+  const warmed=await until(app.api.getState,s=>s.records.some(row=>row.id==='sample-30')&&s.records.some(row=>row.id==='sample-130'))
+  assert.equal(app.counts.archiveReads,0)
+  assert.equal(app.counts.auth,0)
+  assert.ok(warmed.records.length<150)
+  assert.equal(reads.filter(read=>read.maxRows===128).length,4)
+  const nativeTransfers=port.count()
+  const span={from:now-50*day,to:now+50*day,view:'calendar',scopeId:'all'}
+  assert.equal(await app.api.readSavedCalendarWindow(span),null)
+  assert.equal(port.count(),nativeTransfers,'an overlapping extent across both runways and first paint transfers no rows on a reverse swipe')
+  assert.equal(JSON.parse(app.api.readDiagnostics()).events?.length??0,0)
+})
+
+test('12,000 events in a dense Calendar publish the required days, skip the optional broad slice, and verify that day again on demand',async t=>{
+  const workspace={...state.workspace,planner:{...state.workspace.planner,view:'calendar',scopeId:'all'}}
+  const density=120
+  const records=Array.from({length:12000},(_,i)=>{
+    const at=now+(Math.floor(i/density)-50)*day
+    return {...today,id:'dense-'+i,start:new Date(at).toISOString(),end:new Date(at+60000).toISOString()}
+  })
+  const port=storagePort(),calls=[],source=port.sourceView
+  await createIndexedSourceView(source).save(account,{...state,workspace,records},{calendarHistoryDays:null})
+  port.sourceView=async args=>{const reply=await source(args);if(args.operation==='rows')calls.push({args,reply});return reply}
+  const app=mobile(port,{workspace});t.after(app.close)
+  await app.open()
+  await until(app.api.getState,s=>!s.deviceSync.restoring)
+  app.api.startDiagnostics()
+  const window={from:now-45*day,to:now-20*day,view:'calendar',scopeId:'all'}
+  const visible={from:now-42*day,to:now-42*day+3600000}
+  const first=await app.api.readSavedCalendarWindow({...window,visibleWindow:visible})
+  assert.equal(first.records.filter(row=>row.start===new Date(visible.from).toISOString()).length,density)
+  assert.equal(calls.filter(({reply})=>reply.overBudget).length,1)
+  assert.ok(calls.filter(({args})=>args.maxRows!==undefined).every(({reply})=>reply.records.length===0))
+  const next=await app.api.readSavedCalendarWindow({...window,from:now-41*day,to:now-41*day+3600000})
+  assert.equal(next.records.filter(row=>row.start===new Date(now-41*day).toISOString()).length,density)
+  const report=JSON.parse(app.api.readDiagnostics()).events
+  assert.ok(report.some(e=>e.stage==='prefetch-date-read'&&e.code==='LIMIT'&&e.success&&e.bytes===0&&e.count===0))
+  assert.ok(report.some(e=>e.stage==='visible-date-read'&&e.count>=density&&e.bytes>0))
+  assert.ok(!JSON.stringify(report).includes('dense-'))
+  assert.equal(app.counts.archiveReads,0)
+  assert.equal(app.counts.auth,0)
+})
+
+test('a fast reverse pan through busy history puts the viewport first and retains a complete nearby slice from a 77-day request',async t=>{
+  const workspace={...state.workspace,planner:{...state.workspace.planner,view:'calendar',scopeId:'all'}}
+  const records=[...archivedRows]
+  for(let offset=-111;offset<18;offset++){
+    const density=offset<-17?8:24
+    for(let i=0;i<density;i++){
+      const start=now+offset*day+i*60000
+      records.push({...today,id:`day-${offset}-${i}`,start:new Date(start).toISOString(),end:new Date(start+60000).toISOString()})
+    }
+  }
+  const port=storagePort(),source=port.sourceView,calls=[],entered=deferred(),release=deferred()
+  await createIndexedSourceView(source).save(account,{...state,workspace,records},{calendarHistoryDays:null})
+  port.sourceView=async args=>{
+    if(args.operation==='rows' && args.edgeDirection===-1){entered.resolve();await release.promise}
+    const result=await source(args)
+    if(args.operation==='rows')calls.push({args,result})
+    return result
+  }
+  const app=mobile(port,{workspace});t.after(()=>{release.resolve();app.close()})
+  const updated=[]
+  const unsub=app.api.subscribe(snapshot=>updated.push(snapshot));t.after(unsub)
+  await app.open()
+  await until(app.api.getState,s=>!s.deviceSync.restoring)
+  const range=(from,to)=>({from:now+from*day,to:now+to*day})
+  const context={scopeId:'all',view:'calendar',publishOnly:true}
+  const visible=range(-38.5,-31.5),pan={...context,...range(-100.5,-23.5),visibleWindow:visible}
+  assert.equal(await app.api.readSavedCalendarWindow(pan),null)
+  await entered.promise
+  const includesDay=(snapshot,offset)=>snapshot.records.filter(row=>row.id.startsWith('day-'+offset+'-')).length===8
+  assert.ok(includesDay(updated.at(-1),-35),'required days publish before optional I/O')
+  // This required range lies inside the speculative outer bounds. Its
+  // caller must not join an unproven, potentially narrower optional read.
+  await app.api.readSavedCalendarWindow({...context,...range(-82.5,-81.5)})
+  assert.ok(includesDay(updated.at(-1),-82))
+  release.resolve()
+  const warmed=await until(app.api.getState,s=>includesDay(s,-42))
+  const bounded=calls.filter(({args})=>args.edgeDirection===-1)
+  assert.equal(bounded.length,1,'shrinking a dense window takes one native bridge call')
+  const {result}=bounded[0]
+  assert.equal(result.coveredTo,visible.from)
+  assert.ok(result.coveredFrom>pan.from && result.coveredFrom<now-42*day)
+  assert.ok(result.records.length>0&&result.records.length<=128 && result.bytes<=192*1024)
+  for(let offset=-100;offset<-38;offset++){
+    const inAccepted=now+offset*day>=result.coveredFrom && now+offset*day<result.coveredTo
+    assert.equal(includesDay(warmed,offset),inAccepted||offset===-82)
+  }
+  const before=port.operations.length
+  await app.api.readSavedCalendarWindow({...context,...range(-42.25,-41.75)})
+  assert.equal(port.operations.length,before,'already-visible rows can paint with no header or workspace bridge call')
+  await app.api.readCalendarWindow({...context,...range(-42.25,-41.75),changesOnly:true})
+  assert.ok(port.operations.slice(before).includes('header'),'settled verification still checks the committed revision')
+  await app.api.readSavedCalendarWindow({...context,...range(-72.5,-71.5)})
+  assert.ok(includesDay(updated.at(-1),-72),'a rejected remainder never becomes a coverage receipt')
+  assert.equal(app.counts.archiveReads,0)
+  assert.equal(app.counts.auth,0)
 })
 
 test('an early window can replace a visible event without invalidating the complete archive used to prime DAV',async t=>{

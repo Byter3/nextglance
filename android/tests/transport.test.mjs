@@ -27,6 +27,17 @@ test('REPORT requires an explicit transport capability and a bounded calendar qu
   assert.equal(calls.length, 1)
 })
 
+test('a bounded Notes tag membership report reaches only this account’s Files root',async()=>{
+  const requests=[]
+  const fetch=createSsoFetch({request:async input=>{requests.push(input);return response({url:input.url})}},account,{davReadMode:'report'})
+  const target=url+'files/'+account.username+'/'
+  const body='<?xml version="1.0"?><oc:filter-files xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><oc:fileid/></d:prop><oc:filter-rules><oc:systemtag>7</oc:systemtag></oc:filter-rules><d:limit><d:nresults>500</d:nresults><nc:firstresult>0</nc:firstresult></d:limit></oc:filter-files>'
+  await fetch(target,{method:'REPORT',body})
+  await assert.rejects(fetch(url+'files/other/',{method:'REPORT',body}),{code:'VALIDATION'})
+  await assert.rejects(fetch(target,{method:'REPORT',body:body.replace('<oc:fileid/>','<oc:permissions/>')}),{code:'VALIDATION'})
+  assert.equal(requests.length,1)
+})
+
 test('SSO requests stay inside the selected origin/base path and reject traversal encodings', () => {
   assert.equal(accountUrl(account, url), url)
   for (const target of ['https://evil.test/nextcloud', 'https://example.test/outside', 'https://example.test/nextcloud-other/x', `${url}../file`, `${url}%2e%2e/file`, `${url}one%2Ftwo`, `${url}one%5Ctwo`, `${url}%252e%252e/x`, `${url}%zz`, `${url}x#fragment`, String.raw`${url}x\y`, 'not-a-url', 'https://u:p@example.test/nextcloud/x']) assert.throws(() => accountUrl(account, target), {code: 'SECURITY'}, target)

@@ -659,6 +659,7 @@ public class NextcloudSsoPlugin extends Plugin {
                         session.checkEdit();
                         timed.check();
                         var row = database.enqueue(key, entry);
+                        NativeWidgetProjector.schedule(getContext());
                         result.put("entry", new JSObject(row.toString()));
                         result.put("scheduled", scheduleDurableEdits(session, true));
                     }
@@ -694,6 +695,7 @@ public class NextcloudSsoPlugin extends Plugin {
                         var saved=database.enqueueChecklist(key,entries,()->{session.checkEdit();timed.check();});
                         result.put("entries",new org.json.JSONArray(saved.toString()));
                         result.put("scheduled",scheduleDurableEdits(session,true));
+                        NativeWidgetProjector.schedule(getContext());
                     }
                     case "retry" -> {
                         String id = call.getString("id");
@@ -701,7 +703,7 @@ public class NextcloudSsoPlugin extends Plugin {
                         if (supported) {
                             var row = database.get(key, id);
                             if (row != null) {
-                                if (!NativeDurableEditPolicy.canRetry(row))
+                                if (!NativeDurableEditPolicy.canRetry(row) && database.createdNote(key,id)==null)
                                     throw new BridgeFailure("CONFLICT", "Nextcloud may already have created this item. Review it before sending another creation.");
                                 session.checkEdit();
                                 timed.check();
@@ -709,12 +711,14 @@ public class NextcloudSsoPlugin extends Plugin {
                             }
                         }
                         result.put("changed", changed);
+                        if(changed)NativeWidgetProjector.schedule(getContext());
                         if (changed) result.put("scheduled", scheduleDurableEdits(session, true));
                     }
                     case "discard", "acknowledge" -> {
                         String id = call.getString("id");
                         boolean changed = "discard".equals(operation) ? database.discard(key, id) : database.acknowledge(key, id);
                         result.put("changed", changed);
+                        if(changed)NativeWidgetProjector.schedule(getContext());
                         if (changed && "discard".equals(operation) && database.hasReadyWork(key))
                             result.put("scheduled", scheduleDurableEdits(session, true));
                     }

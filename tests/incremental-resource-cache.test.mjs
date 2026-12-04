@@ -1,7 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {NextcloudClient} from '../packages/nextcloud/src/nextcloud.mjs';
-import {checkedResourceEntry, sourceSelection, validResourceLocator} from '../packages/nextcloud/src/resource-cache-policy.mjs';
+import {checkedResourceEntry, sourceSelection, validResourceLocator, completeDeckStacks} from '../packages/nextcloud/src/resource-cache-policy.mjs';
+
+test('complete Deck snapshots accept omitted empty card lists and reject malformed or duplicate membership',()=>{
+  const empty={id:1,title:'New'},filled={id:2,title:'Ready',cards:[{id:3,title:'Card'}]};
+  assert.equal(completeDeckStacks([empty,filled]),true);
+  for(const payload of [[{...empty,cards:null}],[{...empty,cards:{}}],[empty,empty],[filled,{...empty,cards:filled.cards}]])assert.equal(completeDeckStacks(payload),false);
+});
 
 const SERVER = 'https://fixture.invalid/nextcloud';
 const ROOT = `${SERVER}/remote.php/dav/calendars/tester/work/`;

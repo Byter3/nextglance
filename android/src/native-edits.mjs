@@ -63,7 +63,7 @@ export function mergeEditedRefresh(state, incoming, before, current, tagsBefore 
   // only Files-tag metadata on whichever representation won the source merge.
   if (tagsChanged) for (const record of state.records) if (record.source === 'notes' && allowed(record) && (tagsBefore.get(nativeKey(record)) || 0) !== (tagsCurrent.get(nativeKey(record)) || 0)) {
     const latest = records.get(nativeKey(record))
-    if (latest) records.set(nativeKey(record), {...latest, fileTags: record.fileTags, tagDetails: record.tagDetails, tags: [...new Set([...(latest.tags?.includes('Favorite') ? ['Favorite'] : []), ...(record.fileTags || []).map(tag => tag.title)])]})
+    if (latest) records.set(nativeKey(record), {...latest, fileTags: record.fileTags, tagDetails: record.tagDetails, tags: [...new Set([...(latest.favorite ? ['Favorite'] : []), ...(record.fileTags || []).map(tag => tag.title)])]})
   }
   // Label definitions belong to the board. Retain only this acknowledged field
   // across an older read; do not pin old cards, permissions or stack membership.

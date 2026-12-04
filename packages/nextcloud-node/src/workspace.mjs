@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { validateWorkspace, migrateWorkspace, jsonValue } from '@nextspace/core/planner-schema.mjs'
 import { normalizeTheme } from '@nextspace/core/theme-cache.mjs'
-import { projectNativeIdentities, promoteNativeIdentities, publicTaskIdentity } from '@nextspace/core/identity.mjs'
+import { projectIndependentNativeCreate, projectNativeIdentities, promoteNativeIdentities, publicTaskIdentity } from '@nextspace/core/identity.mjs'
 import { createPlannerWorkspace } from '@nextspace/core/planner.mjs'
 import { deviceViewKeys, mergeWorkspaces, withDeviceViewPreferences } from '@nextspace/core/workspace-merge.mjs'
 import {FolderWorkspaceClient, PLANNER_FOLDER} from './planner-folder.mjs'
@@ -48,10 +48,16 @@ export async function atomicWriteJson(path, value, { backup = true, fileOperatio
     try { await file.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8'); await file.sync() } finally { await file.close() }
     if (backup) {
       try {
-        await replace(() => fileOperations.copyFile(path, backupTemporary))
+        // A confirmed native deletion must also be absent after backup recovery.
+        // Stage the already serialized, sanitized file for both destinations.
+        await replace(() => fileOperations.copyFile(backup === 'current' ? temporary : path, backupTemporary))
+        if (backup === 'current') {
+          const mirror = await open(backupTemporary, 'r+')
+          try { await mirror.sync() } finally { await mirror.close() }
+        }
         await replace(() => fileOperations.rename(backupTemporary, `${path}.bak`))
       }
-      catch (error) { if (error.code !== 'ENOENT') throw error }
+      catch (error) { if (error.code !== 'ENOENT' || backup === 'current') throw error }
     }
     await replace(() => fileOperations.rename(temporary, path))
   } finally {
@@ -111,6 +117,7 @@ function onlyViewChanges(workspace, initial = createPlannerWorkspace()) {
 }
 
 export class WorkspaceStore {
+  #reconciled = new WeakSet()
   static async open({ dataDir, scope, initialState }) {
     if (!['local', 'demo'].includes(scope) && !/^account-[a-f0-9]{64}$/.test(scope)) throw new Error('Invalid workspace account scope.')
     const store = new WorkspaceStore()
@@ -164,15 +171,26 @@ export class WorkspaceStore {
     return clone(this.value.cache.collections.find(item => item.id === id && (!source || item.source === source)))
   }
   publicSnapshot() {
-    // Project before cloning: raw ICS, native Deck snapshots and sync baselines
-    // are private backend data and can dwarf the state sent to the renderer.
+    return clone(this.publicProjectionForIpc())
+  }
+  // Only for read-only host code delivering to a structured-clone IPC boundary.
+  // Local callers needing ownership of nested fields use publicSnapshot().
+  publicProjectionForIpc() {
     const publicItem = ({ remote, identity, ...item }) => item
     const publicRecord = record => {const item=publicItem(record),identity=publicTaskIdentity(record);return identity?{...item,identity}:item}
     const {workspace, revision, cache} = this.value
-    return clone({workspace, revision, cache:{records:cache.records.map(publicRecord),collections:cache.collections.map(publicItem),statuses:cache.statuses,...(cache.theme?{theme:cache.theme}:{})}})
+    return {workspace, revision, cache:{records:cache.records.map(publicRecord),collections:cache.collections.map(publicItem),statuses:cache.statuses,...(cache.theme?{theme:cache.theme}:{})}}
+  }
+  #currentRecordIds() {
+    const ids = new Set(this.value.workspace.identities.map(identity => identity.id))
+    for (const record of this.value.cache.records) ids.add(record.id)
+    return ids
   }
   resolveRecordId(id) {
-    const current = new Set([...this.value.workspace.identities.map(identity => identity.id),...this.value.cache.records.map(record=>record.id)])
+    if (!this.recordAliases.has(id)) return id
+    return this.#resolveAlias(id,this.#currentRecordIds())
+  }
+  #resolveAlias(id,current) {
     if (current.has(id)) return id
     const seen = new Set()
     let resolved = id
@@ -180,7 +198,9 @@ export class WorkspaceStore {
     return current.has(resolved) ? resolved : id
   }
   recordIdAliases() {
-    return Object.fromEntries([...this.recordAliases.keys()].map(id => [id, this.resolveRecordId(id)]).filter(([id, resolved]) => id !== resolved))
+    if (!this.recordAliases.size) return {}
+    const current = this.#currentRecordIds()
+    return Object.fromEntries([...this.recordAliases.keys()].map(id => [id, this.#resolveAlias(id,current)]).filter(([id, resolved]) => id !== resolved))
   }
   storage() {
     const sync = this.value.sync
@@ -261,6 +281,28 @@ export class WorkspaceStore {
       return returnSnapshot ? this.snapshot() : undefined
     })
   }
+  removeConfirmedDavRecord(record, collection) {
+    const {id, source} = record
+    if (!id || !['calendar','tasks'].includes(source)) throw new Error('Choose a native calendar event or task.')
+    return this.exclusive(async () => {
+      const {cache} = this.value
+      const resolved = this.resolveRecordId(id)
+      const key = record.identity?.key
+      const records = cache.records.filter(item => item.source !== source || (item.id !== resolved && (!key || item.identity?.key !== key)))
+      const count = records.reduce((sum, item) => sum + Number(item.source === source), 0)
+      const statuses = cache.statuses.map(status => status.source === source ? {...status, count} : status)
+      const href = collection?.remote?.href
+      const checkpoint = cache.davCheckpoint
+      const davCheckpoint = href && Array.isArray(checkpoint?.collections)
+        ? {...checkpoint, collections:checkpoint.collections.filter(entry => entry.href !== href)} : checkpoint
+      // This operation only removes verified rows. The remaining rows, planner
+      // references and native identities are already validated and keep their IDs.
+      const next = {...this.value, cache:{...cache, records, statuses, ...(davCheckpoint ? {davCheckpoint} : {})}}
+      await atomicWriteJson(this.path, next, {backup:'current'})
+      if (this.#reconciled.has(this.value)) this.#reconciled.add(next)
+      this.value = next
+    })
+  }
   adoptCreatedRecord(record, verifiedCollection) {
     return this.exclusive(async () => {
       const {cache} = this.value
@@ -280,18 +322,33 @@ export class WorkspaceStore {
       // The existing rows already passed cache validation. Normalize only the
       // new item and use the same size, identity and atomic persistence checks.
       const item = checkedCacheMember(record)
+      // Only a fully reconciled, synced envelope can accept a new independent
+      // identity directly. Reopens, overlapping creates and planner conflicts
+      // take the full reconciliation path below.
+      const independent = this.#reconciled.has(this.value) && this.value.sync.status === 'synced'
+        ? projectIndependentNativeCreate(this.value.workspace,cache.records,item) : null
       const sameIdentity = candidate => candidate.source === source && candidate.identity?.key === identity.key
-      const records = cache.records.slice()
-      const index = records.findIndex(sameIdentity)
-      if (index === -1) records.push(item)
-      else records[index] = item
-      const distinctRecords = records.filter(candidate => candidate === item || candidate.id !== id && !sameIdentity(candidate))
-      if (distinctRecords.length > 20000 || collections.length > 20000) throw new Error('Invalid workspace: array is too large')
-      const count = distinctRecords.reduce((sum,candidate) => sum + Number(candidate.source === source), 0)
+      let records
+      if (independent) records = [...cache.records,independent]
+      else {
+        records = cache.records.slice()
+        const index = records.findIndex(sameIdentity)
+        if (index === -1) records.push(item)
+        else records[index] = item
+        records = records.filter(candidate => candidate === item || candidate.id !== id && !sameIdentity(candidate))
+      }
+      if (records.length > 20000 || collections.length > 20000) throw new Error('Invalid workspace: array is too large')
+      const count = records.reduce((sum,candidate) => sum + Number(candidate.source === source), 0)
       const statuses = cache.statuses.map(status => status.source === source ? {...status,count} : status)
-      const updatedCache = {...cache,records:distinctRecords,collections,statuses}
+      const updatedCache = {...cache,records,collections,statuses}
       validateCacheSize(JSON.stringify(updatedCache))
       const next = {...this.value,cache:updatedCache,sync:{...this.value.sync}}
+      if (independent) {
+        await atomicWriteJson(this.path,next)
+        this.#reconciled.add(next)
+        this.value = next
+        return independent.id
+      }
       await this.#commitSourceCache(next, {skipUnchanged:true})
       return next.cache.records.find(sameIdentity)?.id
     })
@@ -318,6 +375,7 @@ export class WorkspaceStore {
     if(metadataError){next.sync.status='error';next.sync.message=metadataError}
     if (skipUnchanged && isDeepStrictEqual(next, this.value)) return
     await this.commit(next, {returnSnapshot:false})
+    if (!metadataError) this.#reconciled.add(next)
   }
   syncWith(client, { returnSnapshot = true } = {}) {
     // Network work must not hold the local persistence lock. Only snapshot and

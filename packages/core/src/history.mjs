@@ -18,6 +18,29 @@ export function paddedCalendarWindow(from, to) {
   return normalizeCalendarWindow({from:from - 7 * DAY,to:to + 7 * DAY}) ?? normalizeCalendarWindow({from,to})
 }
 
+/** Read whole local weeks with one week of runway on either side of the visible days. */
+export function savedCalendarPanWindow(firstDay, lastDay, daysPerSecond=0) {
+  const first=new Date(firstDay),last=new Date(lastDay)
+  if (!Number.isFinite(+first)||!Number.isFinite(+last)||+last<+first) return null
+  const ordinal=date=>Date.UTC(date.getFullYear(),date.getMonth(),date.getDate())/DAY
+  const visibleWeeks=Math.max(1,Math.ceil((ordinal(last)-ordinal(first))/7))
+  first.setHours(0,0,0,0)
+  first.setDate(first.getDate()-(first.getDay()+6)%7-7)
+  const end=new Date(first)
+  // The leftmost date can be any day of its week. Reserve that full week,
+  // the visible span, and a neighboring week at each edge.
+  end.setDate(end.getDate()+(3+visibleWeeks)*7)
+  // Two slow page reads can occupy about two seconds. Request extra whole
+  // weeks only in the direction of travel, within the normal host range cap.
+  const room=Math.max(0,Math.floor((119-(3+visibleWeeks)*7)/7))
+  const extra=Math.min(room,7,Math.max(0,Math.ceil(Math.abs(daysPerSecond)*2.5/7)-1))
+  if(Number.isFinite(extra)&&extra>0){
+    if(daysPerSecond>0)end.setDate(end.getDate()+extra*7)
+    else first.setDate(first.getDate()-extra*7)
+  }
+  return normalizeCalendarWindow({from:+first,to:+end})
+}
+
 export function workCompletionVisible(record, days, now, showCancelled = false) {
   if (record.kind === 'task' && String(record.status || '').toUpperCase() === 'CANCELLED') return showCancelled
   if (!['task', 'card'].includes(record.kind) || !record.completed) return true

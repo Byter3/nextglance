@@ -1,3 +1,4 @@
+import {validateNoteTagSelection,validateNoteFolder} from '@nextspace/nextcloud-client'
 import {taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
 import {normalizeCalDavTags} from '@nextspace/core/caldav-tags.mjs'
 import {normalizeEventDetails} from '@nextspace/core/event-details.mjs'
@@ -100,7 +101,14 @@ function createInput(operation, input, id, collection) {
     return {...details,...dates,allDay,requestId:id,...(tags!==undefined?{tags}:{})}
   }
   const title = boundedString(input.title, 'Item title', source==='deck'?255:500).trim()
-  if (source === 'notes') return {title,content:boundedString(input.content??'', 'Note text', 500000, true),category:collection.remote.category}
+  if (source === 'notes') {
+    const category=input.category ?? collection.remote.category
+    const {tagIds=[],newTags=[]}=input
+    validateNoteFolder(category)
+    validateNoteTagSelection(tagIds,newTags)
+    return {title,content:boundedString(input.content??'', 'Note text', 500000, true),category,
+      ...(tagIds.length?{tagIds:[...new Set(tagIds.map(String))]}:{}),...(newTags.length?{newTags:[...new Set(newTags.map(tag=>tag.trim()))]}:{})}
+  }
   const description = boundedString(input.description??'', 'Description', 500000, true)
   const dates = interval(input,'start','due')
   if (source === 'tasks') return {title,description,...dates,...taskCreationOptions({completed:input.completed,tags:input.tags}),requestId:id}
@@ -179,6 +187,11 @@ export function prepareDurableEdit({id,operation,input,record,collection,serverU
       collectionTitle:collection.title,body:change.description??change.content??'',readonly:true}
     for (const field of ['start','due','end','allDay','busy','location','reminders','stackId','completed','tags'])
       if (change[field]!==undefined) optimistic[field]=change[field]
+    if (source==='notes') {
+      optimistic.remote={category:change.category}
+      optimistic.collectionTitle=change.category || 'Uncategorized (default)'
+      if(change.newTags)optimistic.tags=change.newTags
+    }
     if (source==='tasks') optimistic.status=change.completed?'COMPLETED':'NEEDS-ACTION'
     if (source==='deck') optimistic.status=collection.stacks.find(stack=>String(stack.id)===change.stackId)?.title
     return {version:1,id,accountKey,operation,targetKey,input:change,collection,optimistic,...(href?{href}:{})}
@@ -216,6 +229,7 @@ export function durableEditStatus(row, now) {
     FOLDER_CONFLICT:'The planner folder or one of its linked identities changed. Sync the planner, then review this checklist.',
     FOLDER_MISSING:'An expected planner file is missing. Restore it in Nextcloud Files before retrying this checklist.',
     UNCERTAIN_CREATE:'Nextcloud may already have created this item. Check the source before creating it again.',
+    NOTE_TAGS_PENDING:'Your note was created. Its selected tags still need to be applied.',
     PARTIAL_CREATE:'Nextcloud created this item, but some details could not be verified. Check the existing item before editing it again.',
     VALIDATION:'This saved change needs review before it can be sent.',
   }
@@ -239,7 +253,8 @@ export function sameNativeRecord(before,after) {
 const review = (code, current, fields) => ({status:'review',code,...(current&&fields?.length?{current,fields}:{})})
 const confirmed = (record, collection) => ({status:'confirmed',record,collection})
 
-export async function runDurableEdit({entry, accountKey, mayHaveSent, client, wasSent=()=>false}) {
+export async function runDurableEdit({entry, accountKey, mayHaveSent, client, createdNote, wasSent=()=>false}) {
+  let knownNote=createdNote
   try {
     if (entry?.version!==1 || !uuid.test(entry.id||'') || entry.accountKey!==accountKey || !DURABLE_OPERATIONS.includes(entry.operation) || !durableCollection(entry.collection))
       return review('VALIDATION')
@@ -249,13 +264,25 @@ export async function runDurableEdit({entry, accountKey, mayHaveSent, client, wa
       if (source!==collection.source) return review('VALIDATION')
       const isDav = ['tasks','calendar'].includes(source)
       if (isDav && input.requestId!==entry.id) return review('VALIDATION')
-      if (!isDav && mayHaveSent) return review('UNCERTAIN_CREATE')
-      const saved = source === 'tasks' && mayHaveSent
+      if (knownNote!==undefined && (source!=='notes' || !nativeNumber(knownNote))) return review('VALIDATION')
+      if (!isDav && mayHaveSent && !knownNote) return review('UNCERTAIN_CREATE')
+      const saved = knownNote ? {id:knownNote,category:input.category} : source === 'tasks' && mayHaveSent
         ? await client.createTask(input,collection,{verifyBeforeWrite:true})
         : await client[operation](input, collection)
-      const created = saved?.record ?? await client.createdRecord(source,saved,collection)
+      if(source==='notes' && nativeNumber(saved?.id))knownNote=String(saved.id)
+      let created = saved?.record ?? await client.createdRecord(source,saved,collection)
       if (!validRecord(created) || created.source!==source || source!=='notes' && created.collectionId!==collection.id ||
           isDav && (created.remote?.href!==entry.href || created.remote?.uid!==(source==='calendar'?`nextspace-${entry.id}`:entry.id))) return review('VALIDATION')
+      if(source==='notes' && knownNote && (input.tagIds?.length || input.newTags?.length)){
+        if(created.creationWarning)return {status:'waiting',code:'NOTE_TAGS_PENDING'}
+        try{
+          const {tags}=await client.addNoteTags(input,created)
+          created={...created,fileTags:tags,tagDetails:tags,tags:[...new Set([...(created.favorite?['Favorite']:[]),...tags.map(tag=>tag.title)])]}
+        }catch(error){
+          if(transient.has(error?.code)||error?.status===429||error?.status>=500)return {status:'waiting',code:'NOTE_TAGS_PENDING'}
+          return {...confirmed(created,collection),status:'review',code:'NOTE_TAGS_PENDING'}
+        }
+      }
       const outcome=confirmed(created,saved?.verifiedCollection??collection)
       return saved?.warning||created.creationWarning?{...outcome,status:'review',code:'PARTIAL_CREATE'}:outcome
     }
@@ -290,7 +317,7 @@ export async function runDurableEdit({entry, accountKey, mayHaveSent, client, wa
     return confirmed(latest,saved?.verifiedCollection??currentCollection)
   } catch (error) {
     const code = typeof error?.code==='string'&&/^[A-Z_]{1,64}$/.test(error.code)?error.code:'UNKNOWN'
-    if (['createCard','createNote'].includes(entry?.operation) && (mayHaveSent || wasSent()) && !['PERMISSION','VALIDATION'].includes(code))
+    if (!knownNote && ['createCard','createNote'].includes(entry?.operation) && (mayHaveSent || wasSent()) && !['PERMISSION','VALIDATION'].includes(code))
       return review('UNCERTAIN_CREATE')
     if (transient.has(code) || error?.status===429 || error?.status>=500) return {status:'waiting',code}
     // Some native methods report successful-but-unverified writes as

@@ -1,5 +1,5 @@
 export type Source = 'tasks' | 'calendar' | 'deck' | 'notes' | 'collectives'
-export type PlannerView = 'overview' | 'calendar' | 'timeline' | 'board' | 'list'
+export type PlannerView = 'overview' | 'calendar' | 'timeline' | 'board' | 'list' | 'notes'
 export interface ViewPageFilters {
   assignment:'me'|'all';includeUnassigned:boolean;unassignedBoardIds:string[];hiddenCollectionIds:string[]
   showCompleted:boolean;query:string;attention:'all'|'overdue'|'today'|'undated'|'blocked';listKind:'all'|Source;statusIds:string[]
@@ -35,6 +35,7 @@ export interface EventAccess {
 export interface CalendarScheduling {canInvite: boolean; organizer?: {uri: string; name?: string}; reason?: string}
 export interface WorkspaceRecord {
   id: string; source: Source; kind: 'task'|'event'|'card'|'note'|'page'; title: string
+  favorite?: boolean; noteExcerpt?: string
   body?: string; url?: string; collectionId?: string; collectionTitle?: string
   due?: string; start?: string; end?: string; allDay?: boolean; busy?: boolean; completed?: boolean; completedAt?: string; priority?: number; percentComplete?: number
   tags?: string[]; tagDetails?: RecordTag[]; color?: string; status?: string; updatedAt?: string; readonly?: boolean; etag?: string
@@ -46,7 +47,7 @@ export interface WorkspaceRecord {
   localEdit?: boolean
   identity?: NativeIdentity; remote?: Record<string, unknown>
 }
-export interface Collection { id: string; source: Source; title: string; readonly?: boolean; localEdit?: boolean; color?: string; labels?: RecordTag[]; stacks?: {id: string; title: string}[]; calendarScheduling?: CalendarScheduling }
+export interface Collection { id: string; source: Source; title: string; remote?:Record<string,unknown>; readonly?: boolean; localEdit?: boolean; color?: string; labels?: RecordTag[]; stacks?: {id: string; title: string}[]; calendarScheduling?: CalendarScheduling }
 export interface Space { id: string; name: string; color: string; collectionIds: string[]; defaultCalendarId?: string; defaultTaskListId?: string; defaultBoardId?: string; statusMapping?: StatusMapping }
 export interface Category { id: string; spaceId: string; name: string; color: string; collectionIds: string[]; tagNames?: string[] }
 export interface Project { id: string; spaceId: string; categoryId?: string; name: string; color?: string; collectionIds: string[]; recordIds: string[]; archived?: boolean; tagNames?: string[] }
@@ -93,6 +94,7 @@ export interface DeviceSync {
   settings:DeviceSyncSettings
   restoring:boolean
   foregroundError?:string
+  waitingForWifi?:boolean
   plannerSyncing?:boolean
   plannerVerifiedAt?:string
   continuingSources?:Source[]
@@ -118,7 +120,7 @@ export interface State {
   /** Ephemeral verified source prerequisites; independent of bulk data freshness. Never restored as authority. */
   nativeWriteSources?: Source[]
   recordIdAliases?:Record<string,string>
-  createdRecordId?: string; creationWarning?: string
+  createdRecordId?: string; creationWarning?: string; pendingNoteTags?: {tagIds:string[];newTags:string[]}
   mode: 'demo'|'live'|'disconnected'; workspace: Workspace; revision: number
   records: WorkspaceRecord[]; collections: Collection[]
   statuses: {source: Source; state: 'connected'|'error'|'unavailable'|'demo'; count: number; cached?:boolean; permissionDenied?:boolean; message?: string; lastSyncedAt?: string; metadataStale?: boolean; errorCode?: string; errorStage?: string}[]
@@ -142,22 +144,23 @@ export interface DiagnosticInput {
   checkpointReason?:'missing'|'rejected'|'access-changed'|'restored'|'membership-checked'|'revision-changed'|'expired-token'|'unsupported-report'|'change-report'|'coverage-changed'|'inventory-list'
   kind:'authorization'|'source'|'request'|'cache'|'projection'|'planner'|'restore'|'ui'
   source?:'tasks'|'calendar'|'deck'|'notes'|'collectives'|'caldav'|'planner'
-  stage?:'start'|'finish'|'error'|'discovery'|'cache-read'|'cache-write'|'download'|'projection'|'local-cache'|'authorization'|'planner-read'|'planner-write'|'page'|'panel'|'frame'|'scroll'|'worker-ready'|'first-checkpoint'|'full-restore'|'publication'|'lifecycle-resume'|'lifecycle-background'|'mutation-queue'|'native-write'|'confirmation'|'local-adopt'|'attachment-picker'|'attachment-share'|'attachment-upload'|'attachment-verify'|'attachment-adopt'|'process-restart'|'activity-start'|'bridge-ready'|'worker-crash'|'request-queue'|'recording-checkpoint'|'planner-restore'|'source-restore'|'resume-decision'|'job-start'|'job-finish'
-  page?:'overview'|'calendar'|'timeline'|'board'|'list'|'settings'
+  stage?:'start'|'finish'|'error'|'discovery'|'cache-read'|'cache-write'|'download'|'projection'|'local-cache'|'authorization'|'planner-read'|'planner-write'|'page'|'panel'|'frame'|'scroll'|'worker-ready'|'first-checkpoint'|'full-restore'|'publication'|'lifecycle-resume'|'lifecycle-background'|'mutation-queue'|'native-write'|'confirmation'|'local-adopt'|'attachment-picker'|'attachment-share'|'attachment-upload'|'attachment-verify'|'attachment-adopt'|'process-restart'|'activity-start'|'bridge-ready'|'worker-crash'|'request-queue'|'recording-checkpoint'|'planner-restore'|'source-restore'|'resume-decision'|'job-start'|'job-finish'|'visible-date-read'|'prefetch-date-read'
+  page?:'overview'|'calendar'|'timeline'|'board'|'list'|'notes'|'settings'
   method?:'GET'|'HEAD'|'PROPFIND'|'REPORT'|'PUT'|'POST'|'DELETE'|'MKCOL'
   code?:string;durationMs?:number;count?:number;bytes?:number;completed?:number;total?:number;cacheHits?:number;cacheMisses?:number;downloads?:number;frames?:number;maxDelayMs?:number;status?:number;success?:boolean
 }
 export interface FloatingWindowOptions {
-  sourceMode?:'all'|'selected';collectionIds?:string[];kinds?:('event'|'task'|'card')[];statusIds?:string[];projectIds?:string[];tagNames?:string[]
+  noteId?:string
+  sourceMode?:'all'|'selected';collectionIds?:string[];kinds?:('event'|'task'|'card'|'note')[];statusIds?:string[];projectIds?:string[];tagNames?:string[]
   assignment?:'all'|'me';includeUnassigned?:boolean;showCompleted?:boolean;query?:string;dateRange?:'all'|'today'|'week'|'month'|'overdue'
   hideUnscheduled?:boolean;groupLinkedTasks?:boolean;groupBy?:'date'|'source'|'project'|'status'|'none'|'planner';sort?:'date'|'title'
   boardMode?:'auto'|'native'|'unified';calendarLayout?:'agenda'|'day'|'week'|'month';density?:'compact'|'comfortable';theme?:'system'|'light'|'dark';transparency?:number
-  creationDefaults?:Partial<Record<'event'|'task'|'card',{collectionId:string;stackId?:string}>>
+  creationDefaults?:Partial<Record<'event'|'task'|'card'|'note',{collectionId:string;stackId?:string}>>
 }
 export interface FloatingWindowCatalog {
   spaces:{id:string;title:string}[]
   sources:{id:string;title:string;source:string;kind:string;color:string;readonly:boolean;scopeIds:string[];stacks?:{id:string;title:string}[]}[]
-  statuses:{id:string;title:string;color:string;scopeId:string}[];tags:{title:string;color?:string}[]
+  statuses:{id:string;title:string;color:string;scopeId:string}[];tags:{title:string;color?:string}[];noteTags?:{title:string;color?:string}[]
   projects:{id:string;title:string;spaceId:string}[]
 }
 export interface FloatingWindowDraft {title:string;page:PlannerView;scopeId:string;options?:FloatingWindowOptions}
@@ -172,8 +175,11 @@ export interface WorkspaceApi {
   takeItemWindowNavigation?():Promise<{recordId:string;account:string}|null>
   removeFloatingWindow?(id:string):Promise<FloatingWindowDefinition[]>
   setCalendarHistoryDays?(days:number|null):Promise<State>
-  readCalendarWindow?(window:{from:number;to:number}):Promise<State>
-  readSavedCalendarWindow?(window:{from:number;to:number;scopeId?:string;view?:PlannerView}):Promise<State|null>
+  readCalendarWindow?:{
+    (window:{from:number;to:number;changesOnly?:false}):Promise<State>
+    (window:{from:number;to:number;changesOnly:true;scopeId?:string;view?:PlannerView;publishOnly?:true}):Promise<State|null>
+  }
+  readSavedCalendarWindow?(window:{from:number;to:number;visibleWindow?:{from:number;to:number};scopeId?:string;view?:PlannerView;publishOnly?:true}):Promise<State|null>
   readSavedRecordDetails?(input:{id:string}):Promise<State|null>
   checkTimeline?(scope:TimelineReadScope):Promise<string|null>
   refreshTimeline?(scope:TimelineReadScope):Promise<State>
@@ -198,9 +204,12 @@ export interface WorkspaceApi {
   cancelLogin(flowId: string): Promise<State>
   connect(input: {serverUrl: string; username: string; appPassword: string}): Promise<State>
   disconnect(): Promise<State>
-  createNote(input: {title: string; content: string; collectionId?: string; category?: string; requireRemote?: boolean}): Promise<State>
+  createNote(input: {title: string; content: string; collectionId?: string; category?: string; tagIds?: string[]; newTags?: string[]; requireRemote?: boolean}): Promise<State>
   updateNote(input: {id: string; title: string; content: string; category?: string; etag?: string; base?: {title: string; content: string; category?: string}}): Promise<State>
   readNote?(input: {id: string}): Promise<{id: string; title: string; content: string; category: string; etag: string; readonly: boolean}>
+  listNoteTags?(): Promise<FileTag[]>
+  readNoteTagMembers?(input:{tagId:string}): Promise<string[]>
+  addNoteTags?(input:{id:string;tagIds:string[];newTags:string[]}): Promise<{tags: FileTag[]; availableTags: FileTag[]}>
   readNoteTags?(input: {id: string}): Promise<{tags: FileTag[]; availableTags: FileTag[]}>
   setNoteTags?(input: {id: string; tagIds: string[]; newTags?: string[]}): Promise<{tags: FileTag[]; availableTags: FileTag[]}>
   createDeckLabel?(input: {collectionId: string; title: string; color?: string}): Promise<{label: RecordTag; state: State}>

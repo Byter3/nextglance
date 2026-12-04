@@ -6,6 +6,12 @@ Visible branding is **NextGlance**. A display-name change must preserve the exis
 
 ## Stack and boundaries
 
+RELEASE-60 packages the planner page performance improvements at **0.6.60/build62**. Preserve the 0.6.59 portable and refresh the stable executable after verification and source freeze.
+
+RELEASE-59 packages Notes capture, typed item windows and selective floating-window updates at **0.6.59/build61**. Verify the source and freeze it before packaging. Preserve prior executables and update the stable portable.
+
+RELEASE-57 packages the Windows Deck scheduling correction at **0.6.57/build59**. Verify the date-save and targeted retry paths before packaging and refresh the stable portable.
+
 RELEASE-56 targets Windows **0.6.56/build58** (file version **0.6.56.58**). Verify Calendar boundary dragging and inspector tab icons before packaging and refresh the stable portable.
 
 RELEASE-54 packages the updated floating views, List and item windows at **0.6.54/build56** (file version **0.6.54.56**).
@@ -26,7 +32,7 @@ RELEASE-46 packages the shared checklist interface for Windows at **0.6.46/build
 
 RELEASE-45 targets Windows **0.6.45/build47** after fast checks and source freeze. Use file version **0.6.45.47**. Verify SYNC-30, preserve native and package identities, the app icon and earlier releases, and update the permanent Windows shortcut EXE.
 
-Private pnpm workspace package `@nextspace/windows`, version 0.6.53, build 55. Electron 44, Vue 3.5, TypeScript 5.9, Vite 7, electron-builder 26. Shared UI uses Tiptap, Markdown-it, DOMPurify and Lucide. Use the locked framework versions.
+The private workspace package is `@nextspace/windows`. Read `package.json` in this directory for the portable version, Windows file version and framework versions. Install the dependencies locked at the workspace root.
 
 `electron/main.cjs` owns host operations; the preload exposes the typed WorkspaceApi. The sandboxed renderer must not receive Node access, credentials or unrestricted IPC. The host owns secure credential storage, networking, account-local durable storage and scheduling recovery. Operation lanes coordinate background reads, native mutations and account changes.
 
@@ -54,6 +60,12 @@ pnpm typecheck
 After every successful portable package, update the permanent shortcut target `win/release/NextGlance-Latest.exe` with that versioned EXE. The `package:win` script performs the update. Keep versioned artifacts. If Windows locks the shortcut target, close the running copy and run `node win/scripts/update-latest.mjs` from the repository root to finish the update without rebuilding.
 
 ## UI conventions
+
+For item pop-outs start with `electron/floating-items.mjs` and `src/ItemWindow.vue`. For saved page windows start with `electron/floating-host.mjs` and `src/FloatingWindow.vue`. `electron/floating-changes.mjs` selects which open windows need a content update. `electron/note-capture.cjs` handles pending Notes creates and tags. Run these focused checks from the repository root when changing those paths:
+
+```powershell
+node --test win/tests/floating-changes.test.mjs win/tests/note-previews.test.mjs win/tests/native-edit-queue.test.mjs
+```
 
 Follow the connected user's Nextcloud palette/background and the shared accessible styles. Keep source color distinct from item fill, tag color and mapped-status color. Favor clear labels and readable controls; tooltips supplement accessible names.
 

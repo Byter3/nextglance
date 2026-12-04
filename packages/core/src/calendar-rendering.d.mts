@@ -9,5 +9,6 @@ export function calendarDragLayout(records:WorkspaceRecord[],plans:PlanSession[]
   base:CalendarDragProjection
   preview(id:string,dateEdit?:TimelineDateEdit|null,planEdit?:Pick<PlanSession,'id'|'start'|'end'>|null):CalendarDragProjection
 }
+export function calendarLayoutSource(records:WorkspaceRecord[],plans:PlanSession[]):(days:Date[],minimumMinutes:number)=>ReturnType<typeof calendarDragLayout>
 export function calendarDateWindow(input:{first:number;last:number;days:number},overscan?:number):{first:number;last:number}
 export function calendarLaneWindow(input:{scrollTop:number;viewportHeight:number;lanes:number},overscan?:number):{first:number;last:number}

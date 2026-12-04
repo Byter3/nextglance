@@ -1,0 +1,3 @@
+export type SavedPanWindow={from:number;to:number;visibleWindow:{from:number;to:number}}
+export function createSavedCalendarPanPrefetch<T>(options:{send:(request:SavedPanWindow)=>void;clock:()=>number;schedule:(run:()=>void,delay:number)=>T;cancel:(timer:T|undefined)=>void}):{observe(first:number,last:number):void;reset():void}
+export function createSavedCalendarReads<T extends {account:string;scopeId:string;view:string;from:number;to:number;visibleWindow?:{from:number;to:number};generation?:number}>(read:(request:T)=>Promise<void>):{offer(request:T):void;covers(request:T):boolean;clear():void}

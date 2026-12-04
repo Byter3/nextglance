@@ -25,7 +25,7 @@ const successfulAt = (statuses, names) => {
 }
 
 /** Scheduling decisions use injected wall-clock time; no timers or UI imports. */
-export function dueSyncSources(settings, statuses, lastAttempts, now, {includeOthers = true, independentAccessSources = []} = {}) {
+export function dueSyncSources(settings, statuses, lastAttempts, now, {includeOthers = true, independentAccessSources = [], foregroundEntry = false} = {}) {
   if (!Number.isFinite(now)) return []
   const normalized = normalizeSyncSettings(settings), result = []
   const independent = new Set(Array.isArray(independentAccessSources) ? independentAccessSources.filter(source => [...groups.caldav, ...groups.deck].includes(source)) : [])
@@ -33,6 +33,10 @@ export function dueSyncSources(settings, statuses, lastAttempts, now, {includeOt
     if (group === 'other' && !includeOthers) continue
     const minutes = group === 'other' ? 15 : normalized[`${group}Minutes`]
     if (!minutes) continue
+    if (foregroundEntry) {
+      result.push(...names)
+      continue
+    }
     const attempted = instant(lastAttempts?.[group])
     const last = Math.max(successfulAt(statuses, names), Number.isFinite(attempted) ? attempted : 0)
     // Current permissions are checked separately by opted-in hosts. That check

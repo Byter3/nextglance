@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {queryObjects} from 'node:v8'
 import {createWebController,WEB_NATIVE_OPERATIONS} from '../src/session-controller.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
+import {portableRecordId} from '@nextspace/core/identity.mjs'
 
 const serverUrl='https://cloud.example.test/cloud',sessionUrl=`${serverUrl}/apps/nextglance/session`
 const uid='11111111-1111-4111-8111-111111111111'
@@ -367,12 +368,85 @@ test('Notes can create their first native note and adopt its category for later 
   await f.api.getState();await f.api.refresh();const created=await f.api.createNote({title:'New note',content:'Initial'});assert.ok(created.createdRecordId);assert.ok(created.collections.some(value=>value.id==='notes-default'))
   const updated=await f.api.updateNote({id:created.createdRecordId,title:'New note',content:'Changed'});assert.equal(updated.records[0].body,'Changed');assert.equal(creates,1);assert.equal(updates,1);f.api.dispose()
 })
+
+test('Quick Note publishes the confirmed native record before a partial tag failure and retries only tags',async t=>{
+  let creates=0,tagCalls=0
+  const category='Production/Reviews',note={id:'native-note-12',source:'notes',kind:'note',title:'Review',body:'Text',favorite:false,collectionId:'folder-reviews',collectionTitle:category,readonly:false,remote:{nativeId:12,category},identity:{source:'notes',key:'file-12'}}
+  const tag={id:'3',title:'Favorite',assignable:true}
+  const f=fixture({clientOverrides:{readAll:async()=>({records:[],collections:[],statuses}),createNote:async input=>{assert.equal(input.category,category);creates++;return {id:12}},createdRecord:async()=>note,addNoteTags:async input=>{
+    assert.deepEqual(input.newTags,['Favorite'])
+    if(++tagCalls===1)throw new Error('Membership unavailable')
+    return {tags:[tag],availableTags:[tag]}
+  },noteTagMemberFileIds:async()=>new Set(['12','14']),listNoteTags:async()=>[tag]}})
+  t.after(()=>f.api.dispose())
+  await f.api.refresh()
+  const created=await f.api.createNote({title:note.title,content:note.body,category,newTags:['Favorite']})
+  assert.ok(created.createdRecordId)
+  assert.match(created.creationWarning,/tags/)
+  assert.deepEqual(created.pendingNoteTags,{tagIds:[],newTags:['Favorite']})
+  await f.api.addNoteTags({id:created.createdRecordId,...created.pendingNoteTags})
+  assert.deepEqual((await f.api.getState()).records[0].tags,['Favorite'])
+  assert.equal((await f.api.getState()).records[0].favorite,false)
+  assert.deepEqual(await f.api.listNoteTags(),[tag])
+  assert.deepEqual(await f.api.readNoteTagMembers({tagId:'3'}),[created.createdRecordId])
+  assert.equal(creates,1)
+  assert.equal(tagCalls,2)
+})
 test('invitation-specific edit and delete permissions work even when generic event readonly is true',async()=>{
   const event={...record,source:'calendar',kind:'event',collectionId:'calendar-main',readonly:true,eventAccess:{editDetails:false,editReminders:true,editAttendees:false,respond:true,delete:true},identity:{source:'calendar',key:'event-1'}}
   const calendar={...collection,id:'calendar-main',source:'calendar'};let updates=0,deletes=0,responses=0
   const f=fixture({clientOverrides:{readAll:async()=>({records:[event],collections:[calendar],statuses}),updateEvent:async input=>{updates++;return {reminders:input.reminders}},respondToEvent:async()=>{responses++;return {}},deleteEvent:async()=>{deletes++;return {deleted:true}}}})
   await f.api.getState();const state=await f.api.refresh(),id=state.records[0].id
   await f.api.updateEvent({id,reminders:[15]});await f.api.respondToEvent({id,etag:'version',participation:'ACCEPTED'});assert.equal((await f.api.deleteEvent({id})).records.length,0);assert.deepEqual([updates,responses,deletes],[1,1,1]);f.api.dispose()
+})
+
+test('an acknowledged standalone Web create publishes only its changed row during a pending source read',async t=>{
+  const saved={...record,id:'fresh',etag:'"verified"',identity:{source:'tasks',key:'0123456789abcdef:tasks:fresh'},title:'Fictional new task'}
+  const f=fixture({clientOverrides:{createTask:async()=>({}),createdRecord:async()=>saved}})
+  f.api.dispose()
+  const api=createWebController({...f.options,reuseDisplayRecords:true})
+  const release=Promise.withResolvers(),entered=Promise.withResolvers(),confirmed=Promise.withResolvers(),writing=Promise.withResolvers()
+  t.after(()=>{release.resolve();confirmed.resolve();api.dispose()})
+  await api.getState()
+  const loaded=await api.refresh(),prior=loaded.records[0],previousWrites=f.writes
+  f.native.readAll=async()=>{entered.resolve();await release.promise;return {records:[record],collections:[collection],statuses}}
+  f.native.createTask=async()=>{writing.resolve();await confirmed.promise;return {}}
+  const refresh=api.refresh()
+  await entered.promise
+  const request=api.createTask({title:saved.title,collectionId:collection.id})
+  await writing.promise
+  assert.equal((await api.getState()).records.length,1)
+  confirmed.resolve()
+  const created=await request,id=portableRecordId('tasks',saved.identity.key)
+  assert.equal(created.createdRecordId,id)
+  assert.equal(created.records.find(item=>item.id===id).etag,saved.etag)
+  assert.equal(created.records.find(item=>item.id===prior.id),prior)
+  assert.equal(created.statuses.find(item=>item.source==='tasks').count,2)
+  assert.equal(f.writes,previousWrites)
+  release.resolve()
+  assert.ok((await refresh).records.some(item=>item.id===id))
+})
+
+test('a concurrent planner read resolves a newly returned portable record against the newly verified registry',async t=>{
+  const pending=Promise.withResolvers(),reading=Promise.withResolvers(),serverAck=Promise.withResolvers()
+  let hold=false
+  const linkedId='99000000-0000-4000-8000-000000000001'
+  const fresh={...record,id:'server-new',identity:{source:'tasks',key:'0123456789abcdef:tasks:future',aliases:['previous-location']}}
+  const f=fixture({beforeRead:async()=>{if(hold){reading.resolve();await pending.promise}},clientOverrides:{createTask:async()=>({}),createdRecord:async()=>{serverAck.resolve();return fresh}}})
+  t.after(()=>{pending.resolve();f.api.dispose()})
+  await f.api.getState();await f.api.refresh()
+  f.changeCloud(workspace=>({...workspace,identities:[...workspace.identities,{id:linkedId,source:'tasks',key:'old-key',aliases:['previous-location']}]}))
+  hold=true
+  const check=f.api.syncWorkspace()
+  await reading.promise
+  const create=f.api.createTask({title:'Fictional new task',collectionId:collection.id})
+  let settled=false
+  void create.then(()=>{settled=true},()=>{settled=true})
+  await serverAck.promise;await tick()
+  assert.equal(settled,false)
+  pending.resolve()
+  await check
+  assert.equal((await create).createdRecordId,linkedId)
 })
 
 test('Web task deletion requires the reviewed account and revision and preserves planner links across a stale refresh', async t => {

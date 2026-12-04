@@ -7,7 +7,7 @@ import java.util.*;
 
 /** Pure presentation decisions. Membership, status and date selection remain in shared core. */
 final class NativeWidgetPresentation {
-    static final int ROW_LAYOUT_COUNT = 8;
+    static final int ROW_LAYOUT_COUNT = 9;
     private static final int PLOT_UNIT = 4;
     static final int COMPACT_TIMELINE_AXIS_HEIGHT = 22;
     static final int COMPACT_TIMELINE_BAR_HEIGHT = 12;

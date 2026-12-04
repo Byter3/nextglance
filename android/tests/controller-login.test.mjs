@@ -21,7 +21,7 @@ function fixture({initial=A,isNative=true,hostAvailable=isNative,makeMetadataSto
   const cache={load:async key=>structuredClone(values.get(key)),save:async(key,value)=>{values.set(key,structuredClone(value))},remove:async key=>values.delete(key)}
   const makeClient=(account,capabilities)=>{const client={readAll:async()=>{
     calls.read.push(account.username)
-    return {records:[{id:account.username,source:'notes',kind:'note',title:account.username}],collections:[],statuses:sources.map(source=>({source,state:'connected',count:source==='notes'?1:0}))}
+    return {records:[{id:account.username,source:'notes',kind:'note',title:account.username,remote:{nativeId:1}}],collections:[],statuses:sources.map(source=>({source,state:'connected',count:source==='notes'?1:0}))}
   }};configureClient?.(client,capabilities);clients.set(account.username,client);return client}
   const api=createMobileController({native,cache,makeClient,isNative,hostAvailable,...(makeMetadataStore?{makeMetadataStore}:{}),openExternal:async url=>calls.open.push(url)})
   return {api,native,calls,values,clients,setCurrent:value=>{current=value}}

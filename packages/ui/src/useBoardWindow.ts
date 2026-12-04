@@ -5,7 +5,8 @@ type Column={id:string;records:{id:string}[]}
 /** DOM adapter. Pure layout/window selection never changes records or their order. */
 export function useBoardWindow(root:Ref<HTMLElement|undefined>,columns:Ref<Column[]>,retained:Ref<string[]>){
   const heights=shallowRef<Record<string,number>>({}),viewports=shallowRef<Record<string,{top:number;height:number}>>({})
-  const layouts=computed(()=>new Map(columns.value.map(column=>[column.id,boardStackLayout(column.records.map(record=>record.id),heights.value)])))
+  const columnIds=computed(()=>columns.value.map(column=>({id:column.id,records:column.records.map(record=>record.id)})))
+  const layouts=computed(()=>new Map(columnIds.value.map(column=>[column.id,boardStackLayout(column.records,heights.value)])))
   const windows=computed(()=>new Map(columns.value.map(column=>[column.id,boardStackWindow(layouts.value.get(column.id)!,{...viewports.value[column.id],retainIds:retained.value})])))
   const nodes=new Map<string,HTMLElement>(),pendingHeights=new Map<string,number>()
   let observer:ResizeObserver|undefined,scrollport:HTMLElement|undefined,frame=0,measureFrame=0,dragFrame=0,alive=true,lastWidth=0
@@ -23,11 +24,20 @@ export function useBoardWindow(root:Ref<HTMLElement|undefined>,columns:Ref<Colum
     for(const element of root.value.querySelectorAll<HTMLElement>('.column-cards[data-window-column]'))next[element.dataset.windowColumn!]={top:Math.round(top-element.getBoundingClientRect().top),height}
     if(JSON.stringify(next)!==JSON.stringify(viewports.value))viewports.value=next
     const width=root.value.querySelector<HTMLElement>('.board-column')?.clientWidth||0
-    if(lastWidth&&width&&Math.abs(lastWidth-width)>1){applyHeights({});nodes.forEach(node=>measureNode(node))}
+    if(lastWidth&&width&&Math.abs(lastWidth-width)>1){
+      pendingHeights.clear();applyHeights({})
+      for(const node of nodes.values()){observer?.unobserve(node);observer?.observe(node,{box:'border-box'})}
+    }
     if(width)lastWidth=width
   }
   function schedule(){if(alive&&!frame)frame=requestAnimationFrame(readViewports)}
-  function measureNode(node:HTMLElement){if(!alive)return;const height=node.getBoundingClientRect().height;if(height>0&&Math.abs((heights.value[node.dataset.orderId!]||0)-height)>.5)pendingHeights.set(node.dataset.orderId!,height);if(pendingHeights.size&&!measureFrame)measureFrame=requestAnimationFrame(commitMeasurements)}
+  function measureNode(entry:ResizeObserverEntry){
+    const node=entry.target as HTMLElement,id=node.dataset.orderId
+    if(!alive||!id||nodes.get(id)!==node)return
+    const height=entry.borderBoxSize?.[0]?.blockSize??node.getBoundingClientRect().height
+    if(height>0&&Math.abs((heights.value[id]||0)-height)>.5)pendingHeights.set(id,height)
+    if(pendingHeights.size&&!measureFrame)measureFrame=requestAnimationFrame(commitMeasurements)
+  }
   function applyHeights(next:Record<string,number>){
     const rootBounds=root.value?.getBoundingClientRect()
     const visible=Array.from(root.value?.querySelectorAll<HTMLElement>('.column-cards[data-window-column]')||[]).find(element=>{const rect=element.getBoundingClientRect();return !rootBounds||rect.right>rootBounds.left&&rect.left<rootBounds.right})?.dataset.windowColumn
@@ -45,7 +55,7 @@ export function useBoardWindow(root:Ref<HTMLElement|undefined>,columns:Ref<Colum
     const old=nodes.get(id),node=value instanceof HTMLElement?value:undefined
     if(old===node)return
     if(old)observer?.unobserve(old)
-    if(node){nodes.set(id,node);observer?.observe(node);measureNode(node)}else nodes.delete(id)
+    if(node){nodes.set(id,node);observer?.observe(node,{box:'border-box'})}else nodes.delete(id)
   }
   async function reveal(columnId:string,id:string){
     if(!alive)return
@@ -69,8 +79,8 @@ export function useBoardWindow(root:Ref<HTMLElement|undefined>,columns:Ref<Colum
   function drag(value:{x:number;y:number}|null){point=value;if(!point){cancelAnimationFrame(dragFrame);dragFrame=0}else if(!dragFrame)dragFrame=requestAnimationFrame(dragTick)}
   watch(columns,()=>{void nextTick(schedule)})
   onMounted(()=>{
-    observer=new ResizeObserver(entries=>{for(const entry of entries)if((entry.target as HTMLElement).dataset.orderId)measureNode(entry.target as HTMLElement);schedule()})
-    if(root.value)observer.observe(root.value);nodes.forEach(node=>observer!.observe(node))
+    observer=new ResizeObserver(entries=>{for(const entry of entries)measureNode(entry);schedule()})
+    if(root.value)observer.observe(root.value);nodes.forEach(node=>observer!.observe(node,{box:'border-box'}))
     document.addEventListener('scroll',schedule,{capture:true,passive:true});window.addEventListener('resize',schedule);schedule()
   })
   onBeforeUnmount(()=>{alive=false;observer?.disconnect();nodes.clear();pendingHeights.clear();cancelAnimationFrame(frame);cancelAnimationFrame(measureFrame);cancelAnimationFrame(dragFrame);document.removeEventListener('scroll',schedule,true);window.removeEventListener('resize',schedule)})

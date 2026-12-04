@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {mkdtemp,rm,writeFile} from 'node:fs/promises'
+import {mkdtemp,readFile,rm,writeFile} from 'node:fs/promises'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {WorkspaceStore,accountScope} from '@nextspace/nextcloud-node/workspace.mjs'
@@ -17,7 +17,7 @@ const task={id:'task',source:'tasks',kind:'task',collectionId:list.id,etag:'"rev
 test('confirmed task deletion preserves other items, planner relations and durable recovery',async t=>{
   const directory=await mkdtemp(join(tmpdir(),'nextglance-task-delete-'))
   t.after(()=>rm(directory,{recursive:true,force:true}))
-  const event={id:'booking',source:'calendar',kind:'event',collectionId:calendar.id,title:'Planning meeting',identity:{source:'calendar',key:'event-native'}}
+  const event={id:'booking',source:'calendar',kind:'event',collectionId:calendar.id,title:'Planning meeting',identity:{source:'calendar',key:task.identity.key}}
   const other={id:'other',source:'tasks',kind:'task',collectionId:list.id,title:'Send draft',identity:{source:'tasks',key:'other-native'}}
   const untouchedCheckpoint={href:calendar.remote.href,token:'calendar-token'}
   const cache={
@@ -45,19 +45,21 @@ test('confirmed task deletion preserves other items, planner relations and durab
   assert.deepEqual(result.cache.davCheckpoint.collections,[untouchedCheckpoint])
   assert.deepEqual(result.workspace.relations,baseline.relations)
   assert.deepEqual(result.workspace.identities,baseline.identities)
+  assert.deepEqual(await readFile(store.path),await readFile(store.path+'.bak'))
+  assert.deepEqual(result.cache.records.map(row=>row.source),['calendar','tasks'])
 
   const late=reconcileRefreshedCache(before,result.cache,{...before,records:before.records.map(item=>({...item,id:`changed-${item.id}`}))},['tasks','calendar'])
-  assert.ok(!late.cache.records.some(item=>item.identity.key===task.identity.key),'Racing refresh cannot restore the deleted identity')
+  assert.ok(!late.cache.records.some(item=>item.source==='tasks' && item.identity.key===task.identity.key),'Racing refresh cannot restore the deleted identity')
   await store.updateCache({...result.cache,...late.cache})
   await writeFile(store.path,'invalid latest archive')
   const restored=await WorkspaceStore.open(options)
-  assert.ok(!restored.snapshot().cache.records.some(item=>item.identity.key===task.identity.key),'Backup does not restore confirmed deletion')
+  assert.ok(!restored.snapshot().cache.records.some(item=>item.source==='tasks' && item.identity.key===task.identity.key),'Backup does not restore confirmed deletion')
   assert.deepEqual(restored.snapshot().workspace.relations,baseline.relations)
 })
 
 test('task deletion rejects account and revision changes, malformed requests and uncertain results',async()=>{
   let account=connection, current=true, calls=0, commits=0
-  const store={updateCache:async()=>{commits++}}
+  const store={removeConfirmedDavRecord:async()=>{commits++}}
   const client={deleteTask:async()=>{calls++;return {}}}
   const handler=createTaskDeleteHandler({getContext:()=>({store,record:task,collection:list,client}),getAccount:()=>account,isCurrent:()=>current,state:()=>({})})
   const request={id:task.id,etag:task.etag,expectedAccount}

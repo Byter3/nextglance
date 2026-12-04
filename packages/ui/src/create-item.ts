@@ -21,5 +21,8 @@ export interface CreateItemRequest {
   repeat?:EventRepeat
   attendees?:EventParticipantInput[]
   dependencies?:CreationDependency[]
+  category?:string
+  tagIds?:string[]
+  newTags?:string[]
   tags?:string[]
 }

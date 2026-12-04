@@ -6,7 +6,7 @@ import {ViewPreferencesClient} from '@nextspace/nextcloud-client/view-preference
 import {createEmptyState, createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
 import {mergeWorkspaces, withDeviceViewPreferences} from '@nextspace/core/workspace-merge.mjs'
-import {projectNativeIdentities,promoteNativeIdentities,publicTaskIdentity} from '@nextspace/core/identity.mjs'
+import {projectNativeIdentities,projectIndependentNativeCreate,promoteNativeIdentities,publicTaskIdentity} from '@nextspace/core/identity.mjs'
 import {mergeSourceRefresh} from '@nextspace/core/source-refresh.mjs'
 import {eventEditOperation,eventDeleteOperation,eventRespondOperation,taskDeleteOperation} from '@nextspace/core/native-operations.mjs'
 import {taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
@@ -21,7 +21,21 @@ const SOURCES = ['tasks','calendar','deck','notes','collectives']
 const SUPPLEMENTAL_SOURCES = ['notes','collectives']
 export const WEB_NATIVE_OPERATIONS = Object.freeze(['createNote','updateNote','setNoteTags','createTask','setTaskCompleted','setTaskDue','updateTaskStatus','deleteTask','createCard','setCardCompleted','moveCard','setDeckDependency','updateDescription','updateRecordDates','updateRecordAppearance','createDeckLabel','createEvent','updateEvent','respondToEvent','deleteEvent','listFiles','readDeckAttachments','readDeckComments','attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])
 const key = record => record.identity ? JSON.stringify([record.identity.source,record.identity.key]) : record.id
+const sameNativeRecord = (left,right) => left.identity && right.identity
+  ? left.identity.source===right.identity.source && left.identity.key===right.identity.key
+  : !left.identity && !right.identity && left.id===right.id
 const copy = value => structuredClone(value)
+function freezeDisplayData(value) {
+  if (value && typeof value === 'object' && !Object.isFrozen(value)) {
+    Object.freeze(value)
+    for (const field of Object.values(value)) freezeDisplayData(field)
+  }
+  return value
+}
+function publicRecord(value, writable) {
+  const {remote,identity,...record}=value, receiptIdentity=publicTaskIdentity(value)
+  return {...record,...(receiptIdentity?{identity:receiptIdentity}:{}),...(remote?.category !== undefined ? {remote:{category:remote.category}} : {}),...(writable ? {} : {readonly:true})}
+}
 function serial() {
   const tails = new Map()
   return (action, key) => {
@@ -41,7 +55,13 @@ export function createWebController(options) {
   let state = createEmptyState(), host = {phase:'opening'}, session, client, folder, viewPreferences, base, etag, initialized, refreshing, browserStartup, startupTimeline, timelineReading, disposed = false, epoch = 0, editSequence = 0
   let online = options.online ? options.online() : true, sourceStarted = false, lastPlannerRead=0, lastSourceRefresh=0, readGeneration=0
   let recentCalendar=calendarSnapshot(state),recentWindow,extraCalendar,requestedWindow,calendarReading,windowSequence=0
-  const listeners = new Set(), hostListeners = new Set(), syncListeners = new Set(), edits = new Map(), itemWrites = serial(), metadata = serial(), preferenceWrites = serial(),sourceReads=serial()
+  const listeners = new Set(), hostListeners = new Set(), syncListeners = new Set(), edits = new Map(), itemWrites = serial(), metadataWrites = serial(), preferenceWrites = serial(),sourceReads=serial()
+  let pendingMetadata=0
+  function metadata(action) {
+    pendingMetadata++
+    return metadataWrites(action).finally(()=>{pendingMetadata--})
+  }
+  const displayRecords = new WeakMap(), verifiedIdentityWorkspaces = new WeakSet()
   const operations = WEB_NATIVE_OPERATIONS.filter(name => name !== 'uploadDeckAttachment' || options.selectUpload)
   const hostEmit = () => { for (const listener of hostListeners) listener({...host}) }
   function setHost(phase,message) {
@@ -55,13 +75,21 @@ export function createWebController(options) {
     const write = new Set(canWrite ? state.nativeWriteSources || [] : [])
     const collectionsById=new Map(state.collections.map(collection=>[collection.id,collection]))
     const records = state.records.map(value => {
-      const {remote,identity,...record}=value, receiptIdentity=publicTaskIdentity(value)
-      return {...record,...(receiptIdentity?{identity:receiptIdentity}:{}),...(remote?.category !== undefined ? {remote:{category:remote.category}} : {}),...(write.has(record.source)&&!collectionsById.get(record.collectionId)?.readonly ? {} : {readonly:true})}
+      const writable=write.has(value.source)&&!collectionsById.get(value.collectionId)?.readonly
+      if (!options.reuseDisplayRecords) return publicRecord(value,writable)
+      const saved=displayRecords.get(value)
+      if (saved?.writable===writable) return saved.record
+      // The installed view edits drafts separately. Detached immutable display
+      // rows can be shared across publications without exposing native objects.
+      const record=freezeDisplayData(copy(publicRecord(value,writable)))
+      displayRecords.set(value,{writable,record})
+      return record
     })
-    const collections = state.collections.map(({remote,...collection}) => ({...collection,...(write.has(collection.source) ? {} : {readonly:true})}))
+    const collections = state.collections.map(({remote,...collection}) => ({...collection,...(collection.source==='notes' && typeof remote?.category==='string' ? {remote:{category:remote.category}} : {}),...(write.has(collection.source) ? {} : {readonly:true})}))
     const nativeOperations = canWrite ? operations :
       online && host.phase === 'ready' && records.some(record => canReadCardComments(state, record)) ? ['readDeckComments'] : []
-    return copy({...state,records,collections,nativeOperations,nativeWriteSources:[...write]})
+    const summary={...state,records:[],collections,nativeOperations,nativeWriteSources:[...write]}
+    return options.reuseDisplayRecords ? {...copy(summary),records} : copy({...summary,records})
   }
   function emitSync() {
     if(disposed)return
@@ -164,19 +192,25 @@ export function createWebController(options) {
   }
   function remember(record,deleted=false) {
     editSequence++; edits.set(key(record),{sequence:editSequence,record,deleted})
-    state.records = deleted ? state.records.filter(value=>key(value)!==key(record)) : [...state.records.filter(value=>key(value)!==key(record)),record]
-    state.statuses = state.statuses.map(status=>({...status,count:state.records.filter(value=>value.source===status.source).length}))
+    const records=[],counts=new Map()
+    for(const item of state.records)if(!sameNativeRecord(item,record)){
+      records.push(item);counts.set(item.source,(counts.get(item.source)||0)+1)
+    }
+    if(!deleted){records.push(record);counts.set(record.source,(counts.get(record.source)||0)+1)}
+    state.records=records
+    state.statuses=state.statuses.map(status=>({...status,count:counts.get(status.source)||0}))
     if(!deleted&&record.source==='notes'&&!state.collections.some(collection=>collection.id===record.collectionId))state.collections.push({id:record.collectionId,source:'notes',title:record.collectionTitle||'Uncategorized (default)',readonly:Boolean(record.readonly),remote:{category:record.remote?.category||''}})
     if(record.source==='calendar'){
       // Acknowledged local results remain visible even outside the currently queried period.
-      recentCalendar.records=deleted?recentCalendar.records.filter(value=>key(value)!==key(record)):[...recentCalendar.records.filter(value=>key(value)!==key(record)),record]
-      if(extraCalendar)extraCalendar.snapshot.records=extraCalendar.snapshot.records.filter(value=>key(value)!==key(record))
+      recentCalendar.records=recentCalendar.records.filter(value=>!sameNativeRecord(value,record))
+      if(!deleted)recentCalendar.records.push(record)
+      if(extraCalendar)extraCalendar.snapshot.records=extraCalendar.snapshot.records.filter(value=>!sameNativeRecord(value,record))
     }
   }
   function currentProjection(record,creating=false) {
     const status=state.statuses.find(value=>value.source===record.source)
     if(status?.permissionDenied||status?.revokedCollectionIds?.includes(record.collectionId))throw webProblem('Access to this source changed. Refresh before continuing.', 'PERMISSION')
-    const current=state.records.find(value=>key(value)===key(record))
+    const current=state.records.find(value=>sameNativeRecord(value,record))
     if(!current&&!creating)throw webProblem('This item is no longer available. Refresh its source.', 'UNAVAILABLE')
     return current
   }
@@ -186,7 +220,9 @@ export function createWebController(options) {
     const aliases=[...resolved.remap].filter(([id,target])=>id!==target&&/^native-[a-f0-9]{64}$/.test(id))
     if(aliases.length)state.recordIdAliases={...state.recordIdAliases,...Object.fromEntries(aliases)}
     const workspace=validateWorkspace(resolved.workspace)
-    if(sharedFolderHash(workspace)!==sharedFolderHash(state.workspace))state.revision++
+    const hash=sharedFolderHash(workspace)
+    if(hash!==sharedFolderHash(state.workspace))state.revision++
+    if(base&&hash===sharedFolderHash(base))verifiedIdentityWorkspaces.add(workspace)
     state.workspace=workspace
   }
   function reconcileCalendarIdentities() {
@@ -472,7 +508,7 @@ export function createWebController(options) {
   async function commit(record,saved,native) {
     const collection=collectionFor(record.collectionId,record.source,false)
     const current = await native.savedRecord(record,collection,saved); active()
-    currentProjection(record)
+    const previous=currentProjection(record)
     if(saved?.verifiedCollection?.id===collection.id&&saved.verifiedCollection.source===collection.source&&saved.verifiedCollection.remote?.href===collection.remote?.href)state.collections=state.collections.map(value=>value.id===collection.id?saved.verifiedCollection:value)
     if (current.eventSeries) {
       const siblings = new Map()
@@ -489,7 +525,15 @@ export function createWebController(options) {
       recentCalendar.records = recentCalendar.records.map(patch)
       if (extraCalendar) extraCalendar.snapshot.records = extraCalendar.snapshot.records.map(patch)
     }
-    remember(current); await identify(); emit(); return snapshot()
+    // Saving note text or its category preserves the native file's canonical
+    // identity. A concurrent re-projection or pending metadata still takes
+    // the full reconciliation path.
+    const knownNote=current.source==='notes'&&current.kind==='note'&&previous===record&&
+      current.id===record.id&&current.identity===record.identity&&Boolean(record.identity)&&
+      !pendingMetadata&&verifiedIdentityWorkspaces.has(state.workspace)&&state.storage.syncStatus==='synced'
+    remember(current)
+    if(!knownNote)await identify()
+    emit(); return snapshot()
   }
   function eventFor(id,method) {
     const record=recordFor(id,'calendar',false),collection=collectionFor(record.collectionId,'calendar')
@@ -498,8 +542,14 @@ export function createWebController(options) {
     return {record,collection}
   }
   function edit(method,source) { return input=>mutation(input?.id,async native=>{const selected=['updateEvent','respondToEvent'].includes(method)?eventFor(input?.id,method):null,record=selected?.record||recordFor(input?.id,source),collection=selected?.collection||collectionFor(record.collectionId,record.source);return commit(record,await native[method](input,record,collection),native)}) }
+  function rememberNoteTags(record, result) {
+    const current=currentProjection(record)
+    remember({...current,fileTags:result.tags,tagDetails:result.tags,tags:[...(current.favorite===true?['Favorite']:[]),...result.tags.map(tag=>tag.title)]})
+    emit()
+    return copy(result)
+  }
   async function create(source,method,input) {
-    return mutation(`create:${source}`,async native=>{
+    return mutation(`create:${source}`,async (native,check)=>{
       const collection = input.collectionId ? collectionFor(input.collectionId,source) : source==='notes' ? undefined : collectionFor(undefined,source)
       if(source==='notes'&&!state.nativeWriteSources?.includes('notes'))throw webProblem('Notes have not been verified.', 'PERMISSION')
       // Shared task validation preserves the retry identity/completion intent;
@@ -508,12 +558,29 @@ export function createWebController(options) {
         title:input.title,collectionId:input.collectionId,
         ...(input.start!==undefined?{start:input.start}:{}),...(input.due!==undefined?{due:input.due}:{}),
         ...(input.description!==undefined?{description:input.description}:{}),...taskCreationOptions(input),
-      }:source==='notes'&&collection?{...input,category:collection.remote?.category||''}:input
+      }:source==='notes'&&collection?{...input,category:input.category??collection.remote?.category??''}:input
       const saved = await native[method](change,collection); active()
       const record = await native.createdRecord(source,saved,collection); active()
       currentProjection(record,true)
-      remember(record); await identify(); emit()
-      const adopted=state.records.find(value=>key(value)===key(record))
+      const independent=!pendingMetadata&&state.storage.syncStatus==='synced'&&verifiedIdentityWorkspaces.has(state.workspace)
+        ? projectIndependentNativeCreate(state.workspace,state.records,record) : null
+      remember(independent||record)
+      if(!independent)await identify()
+      emit()
+      const adopted=independent||state.records.find(value=>sameNativeRecord(value,record))
+      if(source==='notes' && (input.tagIds?.length || input.newTags?.length)) {
+        const selection={tagIds:input.tagIds??[],newTags:input.newTags??[]}
+        try {
+          check()
+          const tags=await native.addNoteTags(selection,currentProjection(record))
+          check()
+          rememberNoteTags(record,tags)
+        } catch(error) {
+          check()
+          currentProjection(record)
+          return {...snapshot(),createdRecordId:adopted?.id,creationWarning:'The note was created. Some file tags still need to be applied.',pendingNoteTags:selection}
+        }
+      }
       const warning=saved.warning||record.creationWarning||(state.storage.syncStatus==='error'?'Created in Nextcloud, but its planner identity could not be synchronized. Retry planner sync; do not create the item again.':undefined)
       return {...snapshot(),createdRecordId:adopted?.id,...(warning?{creationWarning:warning}:{})}
     })
@@ -591,7 +658,20 @@ export function createWebController(options) {
     async openExternal(value){const url=new URL(value);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw webProblem('Choose a web link.', 'SECURITY');await options.openExternal?.(url.href)},
     createNote:input=>create('notes','createNote',input),createTask:input=>create('tasks','createTask',input),createCard:input=>create('deck','createCard',input),createEvent:input=>create('calendar','createEvent',input),
     updateNote:edit('updateNote','notes'),updateDescription:edit('updateDescription'),updateRecordDates:edit('updateRecordDates'),updateRecordAppearance:edit('updateRecordAppearance'),updateTaskStatus:edit('updateTaskStatus','tasks'),setTaskCompleted:edit('setTaskCompleted','tasks'),setTaskDue:edit('setTaskDue','tasks'),setCardCompleted:edit('setCardCompleted','deck'),moveCard:edit('moveCard','deck'),updateEvent:edit('updateEvent','calendar'),respondToEvent:edit('respondToEvent','calendar'),
-    readNote:input=>invoke(async native=>{const record=recordFor(input?.id,'notes',false),note=await native.readNote(record);active();return {...note,id:record.id,readonly:Boolean(note.readonly)}}),
+    readNote:input=>invoke(async (native,check)=>{const record=recordFor(input?.id,'notes',false),note=await native.readNote(record);check();const current=currentProjection(record);return {...note,id:current.id,readonly:Boolean(note.readonly||current.readonly)}}),
+    listNoteTags:()=>invoke(async (native,check)=>{
+      const available=()=>state.statuses.some(status=>status.source==='notes'&&status.state==='connected'&&!status.permissionDenied)
+      if(!available())throw webProblem('Notes access has not been verified.', 'PERMISSION')
+      const rows=await native.listNoteTags();check()
+      if(!available())throw webProblem('Access to Notes changed.', 'PERMISSION')
+      return rows
+    }),
+    readNoteTagMembers:input=>invoke(async (native,check)=>{
+      const rows=state.records.filter(record=>record.source==='notes')
+      const fileIds=await native.noteTagMemberFileIds(input?.tagId,rows)
+      check()
+      return state.records.filter(record=>record.source==='notes'&&fileIds.has(String(record.remote?.nativeId))).map(record=>record.id)
+    }),
     readPage:input=>invoke(native=>native.readPage(recordFor(input?.id,'collectives',false))),readPageAsset:input=>invoke(native=>native.readPageAsset(recordFor(input?.id,'collectives',false),input.path)),
     listFiles:input=>invoke(native=>native.listFiles(input||{})),readRelatedResources:input=>invoke(native=>native.readRelatedResources(recordFor(input?.id,undefined,false))),
     readDeckComments,readDeckAttachments:input=>attachments(input,'readDeckAttachments'),attachDeckFile:input=>attachments(input,'attachDeckFile'),removeDeckAttachment:input=>attachments(input,'removeDeckAttachment'),uploadDeckAttachment:input=>attachments(input,'uploadDeckAttachment'),
@@ -609,6 +689,11 @@ export function createWebController(options) {
       remember(record,true);emit();return snapshot()
     }),
   }
-  for(const method of ['readNoteTags','setNoteTags'])api[method]=input=>mutation(input?.id,async native=>{const record=recordFor(input?.id,'notes',method==='setNoteTags'),result=await native[method](method==='readNoteTags'?record:input,method==='readNoteTags'?undefined:record);active();const current=currentProjection(record);remember({...current,fileTags:result.tags,tagDetails:result.tags,tags:[...(current.tags||[]).filter(tag=>tag==='Favorite'),...result.tags.map(tag=>tag.title)]});emit();return result})
+  for(const method of ['readNoteTags','setNoteTags','addNoteTags'])api[method]=input=>mutation(input?.id,async (native,check)=>{
+    const record=recordFor(input?.id,'notes',method!=='readNoteTags')
+    const result=method==='readNoteTags'?await native.readNoteTags(record):await native[method](input,record)
+    check()
+    return rememberNoteTags(record,result)
+  })
   return api
 }

@@ -9,9 +9,9 @@ const tagXml = ({id, title, assignable = true}) => `<d:response><d:href>/nextclo
 const tagsReply = tags => reply(`<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">${tags.map(tagXml).join('')}</d:multistatus>`, 207);
 const note = {id: 'note', source: 'notes', remote: {nativeId: 137}};
 const board = {id: 'board', source: 'deck', color: '#12abef', remote: {nativeId: 2}};
-function fixture(handler) {
+function fixture(handler,options = {}) {
   const calls = [];
-  const client = new NextcloudClient({serverUrl: server, username: 'alex', appPassword: 'fixture'}, {fetch: async(url, options) => {calls.push({url, ...options}); return handler(new URL(url), options);}});
+  const client = new NextcloudClient({serverUrl: server, username: 'alex', appPassword: 'fixture'}, {...options,fetch: async(url, options) => {calls.push({url, ...options}); return handler(new URL(url), options);}});
   return {client, calls};
 }
 
@@ -25,6 +25,74 @@ test('Opening a note fetches only its assigned tags, never the global catalog', 
   assert.equal(calls.length, 1);
   assert.deepEqual(result.availableTags, result.tags);
   assert.deepEqual(result.tags.map(tag => tag.title), ['Visible here']);
+});
+
+test('capture tag retries add only missing memberships and keep concurrent tags', async()=>{
+  const chosen={id:'8',title:'Review'},peer={id:'11',title:'Collaborator'};
+  let assignments=0;
+  const {client,calls}=fixture((url,options)=>{
+    if(url.pathname.endsWith('/files/137'))return tagsReply(assignments?[peer,chosen]:[peer]);
+    if(url.pathname.endsWith('/systemtags/8'))return tagsReply([chosen]);
+    assert.equal(options.method,'PUT');assignments++;return reply('',204);
+  });
+  for(let i=0;i<2;i++)assert.deepEqual((await client.addNoteTags({tagIds:['8']},note)).tags.map(tag=>tag.id),['11','8']);
+  assert.equal(assignments,1);
+  assert.ok(calls.every(call=>call.method!=='DELETE'));
+});
+
+test('filtering by a file tag sends a single native REPORT and intersects accessible note identities',async()=>{
+  const {client,calls}=fixture((url,options)=>{
+    assert.equal(options.method,'REPORT');
+    assert.equal(url.pathname,'/nextcloud/remote.php/dav/files/alex/');
+    assert.match(options.body,/<oc:systemtag>12<\/oc:systemtag>/);
+    const body=[137,138,139].map(id=>`<d:response><d:propstat><d:prop><oc:fileid>${id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`).join('');
+    return reply(`<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">${body}</d:multistatus>`,207);
+  });
+  assert.deepEqual([...await client.noteTagMemberFileIds('12',[note])],['137']);
+  assert.equal(calls.length,1);
+});
+
+test('tag filtering includes matches after the first page of unrelated tagged files',async()=>{
+  const {client,calls}=fixture((url,options)=>{
+    assert.equal(options.method,'REPORT');
+    const offset=Number(options.body.match(/<nc:firstresult>(\d+)<\/nc:firstresult>/)[1]);
+    const ids=offset===0?Array.from({length:500},(_,i)=>200+i):[137];
+    const body=ids.map(id=>`<d:response><d:propstat><d:prop><oc:fileid>${id}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`).join('');
+    return reply(`<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">${body}</d:multistatus>`,207);
+  });
+  assert.deepEqual([...await client.noteTagMemberFileIds('12',[note])],['137']);
+  assert.equal(calls.length,2);
+});
+
+test('a Files connection without bulk reports reserves per-note checks for explicit filters',async()=>{
+  const {client,calls}=fixture((url,options)=>{
+    assert.equal(options.method,'PROPFIND');
+    assert.ok(url.pathname.endsWith('/systemtags-relations/files/137'));
+    return tagsReply([{id:'12',title:'Review'}]);
+  },{fileLookupMode:'notes-propfind'});
+  await assert.rejects(client.noteTagMemberFileIds('12',[note],{bulkOnly:true}),{code:'UNAVAILABLE'});
+  assert.equal(calls.length,0);
+  assert.deepEqual([...await client.noteTagMemberFileIds('12',[note])],['137']);
+  assert.equal(calls.length,1);
+});
+
+test('capture retains an outstanding tag assignment if readback does not confirm the write',async()=>{
+  const {client}=fixture((url,options)=>{
+    if(url.pathname.endsWith('/files/137'))return tagsReply([]);
+    if(url.pathname.endsWith('/systemtags/8'))return tagsReply([{id:'8',title:'Review'}]);
+    assert.equal(options.method,'PUT');return reply('',204);
+  });
+  await assert.rejects(client.addNoteTags({tagIds:['8']},note),{code:'CONFLICT'});
+});
+
+test('native create validates the tag selection and relative folder before sending a POST, preserves uncertain outcomes',async()=>{
+  const {client,calls}=fixture(()=>{throw new Error('response lost')});
+  await assert.rejects(client.createNote({title:'Quick',newTags:['a'.repeat(65)]}),{code:'VALIDATION'});
+  await assert.rejects(client.createNote({title:'Quick',category:'../unexpected'}),{code:'VALIDATION'});
+  assert.equal(calls.length,0);
+  await assert.rejects(client.createNote({title:'Quick',category:'Production/Reviews',newTags:['Review']}),{code:'UNCERTAIN_CREATE'});
+  assert.equal(calls.length,1);
+  assert.deepEqual(JSON.parse(calls[0].body),{title:'Quick',content:'',category:'Production/Reviews'});
 });
 
 test('Creating a note tag follows native Content-Location and assigns that ID without reading the catalog', async() => {
@@ -84,7 +152,7 @@ test('Note tags cached from other loaded notes are resolved by ID without a cata
     if (options.method === 'PROPFIND') {assert.ok(url.pathname.endsWith('/systemtags/41')); return tagsReply([known]);}
     assert.equal(options.method, 'PUT'); assigned = true; return reply('', 204);
   });
-  client.primeFileMetadata([{source: 'notes', remote: {nativeId: 138}, fileTags: [known]}]);
+  client.primeFileMetadata([{id:client.id('notes',138),source:'notes',remote:{nativeId:138},fileTags:[known]}]);
   assert.equal((await client.setNoteTags({tagIds: [], newTags: ['Team']}, note)).tags[0].id, '41');
   assert.ok(!calls.some(call => call.method === 'POST'));
 });

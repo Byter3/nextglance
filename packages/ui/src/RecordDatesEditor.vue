@@ -15,6 +15,7 @@ const props=withDefaults(defineProps<{record:WorkspaceRecord;records:WorkspaceRe
 const emit=defineEmits<{save:[dates:RecordDatePayload];cancel:[];dirty:[value:boolean]}>()
 const draft=ref(recordDateDraft(props.record)),validation=ref(''),showAllContext=ref(false)
 const baseline=JSON.stringify(draft.value),dayCount=14
+const openedCard=props.record.kind==='card'?{start:props.record.start,due:props.record.due,stackId:props.record.stackId}:undefined
 const initialDay=dayKey(props.record.start||props.record.due||props.record.end||new Date().toISOString())
 const anchor=ref(shiftCreationDay(initialDay,-2))
 const lane=ref<HTMLElement>()
@@ -79,7 +80,7 @@ function keyDrag(event:KeyboardEvent,mode:'move'|'start'|'end'){
   if(props.busy||!['ArrowLeft','ArrowRight'].includes(event.key))return
   event.preventDefault();event.stopPropagation();draft.value=dragRecordDateDraft(props.record,draft.value,mode,(event.key==='ArrowLeft'?-1:1)*(event.shiftKey?7:1))
 }
-function submit(){if(props.busy)return;try{emit('save',recordDatePayload(props.record,draft.value))}catch(error){validation.value=error instanceof Error?error.message:'Check the selected dates.'}}
+function submit(){if(props.busy)return;try{emit('save',recordDatePayload(props.record,draft.value,openedCard))}catch(error){validation.value=error instanceof Error?error.message:'Check the selected dates.'}}
 onBeforeUnmount(cleanup)
 </script>
 

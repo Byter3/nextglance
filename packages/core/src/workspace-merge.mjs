@@ -1,26 +1,33 @@
 /** Three-way planner merge. Source records and credentials never enter this file. */
 import {remapArrangements} from './planning-order.mjs'
+import {equalSnapshot as equal} from './snapshot-equality.mjs'
 const missing = Symbol('missing')
 const copy = value => value === missing ? missing : structuredClone(value)
 const plain = value => value !== missing && value !== null && typeof value === 'object' && !Array.isArray(value)
-const equal = (a, b) => a === missing || b === missing ? a === b : stable(a) === stable(b)
-function stable(value) {
-  if (Array.isArray(value)) return `[${value.map(stable).join(',')}]`
-  if (plain(value)) return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${stable(value[key])}`).join(',')}}`
-  return JSON.stringify(value)
-}
 const memberLists = new Set(['collectionIds', 'recordIds', 'tagNames', 'hiddenCollectionIds', 'excludedSpaceIds', 'unassignedBoardIds', 'aliases'])
 const identityKey = identity => JSON.stringify([identity.source, identity.key])
 // Navigation and visibility belong to the device; organization and status
 // mappings remain shared planner metadata.
 export const deviceViewKeys = ['view', 'scopeId', 'assignment', 'includeUnassigned', 'unassignedBoardIds', 'hiddenCollectionIds', 'excludedSpaceIds', 'showCompleted', 'showCompletedByView', 'scopeAssignments']
 export function withDeviceViewPreferences(workspace, device) {
-  const result = copy(workspace)
+  return applyDeviceViewPreferences(copy(workspace),device)
+}
+function applyDeviceViewPreferences(result,device) {
   for (const key of deviceViewKeys) {
     if (Object.hasOwn(device.planner, key)) result.planner[key] = copy(device.planner[key])
     else delete result.planner[key]
   }
   return result
+}
+
+/** Keep the v2 planner readable by clients predating the device-local Notes page. */
+export function workspaceForLegacyPages(workspace, previous) {
+  const planner=workspace.planner
+  if(planner.view!=='notes' && !Object.hasOwn(planner.showCompletedByView||{},'notes'))return workspace
+  const compatible={...planner}
+  if(compatible.view==='notes')compatible.view=previous?.planner?.view==='notes'?'overview':previous?.planner?.view||'overview'
+  if(compatible.showCompletedByView){compatible.showCompletedByView={...compatible.showCompletedByView};delete compatible.showCompletedByView.notes}
+  return {...workspace,planner:compatible}
 }
 
 /** Two independently initialized PCs can give the same native item different UUIDs. */
@@ -41,8 +48,11 @@ export function alignWorkspaceIdentities(workspace, reference) {
 
 export function mergeWorkspaces(base, local, remote) {
   // The published registry supplies stable UUIDs shared by every device.
-  base = alignWorkspaceIdentities(base, remote)
   local = alignWorkspaceIdentities(local, remote)
+  // Source-only refreshes often leave both planners identical. The aligned
+  // local copy is already detached and still goes through link deduplication.
+  if(equal(local,remote))return finishMerge(local,[])
+  base = alignWorkspaceIdentities(base, remote)
   const conflicts = []
   // A shared UID alias with different collection keys can mean a moved item or
   // two legitimate copies. Without a common identity history, do not silently
@@ -113,7 +123,10 @@ export function mergeWorkspaces(base, local, remote) {
     }
     return conflict(path, a)
   }
-  const workspace = withDeviceViewPreferences(merge(base, local, remote), local)
+  return finishMerge(applyDeviceViewPreferences(merge(base, local, remote), local),conflicts)
+}
+
+function finishMerge(workspace,conflicts) {
   // Concurrent creation of the same typed link should not duplicate it under two IDs.
   const links = new Map()
   workspace.relations = (workspace.relations || []).filter(edge => {

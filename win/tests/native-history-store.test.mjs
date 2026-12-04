@@ -28,6 +28,23 @@ test('Windows can await durable source and planner commits without copying the p
   assert.equal((await restored.syncWith(cloud)).cache.records.length,1)
 })
 
+test('a synced Windows store acknowledges independent creates without replacing unrelated verified rows',async t=>{
+  const {store}=await fixture(t)
+  await store.syncWith(remote())
+  const list={id:'list',source:'tasks',title:'Fictional tasks',remote:{href:serverUrl+'/tasks/'}}
+  const item=id=>({...sourceRecord(id),collectionId:list.id})
+  await store.updateCache({...sourceCache([item('prior')]),collections:[list]})
+  const prior=store.value.cache.records[0], workspace=store.value.workspace
+  const createdId=await store.adoptCreatedRecord(item('new'))
+  assert.equal(store.value.cache.records[0],prior)
+  assert.equal(store.value.workspace,workspace)
+  assert.equal(store.recordSnapshot(createdId,'tasks').title,'Fictional new')
+  const withDependency={...item('linked'),nativeDependencies:[prior.identity.key]}
+  const linkedId=await store.adoptCreatedRecord(withDependency)
+  assert.deepEqual(store.recordSnapshot(linkedId,'tasks').nativeDependencies,[prior.id])
+  assert.deepEqual(store.snapshot().cache.records.map(record=>record.title),['Fictional prior','Fictional new','Fictional linked'])
+})
+
 test('a targeted Windows creation acknowledgment survives restart and cannot restore revoked access',async t=>{
   const {store,dataDir,initialState}=await fixture(t)
   const href=`${serverUrl}/remote.php/dav/calendars/fixture/work/`

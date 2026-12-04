@@ -36,9 +36,11 @@ export function checkedResourceEntry(value, locator, serverUrl) {
 export function completeDeckStacks(value) {
   const stacks = new Set(), cards = new Set();
   return Array.isArray(value) && value.every(stack => {
-    if (!stack || typeof stack !== 'object' || !/^[1-9]\d*$/.test(String(stack.id)) || stacks.has(String(stack.id)) || typeof stack.title !== 'string' || !Array.isArray(stack.cards)) return false;
+    if (!stack || typeof stack !== 'object' || !/^[1-9]\d*$/.test(String(stack.id)) || stacks.has(String(stack.id)) || typeof stack.title !== 'string') return false;
     stacks.add(String(stack.id));
-    return stack.cards.every(card => {
+    // Deck omits cards when an enriched stack is empty.
+    if (!Object.hasOwn(stack, 'cards')) return true;
+    return Array.isArray(stack.cards) && stack.cards.every(card => {
       if (!card || typeof card !== 'object' || !/^[1-9]\d*$/.test(String(card.id)) || cards.has(String(card.id)) || typeof card.title !== 'string') return false;
       cards.add(String(card.id)); return true;
     });

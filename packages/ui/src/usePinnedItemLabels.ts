@@ -2,13 +2,15 @@ import {onBeforeUnmount} from 'vue'
 import {visibleSpanLabel,timelinePointLabel} from '@nextspace/core/timeline-context.mjs'
 
 type Surface={viewport:HTMLElement|undefined;selector:string;gutter:number;points?:string}
-type Item={element:HTMLElement;start:number;end:number;point:boolean;last?:string}
+type Item={element:HTMLElement;start:number;end:number;point:boolean;last?:string;geometry?:string}
 type Viewport={scroll:number;width:number;gutter:number;selector:string;points?:string}
 /** Cache item rectangles at layout changes; scrolling reads only each viewport. */
 export function usePinnedItemLabels(surfaces:()=>Surface[]){
   let frame:number|undefined,dirty=true
   const cache=new Map<HTMLElement,Item[]>()
   const viewports=new Map<HTMLElement,Viewport>()
+  const changed=new Set<HTMLElement>()
+  let measured=new WeakMap<HTMLElement,Item>()
   function update(){
     if(frame!==undefined)return
     frame=requestAnimationFrame(()=>{
@@ -19,12 +21,16 @@ export function usePinnedItemLabels(surfaces:()=>Surface[]){
         const scroll=viewport.scrollLeft,width=viewport.clientWidth
         const previous=viewports.get(viewport)
         const layoutChanged=!previous||previous.width!==width||previous.selector!==surface.selector||previous.points!==surface.points
-        if(!dirty&&!layoutChanged&&previous.scroll===scroll&&previous.gutter===surface.gutter)continue
-        if(dirty||!cache.has(viewport)||layoutChanged){
+        if(!dirty&&!changed.has(viewport)&&!layoutChanged&&previous.scroll===scroll&&previous.gutter===surface.gutter)continue
+        if(dirty||changed.has(viewport)||!cache.has(viewport)||layoutChanged){
           const bounds=viewport.getBoundingClientRect()
           cache.set(viewport,Array.from(viewport.querySelectorAll<HTMLElement>(surface.selector)).map(element=>{
+            const geometry=element.dataset.pinGeometry,saved=measured.get(element)
+            if(!dirty&&!layoutChanged&&geometry!==undefined&&saved?.geometry===geometry)return saved
             const rect=element.getBoundingClientRect(),border=element.clientLeft
-            return {element,start:rect.left-bounds.left+scroll+border,end:rect.right-bounds.left+scroll,point:Boolean(surface.points&&element.matches(surface.points))}
+            const item={element,start:rect.left-bounds.left+scroll+border,end:rect.right-bounds.left+scroll,point:Boolean(surface.points&&element.matches(surface.points)),geometry}
+            measured.set(element,item)
+            return item
           }))
         }
         viewports.set(viewport,{scroll,width,gutter:surface.gutter,selector:surface.selector,points:surface.points})
@@ -37,6 +43,7 @@ export function usePinnedItemLabels(surfaces:()=>Surface[]){
         }
       }
       dirty=false
+      changed.clear()
       for(const value of writes){
         value.element.style.setProperty('--label-offset',`${value.offset}px`)
         value.element.style.setProperty('--label-width',`${value.width}px`)
@@ -45,7 +52,8 @@ export function usePinnedItemLabels(surfaces:()=>Surface[]){
       }
     })
   }
-  function invalidate(){dirty=true;cache.clear();viewports.clear();update()}
+  function invalidate(){dirty=true;measured=new WeakMap();cache.clear();viewports.clear();update()}
+  function itemsChanged(viewport?:HTMLElement){if(viewport){changed.add(viewport);update()}}
   onBeforeUnmount(()=>{if(frame!==undefined)cancelAnimationFrame(frame);cache.clear();viewports.clear()})
-  return {update,invalidate}
+  return {update,invalidate,itemsChanged}
 }

@@ -44,7 +44,7 @@ const eligibleStackRecords=computed(()=>{
   const cards=new Set(sourceColumns.value.flatMap(column=>column.records.filter(record=>record.kind==='card').map(record=>record.id)))
   return props.records.filter(record=>record.kind==='task'||cards.has(record.id))
 })
-const stacks=computed(()=>props.groupTasks?boardTaskStacks(eligibleStackRecords.value,props.relations):{parentByTask:{},byCard:{}})
+const stacks=computed(()=>props.groupTasks&&props.relations.length?boardTaskStacks(eligibleStackRecords.value,props.relations):{parentByTask:{},byCard:{}})
 const columns=computed(()=>sourceColumns.value.map(column=>({...column,records:orderBoardRecords(column.records.filter(record=>!stacks.value.parentByTask[record.id]),props.arrangement?.boardCards?.[orderKey(column.id)]||[])})))
 const retainedStacks=computed(()=>[props.selectedId,focused.value,dragged.value].filter((id):id is string=>Boolean(id)).map(id=>stacks.value.parentByTask[id]||id))
 const windowed=useBoardWindow(boardRoot,columns,retainedStacks)

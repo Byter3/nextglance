@@ -34,6 +34,28 @@ public class NativeWidgetSettingsTest {
             new NativeWidgetSettings.Source("cal","Unavailable source")),NativeWidgetSettings.sources(catalog,config,"delivery"));
     }
 
+    @Test public void notePickerProtectsTheTitleOfASavedPinOutsideTheSpaceOrFolder() {
+        var catalog=json("{'notes':[{'id':'one','title':'Design','collectionId':'a','scopeIds':['all','film']},"
+            +"{'id':'two','title':'Private','collectionId':'b','scopeIds':['all','film']},"
+            +"{'id':'three','title':'Other Space','collectionId':'a','scopeIds':['all','other']}]}");
+        var selected=json("{'sourceMode':'selected','collectionIds':['a']}");
+        var collection=new NativeWidgetSettings.Source("","Notes collection");
+        assertEquals(List.of(collection,new NativeWidgetSettings.Source("one","Design"),new NativeWidgetSettings.Source("two","Unavailable note")),
+            NativeWidgetSettings.notes(catalog,selected,"film","two"));
+        assertEquals(List.of(collection,new NativeWidgetSettings.Source("three","Other Space"),new NativeWidgetSettings.Source("one","Unavailable note")),
+            NativeWidgetSettings.notes(catalog,selected,"other","one"));
+        NativeWidgetSettings.setSources(selected,false,Set.of());
+        assertEquals(List.of(collection),NativeWidgetSettings.notes(catalog,selected,"all",""));
+    }
+
+    @Test public void notesWidgetsListFilesTagsAndPreserveCustomOfflineFilters() {
+        var catalog=json("{'tags':[{'title':'Work status'}],'noteTags':[{'title':'Sprint'}]}");
+        var selected=NativeWidgetSettings.chosenTags(List.of("Sprint"),"Review");
+        assertEquals(List.of("Sprint","Review"),NativeWidgetSettings.tagNames(catalog,selected,true));
+        assertEquals(List.of("Work status"),NativeWidgetSettings.tagNames(catalog,new com.google.gson.JsonArray(),false));
+        assertEquals("[\"Sprint\"]",NativeWidgetSettings.chosenTags(List.of("Sprint"),"sprint").toString());
+    }
+
     @Test public void onlyPreviouslyChosenGroupNamesAppearForReview() {
         JsonObject catalog=json("{'projects':[{'id':'film','title':'Film'},{'id':'extra','title':'Planning'}]}");
         assertEquals(List.of(),NativeWidgetSettings.savedGroupNames(new JsonObject(),catalog));

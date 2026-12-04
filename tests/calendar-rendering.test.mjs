@@ -1,9 +1,23 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {calendarDragLayout,calendarTimedLayout,calendarDateWindow,calendarLaneWindow} from '../packages/core/src/calendar-rendering.mjs'
+import {calendarDragLayout,calendarLayoutSource,calendarTimedLayout,calendarDateWindow,calendarLaneWindow} from '../packages/core/src/calendar-rendering.mjs'
 
 const date=(day,hour=0,minute=0)=>new Date(2026,10,day,hour,minute)
 const item=(id,start,end)=>({id,start:+start,end:+end,record:{id,title:id},allDay:false,point:+start===+end,label:'Event',planned:false})
+
+test('panning to another date reuses native timestamps and includes a spanning event',()=>{
+  let dateReads=0
+  const record={id:'span',kind:'event',title:'Handover',allDay:true,
+    get start(){dateReads++;return '2026-11-12'},get end(){dateReads++;return '2026-11-23'}}
+  const forDays=calendarLayoutSource([record],[])
+  const initialReads=dateReads
+  for(let day=12;day<=23;day++){
+    const layout=forDays([date(day)],27.5)
+    assert.deepEqual(layout.base.allDay.items.map(row=>row.id),day===23?[]:['span'])
+  }
+  assert.ok(initialReads>0)
+  assert.equal(dateReads,initialReads)
+})
 
 test('indexed timed layout preserves overlapping lanes, minimum height, points and exclusive midnight',()=>{
   const days=[date(12),date(13),date(14)]

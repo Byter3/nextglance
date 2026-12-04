@@ -76,6 +76,12 @@ export const validCollection = collection => collection && SOURCES.includes(coll
 
 export function optionalMetadata(previous, next) {
   const result = {...next}
+  if (next.kind === 'note' && previous?.kind === 'note' && next.etag && next.etag === previous.etag &&
+      next.identity?.source === 'notes' && previous.identity?.source === 'notes' && next.identity.key &&
+      next.identity.key === previous.identity.key) {
+    if (next.body === undefined && typeof previous.body === 'string') result.body = previous.body
+    if (next.noteExcerpt === undefined && typeof previous.noteExcerpt === 'string') result.noteExcerpt = previous.noteExcerpt
+  }
   if (next.source === 'deck' && next.attachmentFileIds === undefined && previous?.attachmentFileIds !== undefined) result.attachmentFileIds = clone(previous.attachmentFileIds)
   if (next.source === 'notes' && next.fileTags === undefined && previous?.fileTags !== undefined) {
     result.fileTags = clone(previous.fileTags)

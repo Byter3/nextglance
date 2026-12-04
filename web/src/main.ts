@@ -14,7 +14,7 @@ async function selectUpload():Promise<{name:string;bytes:Uint8Array}|null>{
 }
 const root=document.getElementById('nextglance-root')
 if(root){
-  const api=createWebController({sessionUrl:root.dataset.sessionUrl,fetch:window.fetch.bind(window),origin:location.origin,online:()=>navigator.onLine,requestToken:()=>window.OC?.requestToken||document.head.dataset.requesttoken||'',selectUpload,openExternal:(url:string)=>{window.open(url,'_blank','noopener,noreferrer')}})
+  const api=createWebController({sessionUrl:root.dataset.sessionUrl,fetch:window.fetch.bind(window),origin:location.origin,online:()=>navigator.onLine,requestToken:()=>window.OC?.requestToken||document.head.dataset.requesttoken||'',reuseDisplayRecords:true,selectUpload,openExternal:(url:string)=>{window.open(url,'_blank','noopener,noreferrer')}})
   const view=mountSessionPlanner(root,api as unknown as SessionApi,WEB_NATIVE_OPERATIONS as readonly (keyof WorkspaceApi)[])
   // A BFCache return must revalidate rather than reveal the previous session.
   window.addEventListener('pagehide',()=>view.dispose(),{once:true})

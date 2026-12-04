@@ -6,6 +6,7 @@ import {floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core
 import {FloatingLibrary,ItemWindowSession,visibleBounds} from './floating-library.mjs'
 import {FloatingWorker} from './floating-worker.mjs'
 import {floatingItems} from './floating-items.mjs'
+import {floatingChanges,floatingFreshness,floatingNeedsContent} from './floating-changes.mjs'
 import security from './security.cjs'
 
 const icon = fileURLToPath(new URL('./icon.ico',import.meta.url))
@@ -20,7 +21,7 @@ export function floatingAcrylicEnabled(windowsBuild,transparency,nativeTheme) {
     !nativeTheme?.shouldUseHighContrastColors && !nativeTheme?.prefersReducedTransparency
 }
 
-export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
+export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,itemOperation,hydrateNotes,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
   const children = new Map()
   let items, pendingItem
   let library, owner, tray, pendingAction, lastState, publishTimer, midnightTimer, quitting = false, quitReady = false
@@ -40,6 +41,30 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
   const config = row => ({...floatingWindowConfig(row,owner.scope,row.generation),
     ...(row.page==='list' && row.collapsedListGroups?.length ? {collapsedListGroups:row.collapsedListGroups} : {})})
   const useGlass = cfg => floatingAcrylicEnabled(windowsBuild,cfg.transparency,nativeTheme)
+  let noteTimer, noteReading=false, noteCheck=false
+  const requestedNotes=new Set()
+  function scheduleNotes(ids=[]) {
+    if (!hydrateNotes) return
+    for (const id of ids) requestedNotes.add(id)
+    noteCheck=true
+    if (!noteReading && !noteTimer)noteTimer=setTimeout(()=>void prepareNotes(),70)
+  }
+  async function prepareNotes() {
+    noteTimer=undefined
+    if (!noteCheck || !current(library))return
+    const lib=library,account=owner,ids=[...requestedNotes]
+    requestedNotes.clear();noteCheck=false
+    const openNotes=()=>lib.windows.filter(row=>row.page==='notes' && children.has(row.id))
+    const chosen=openNotes()
+    if (!chosen.length)return
+    const key=rows=>JSON.stringify(rows.map(row=>[row.id,row.generation]))
+    const stamp=key(chosen)
+    const active=()=>current(lib) && key(openNotes())===stamp
+    noteReading=true
+    try {await hydrateNotes(account,lastState||getState(),chosen.map(config),options(),ids,active)}
+    catch { /* Saved previews stay available when Notes or Files is offline. */ }
+    finally {noteReading=false;if(noteCheck)scheduleNotes()}
+  }
   const entry = (item=false) => new URL(item?'item.html':'floating.html',getEntryUrl()).href
   function readable(snapshot) {
     if (!snapshot.statuses.some(status=>status.permissionDenied || status.revokedCollectionIds?.length)) return snapshot
@@ -73,7 +98,8 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     return child.glass
   }
   function stopProjection(){
-    clearTimeout(publishTimer);clearTimeout(midnightTimer)
+    clearTimeout(publishTimer);clearTimeout(midnightTimer);clearTimeout(noteTimer)
+    noteTimer=undefined;noteCheck=false;requestedNotes.clear()
     publishTimer=midnightTimer=lastState=publication=seenCache=seenPresentation=seenDenials=undefined
     version++
     worker?.close();worker=undefined
@@ -136,6 +162,10 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
         const glass=applyBackdrop(child,configs[index])
         const stamp=JSON.stringify([view.fingerprint,appearance,row.pinned,row.generation,glass,row.collapsedListGroups])
         child.prepared=child.revision
+        if(row.page==='notes'){
+          const noteStamp=JSON.stringify([row.generation,snapshot.statuses.find(status=>status.source==='notes')])
+          if (child.noteStamp!==noteStamp){child.noteStamp=noteStamp;scheduleNotes()}
+        }
         if(child.stamp===stamp)return
         child.stamp=stamp; child.data={windowId:row.id,view,config:configs[index],appearance,pinned:row.pinned,glass}
         if(child.window.webContents.getURL()===entry())child.window.webContents.send('nextspace:floatUpdated',child.data)
@@ -160,7 +190,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     if (!current(library) || !children.size) return
     // The store replaces its envelope on every source or Space commit. The
     // public queue, verification flags and theme can also change independently.
-    const presentation=JSON.stringify([snapshot.revision,snapshot.workspace.updatedAt,snapshot.statuses,snapshot.connection?.connected,
+    const presentation=JSON.stringify([snapshot.revision,snapshot.workspace.updatedAt,snapshot.statuses,snapshot.storage?.lastSyncedAt,snapshot.connection?.connected,
       snapshot.pendingNativeEdits?.map(edit=>[edit.id,edit.status]),widgetAppearance(snapshot)])
     if(owner.value && seenCache===owner.value && seenPresentation===presentation) return
     seenCache=owner.value; seenPresentation=presentation
@@ -172,7 +202,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (child.item) {
         const record=child.data.record
         recordIndex ??= new Map(snapshot.records.map(record=>[record.id,record]))
-        if (record && ((denials!=='[]' && denials!==seenDenials) || !availableRecord(snapshot,record.id,recordIndex) || record.subtasks.some(task=>!availableRecord(snapshot,task.id,recordIndex)))) {
+        if (record && ((denials!=='[]' && denials!==seenDenials) || !availableRecord(snapshot,record.id,recordIndex) || [...record.subtasks,...(record.dependencies||[])].some(task=>!availableRecord(snapshot,task.id,recordIndex)))) {
           child.stamp=undefined;child.data={...child.data,record:null}
           child.window.setTitle('Item unavailable')
           if (child.window.webContents.getURL()===entry(true)) child.window.webContents.send('nextspace:itemUpdated',child.data)
@@ -185,9 +215,23 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       }
     }
     seenDenials=denials
+    const change=floatingChanges(lastState,snapshot)
     lastState = snapshot
     snapshotVersion++
-    invalidate()
+    const nextVersion=++version
+    for (const [id,child] of children) {
+      if (floatingNeedsContent(change,child,child.data?.config?.page) || child.prepared!==child.revision) {
+        child.revision=nextVersion
+      } else if (!child.item) {
+        const view=child.data.view, stamps=floatingFreshness(snapshot,view)
+        if (stamps && (view.sourceVerifiedAt!==stamps.sourceVerifiedAt || view.metadataVerifiedAt!==stamps.metadataVerifiedAt)) {
+          child.data={...child.data,view:{...view,...stamps}}
+          if (child.window.webContents.getURL()===entry()) child.window.webContents.send('nextspace:floatFreshness',{windowId:id,...stamps})
+          if(view.page==='notes' && view.sourceVerifiedAt!==stamps.sourceVerifiedAt)scheduleNotes()
+        }
+      }
+    }
+    if ([...children.values()].some(child=>child.prepared!==child.revision)) schedule()
   }
   const workAreas = () => [screen.getPrimaryDisplay().workArea,...screen.getAllDisplays().map(display => display.workArea)]
   async function open(id,{focus=true,item=false}={}) {
@@ -233,6 +277,10 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (item) {
         // A dismissed sticky must stay dismissed even if the program exits immediately.
         event.preventDefault()
+        if (child.data?.record?.kind==='note' && !child.closeAccepted && win.webContents.getURL()===entry(true)) {
+          win.webContents.send('nextspace:itemCloseRequested')
+          return
+        }
         void store.remove(id).then(()=>{if(!win.isDestroyed())win.destroy()}).catch(report)
       } else void store.update(id,{bounds:win.getNormalBounds(),open:false}).catch(report)
     })
@@ -375,6 +423,13 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if(child.data){child.data={...child.data,pinned:value};child.window.webContents.send('nextspace:floatUpdated',child.data)}
       invalidateChild(child);return
     }
+    if (action==='previews') {
+      if (row.page!=='notes' || row.generation!==value?.generation || child.data?.config.generation!==row.generation ||
+        !Array.isArray(value.ids) || value.ids.length>24) throw Error('This Notes window changed.')
+      const visible=new Set(child.data.view.rows.filter(item=>item.kind==='note').map(item=>item.recordId))
+      if(value.ids.every(id=>visible.has(id)))scheduleNotes(value.ids)
+      return
+    }
     if (action === 'foldGroup') {
       if (row.page !== 'list' || child.data?.config.generation !== value?.generation ||
           !child.data?.view.rows.some(item=>item.type==='heading' && item.id===value.heading)) {
@@ -388,14 +443,25 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     const requested = action==='date' ? {action:'date',date:value} : action==='create' ? {action:'create',kind:value} :
       value===undefined ? {action:'open'} : {action:'item',recordId:value}
     const intent = {widgetId:checked.widgetId,generation:checked.generation,accountKey:opts.accountKey,...requested}
-    const started=version
+    const started=child.revision
     const navigation = await projector().run(snapshot,[checked],opts,intent)
-    if(!current(lib) || children.get(id)!==child || started!==version)throw Error('The window changed. Select the item again.')
+    if(!current(lib) || children.get(id)!==child || started!==child.revision)throw Error('The window changed. Select the item again.')
     if (!navigation.ok) throw Error(navigation.message || 'This item is unavailable.')
+    if (action==='sticky') {
+      if (row.page!=='notes' || availableRecord(getState(),value)?.kind!=='note') throw Error('This note is unavailable.')
+      const session=items
+      await session.ready
+      if (!current(lib) || children.get(id)!==child || started!==child.revision) throw Error('This window changed.')
+      const existing=session.windows.find(row=>row.recordId===value || row.id===value)
+      const noteId=existing?.id || value
+      await session.add(noteId)
+      if (current(lib)) await open(noteId,{item:true})
+      return
+    }
     pendingAction = {id,payload:{action:intent,config:checked,accountKey:opts.accountKey}}
     showMain(); getMain()?.webContents.send('nextspace:floatingNavigation')
   }
-  for (const act of ['read','pin','close','navigate','date','create','configure','foldGroup']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','sticky','previews','date','create','configure','foldGroup']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
   function checkItemNavigation(child,recordId,snapshot) {
     if (children.get(itemKey(child.id))!==child) return null
     const card=availableRecord(snapshot,child.recordId)
@@ -403,15 +469,15 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     if (recordId===card.id) return card
     // Revalidate the parent assignment at the time of this action.
     const record=availableRecord(snapshot,recordId)
-    if (!record || card.kind!=='card' || record.kind!=='task') return null
+    if (!record || card.kind!=='card') return null
     const view=floatingItems(readable(snapshot),[card.id])[0]
-    return view?.subtasks.some(row=>row.id===record.id) ? record : null
+    return [...view?.subtasks||[],...view?.dependencies||[]].some(row=>row.id===record.id) ? record : null
   }
   async function itemAction(event,action,value) {
     const lib=library
     const child=[...children.values()].find(child=>child.item && security.trustedSender(event,child.window.webContents,entry(true)))
     if (!current(lib) || !child) throw Error('Item window access denied.')
-    if (action==='close') {child.window.close(); return}
+    if (action==='close') {child.closeAccepted=true;child.window.close(); return}
     if (action==='pin') {
       if (typeof value!=='boolean') throw Error('Invalid pin setting.')
       await items.update(child.id,{pinned:value})
@@ -423,13 +489,25 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (!current(lib) || children.get(itemKey(child.id))!==child || !child.data) throw Error('This item window closed.')
       return child.data
     }
+    if (['readNote','readNoteTags','saveNote','completeTask','saveChecklist'].includes(action)) {
+      const expected=action==='completeTask'?'task':action==='saveChecklist'?'card':'note'
+      const guard=()=>{
+        if (!current(lib) || children.get(itemKey(child.id))!==child || child.window.isDestroyed()) throw Error('This item window closed.')
+        const record=availableRecord(getState(),child.recordId)
+        if (record?.kind!==expected || record.id!==value?.id) throw Error('This item is unavailable.')
+        return record.id
+      }
+      guard()
+      if (!itemOperation) throw Error('This item cannot be edited in this window.')
+      return itemOperation(action,value,guard)
+    }
     const snapshot=getState()
     const record=checkItemNavigation(child,value,snapshot)
     if (!record) throw Error('This item is unavailable.')
     pendingItem={child,recordId:record.id}
     showMain();getMain()?.webContents.send('nextspace:itemWindowNavigation')
   }
-  for (const act of ['read','pin','close','navigate']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
   tray = new Tray(icon)
   tray.setToolTip('NextGlance'); tray.on('click',showMain); trayMenu()
   app.on('before-quit',event=>{
@@ -447,7 +525,18 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
   const themeChanged=()=>{if(children.size)invalidate()}
   nativeTheme?.on('updated',themeChanged)
   app.on('will-quit',()=>{nativeTheme?.off('updated',themeChanged);stopProjection();tray.destroy()})
-  return {activate,observe,showMain,
+  return {activate,observe,showMain,noteTagsChanged(){if([...children.values()].some(child=>child.data?.view?.page==='notes'))scheduleNotes()},
+    async confirmItemIdentity(account,provisionalId,id) {
+      if (account!==owner || !items) throw Error('The active account changed.')
+      const session=items
+      await session.ready
+      if (account!==owner || items!==session) throw Error('The active account changed.')
+      const row=session.windows.find(row=>(row.recordId || row.id)===provisionalId)
+      if (!row) return
+      await session.update(row.id,{recordId:id})
+      const child=account===owner && children.get(itemKey(row.id))
+      if (child) {child.recordId=id;invalidateChild(child)}
+    },
     closeMain(event){if (!quitting){event.preventDefault();getMain().hide()}},
     cancelQuit(){quitting=quitReady=false;showMain()},
     sessionEnding,

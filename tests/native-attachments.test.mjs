@@ -384,7 +384,8 @@ test('Unavailable optional native metadata reports stale data without disabling 
     if(url.pathname.endsWith('/stacks'))return reply([{id:3,title:'Doing',cards:[{id:7,title:'Has note',attachmentCount:1}]}]);
     return reply('',503);
   });
-  client.primeFileMetadata([{...note,fileTags:[{id:'3',title:'Cached',assignable:true}]}]);
-  const notes=await client.readNotes();assert.equal(notes.metadataStale,true);assert.equal(notes.warning,undefined);assert.equal(notes.records[0].fileTags[0].title,'Cached');
+  client.primeFileMetadata([{...note,identity:client.identity('notes',137),fileTags:[{id:'3',title:'Cached',assignable:true}]}]);
+  const notes=await client.readNotes();assert.equal(notes.metadataStale,undefined);assert.equal(notes.records[0].fileTags[0].title,'Cached');
+  await assert.rejects(client.readNoteTags(notes.records[0]),{code:'NEXTCLOUD'});
   const deck=await client.readDeck();assert.equal(deck.metadataStale,true);assert.equal(deck.warning,undefined);assert.equal(deck.records[0].attachmentFileIds,undefined);assert.equal(deck.records[0].readonly,false);
 });

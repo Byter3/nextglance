@@ -52,7 +52,7 @@ final class NativeDurableEditRunner implements AutoCloseable {
         boolean mayHaveSent = NativeDurableEditPolicy.bool(row, "mayHaveSent");
         var policy = new NativeDurableEditPolicy(session.account(), entry, mayHaveSent);
         boolean checklist = policy.checklistCardKey()!=null;
-        int maxEffects = checklist ? 1540 : MAX_EFFECTS;
+        int maxEffects = checklist ? 1540 : "createNote".equals(entry.get("operation").getAsString()) ? 1024 : MAX_EFFECTS;
         if (runtime == null) {
             runtime = new NativeJavascriptRuntime(session.context(), this::remaining, MAX_PACKET);
             runtime.load(script(), this::remaining);
@@ -64,6 +64,10 @@ final class NativeDurableEditRunner implements AutoCloseable {
         start.addProperty("mayHaveSent", mayHaveSent);
         start.addProperty("authorizationMethod", direct ? "direct" : "files");
         String primary = NativeDurableEditPolicy.editId(entry);
+        if("createNote".equals(entry.get("operation").getAsString())){
+            String fileId=database.createdNote(accountKey,primary);
+            if(fileId!=null){ policy.restoreCreatedNote(fileId); start.addProperty("createdNote",fileId); }
+        }
         var targets = new LinkedHashMap<String, Target>();
         targets.put(primary, new Target(row, policy));
         if (checklist && direct) {
@@ -225,8 +229,10 @@ final class NativeDurableEditRunner implements AutoCloseable {
         }
         var reply = transport.request(request.url(), request.method(), request.headers(), request.body(),
                 request.limit(), Math.min(25_000, remaining()));
-        remaining();
         policy.received(request, reply);
+        String noteId=policy.noteReceipt(request);
+        if(noteId!=null)database.saveCreatedNote(accountKey,NativeDurableEditPolicy.editId(entry),drainer,noteId);
+        remaining();
         if (request.writes() && reply.status() >= 200 && reply.status() < 300) {
             try {
                 NativeSyncRuntime.mutated(session.context(), session.account().name(), request.url());

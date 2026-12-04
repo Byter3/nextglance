@@ -36,7 +36,7 @@ test('deleting through the host preserves linked work/graph and removes primary 
 });
 test('host accepts only IDs and never removes local data after failure or missing acknowledgement',async()=>{
   let commits=0, calls=0;
-  const context={record,collection:cache.collections[0],store:{updateCache:async()=>commits++},client:{deleteEvent:async()=>{calls++;return{}}}};
+  const context={record,collection:cache.collections[0],store:{removeConfirmedDavRecord:async()=>commits++},client:{deleteEvent:async()=>{calls++;return{}}}};
   const handler=createCalendarDeleteHandler({getContext:()=>context,state:()=>({})});
   for(const input of [null,[],{id:'event',href:'unsafe'},{id:''},{id:'event\0'}])await assert.rejects(handler(input));
   assert.equal(calls,0);await assert.rejects(handler({id:'event'}),/confirm/);assert.equal(commits,0);

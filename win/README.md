@@ -8,7 +8,11 @@ The client consumes `@nextspace/contracts`, `@nextspace/core`, `@nextspace/ui` a
 
 Closing the main window keeps NextGlance in the Windows notification area. Click its tray icon to bring the planner forward. Right-click for saved floating windows or **Quit NextGlance**.
 
-Open **Floating windows** from the planner’s navigation menu. Pick a Space and page, give the window a name and choose **Create window**. Drag its heading to move it, resize its edges or use the pin to toggle always-on-top. Selecting an item opens it in the main planner. Closing an overlay keeps its definition available from the menu and tray. Open overlays also return at the next launch with their saved bounds and pin setting.
+Open **Floating windows** from the navigation menu. Pick a Space and page, give the window a name, choose its sources and filters, then select **Create window**. Drag the heading to move it, resize its edges or use the pin for always-on-top. Closing a saved window keeps it available from the menu and tray. Windows left open reappear on launch with their saved bounds and pin setting.
+
+For a folder of notes, choose the **Notes** page and select the folder under Sources. Each preview opens an editable sticky. **Quick note** captures a native Nextcloud note with a category and optional Files tags. The single-note editor and collection follow the window’s theme and transparency setting.
+
+To keep one item on the desktop, open its inspector and choose **Pop out item**. Tasks show completion and due information, events show their booking, and Deck cards show their Board stack, labels and explicit subtasks. Item windows left open also return on launch. Closing a window keeps the underlying Nextcloud item.
 
 ## Adjust dates in Calendar
 
@@ -28,7 +32,7 @@ Install the workspace once with `pnpm install` at the repository root. The estab
 | `pnpm start` | Builds the frontend, then opens Electron. |
 | `pnpm package:win` | Builds the versioned portable EXE into `win/release` and updates `NextGlance-Latest.exe`. |
 | `pnpm package:win:dir` | Builds an unpacked app into `win/release/win-unpacked` for verification. |
-| `pnpm test` | Runs the workspace unit suite. |
+| `pnpm test` | Runs the root test files under `tests/`. Client-specific tests run separately. |
 | `pnpm typecheck` | Checks the workspace TypeScript/Vue sources. |
 
 `Start-Nextspace.cmd` at the root still runs `pnpm start`. The browser preview contains no native account data and does not sign in to Nextcloud; use the Electron application for connected work.
@@ -61,7 +65,9 @@ UI fixture tests need the development server running. The connected desktop test
 
 ## Profile and identity
 
-The visible application name is **NextGlance**. The host explicitly keeps `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences; `NEXTSPACE_DATA_DIR` still selects an isolated profile when supplied. The `local.nextspace.workspace` app ID remains unchanged. The current release target is **0.6.51/build 53**. The Windows executable's numeric file version is `0.6.51.53`. It includes the approved [project icon](../docs/BRANDING.md) in the executable, window, favicon and shared interface. Final packages follow `win/release/NextGlance-<version>-Windows.exe`. Close any running copy before opening a newer portable executable. Previous artifacts are retained. Do not reset the user's profile, delete encrypted credentials, move cloud metadata or introduce a different schema to accommodate display naming or source relocation.
+The host uses `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences. Set `NEXTSPACE_DATA_DIR` to a separate directory for fixture testing. The app ID is `local.nextspace.workspace`. These identities preserve existing profiles across portable updates.
+
+The local executable is `win/release/NextGlance-0.6.60-Windows.exe`, file version `0.6.60.62`. **Quit NextGlance** from the tray before replacing a running copy. For the package hash and tests of the portable and its floating windows, see the [release record](../docs/RELEASES.md) and [parity ledger](../specs/FEATURE_PARITY.md).
 
 In Settings & connection → Appearance, choose which weekdays receive weekend shading. Saturday and Sunday are selected initially; selecting no days is supported. The choice applies across this installation's pages and Spaces and stays local to this Windows profile.
 

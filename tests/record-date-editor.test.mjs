@@ -66,3 +66,12 @@ test('geometry clips context across the visible dates and omits out-of-range rec
   assert.equal(recordDateGeometry({...task,due:'2026-12-01'},'2026-11-01',14),null)
   assert.equal(recordDateGeometry(task,'2026-11-01',14),null)
 })
+test('Deck date dialog checks the range it opened when fresh data arrives before Save', () => {
+  const opened = {kind:'card',stackId:'3',start:null,due:null}
+  const draft = {start:'2026-03-05T10:00:00Z',end:'2026-03-05T11:00:00Z',allDay:false}
+  const current = {...opened,title:'Renamed',start:'',due:undefined}
+  assert.deepEqual(recordDatePayload(current,draft,opened), {start:'2026-03-05T10:00:00.000Z',due:'2026-03-05T11:00:00.000Z'})
+  for (const change of [{due:'2026-03-06T12:00:00Z'},{stackId:'4'},{readonly:true}]) {
+    assert.throws(() => recordDatePayload({...current,...change},draft,opened), /review its current schedule/)
+  }
+})

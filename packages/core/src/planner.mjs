@@ -5,7 +5,7 @@ import { organizationMembership, organizationSourcePool } from './organization-t
 import { normalizeCompletedDays, workCompletionVisible } from './history.mjs'
 import { subtaskRelations } from './subtasks.mjs'
 const SOURCES = ['tasks', 'calendar', 'deck', 'notes', 'collectives']
-const VIEWS = ['overview', 'calendar', 'timeline', 'board', 'list']
+const VIEWS = ['overview', 'calendar', 'timeline', 'board', 'list', 'notes']
 const ASSOCIATIONS = new Set(['for_event', 'scheduled_during', 'reference'])
 const action = record => record.kind === 'task' || record.kind === 'card'
 const list = value => Array.isArray(value) ? value : []
@@ -231,14 +231,14 @@ function baseScopeRecordIds(workspace, records, scopeId, membership) {
   return new Set(records.filter(record => ids.has(record.id)).map(record => record.id))
 }
 
-export function scopeRecordIds(workspace, records, scopeId, membership) {
+export function scopeRecordIds(workspace, records, scopeId, membership, relations) {
   const base = baseScopeRecordIds(workspace, records, scopeId,membership)
   if (scopeId === 'all') return base
   const result = new Set(base)
   const byId = new Map(records.map(record => [record.id, record]))
   // Contextual event/note associations expand a scope; dependencies do not pull
   // another person's tasks or the entire parent calendar into a project.
-  for (const relation of allRelations(workspace, records)) {
+  for (const relation of relations ?? allRelations(workspace, records)) {
     if (!ASSOCIATIONS.has(relation.type)) continue
     for (const [own, other] of [[relation.fromId, relation.toId], [relation.toId, relation.fromId]]) {
       if (!base.has(own)) continue
@@ -321,22 +321,51 @@ export function plannerAssignmentAndQueryMatch(record, settings, username, norma
   return assignmentMatches(record, settings, username) && matchesQuery(record, normalizedQuery)
 }
 
+// The overview displays the first three matches and the total for each section.
+export function agendaPreview(records, rankFor, breakTie = () => 0) {
+  const first = []
+  let count = 0
+  for (const record of records) {
+    const rank = rankFor(record)
+    if (rank === null) continue
+    count++
+    const before = first.findIndex(entry => rank < entry.rank || (rank === entry.rank && breakTie(record,entry.record) < 0))
+    if (before >= 0) {
+      first.splice(before,0,{rank,record})
+      if (first.length > 3) first.pop()
+    } else if (first.length < 3) {
+      first.push({rank,record})
+    }
+  }
+  return {records:first.map(entry => entry.record),count}
+}
+
+function uniquePlannerRecords(records) {
+  return [...new Map(list(records).map(record => [record.id, record])).values()]
+}
+
+/** Reusable while the source records, organization rules and relationships are unchanged. */
+export function plannerSelectionIndex(workspace, sourceRecords) {
+  const records = uniquePlannerRecords(sourceRecords)
+  return {records, membership:organizationMembership(workspace,records), relations:allRelations(workspace,records)}
+}
+
 /** The open-work badge needs the same selection, not a complete sorted model.
  * Context associations only add events/notes/pages, never another work item. */
-export function countPlannerActions(state, overrides = {}) {
+export function countPlannerActions(state, overrides = {}, index) {
   const settings = selectionSettings(state.workspace, overrides)
   const query = String(overrides.query || '').trim().toLocaleLowerCase()
-  const records = [...new Map(list(state.records).map(record => [record.id, record])).values()]
+  const records = index?.records ?? uniquePlannerRecords(state.records)
   const hidden = new Set(settings.hiddenCollectionIds)
-  const base = records.filter(record => !hidden.has(record.collectionId))
-  const ids = baseScopeRecordIds(state.workspace, base, settings.scopeId)
+  const base = hidden.size ? records.filter(record => !hidden.has(record.collectionId)) : records
+  const ids = settings.scopeId === 'all' ? null : baseScopeRecordIds(state.workspace, base, settings.scopeId,hidden.size ? undefined : index?.membership)
   const statusRecords = filterUnifiedStatuses(base,effectiveStatusMapping(state.workspace,settings.scopeId,state.collections),overrides.statusIds)
   let count = 0
-  for (const record of statusRecords) if (ids.has(record.id) && action(record) && !isClosed(record) && assignmentMatches(record, settings, state.connection?.username) && matchesQuery(record, query)) count++
+  for (const record of statusRecords) if ((!ids || ids.has(record.id)) && action(record) && !isClosed(record) && assignmentMatches(record, settings, state.connection?.username) && matchesQuery(record, query)) count++
   return count
 }
 
-export function selectPlanner(state, overrides = {}) {
+export function selectPlanner(state, overrides = {}, index) {
   const workspace = state.workspace
   const settings = selectionSettings(workspace, overrides)
   const now = overrides.now && validDate(overrides.now) ? new Date(overrides.now) : new Date()
@@ -348,21 +377,19 @@ export function selectPlanner(state, overrides = {}) {
   const today = localDay(now)
   const weekEnd = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 7)
   const query = String(overrides.query || '').trim().toLocaleLowerCase()
-  const records = [...new Map(list(state.records).map(record => [record.id, record])).values()]
+  const {records,membership,relations} = index ?? plannerSelectionIndex(workspace,state.records)
   const hidden = new Set(settings.hiddenCollectionIds)
-  const base = records.filter(record => !hidden.has(record.collectionId))
-  const membership = organizationMembership(workspace,records)
-  const scopeIds = scopeRecordIds(workspace, base, settings.scopeId,membership)
+  const base = hidden.size ? records.filter(record => !hidden.has(record.collectionId)) : records
   // Spaces are independent saved views, never visibility owners in My overview.
   // Keep accepting the old device field without letting stale exclusions hide work.
   // Hosts may narrow an already authorized selection without removing graph
   // members needed to resolve contextual scope, relations and status mapping.
-  const inScope = base.filter(record => scopeIds.has(record.id))
-  const relations = allRelations(workspace, records)
+  const scopeIds = settings.scopeId === 'all' ? null : scopeRecordIds(workspace, base, settings.scopeId,membership,base === records ? relations : undefined)
+  const inScope = scopeIds ? base.filter(record => scopeIds.has(record.id)) : base
   const openScope = filterCompletion(inScope)
   const selected = filterCompletion(filterUnifiedStatuses(inScope.filter(record => plannerAssignmentAndQueryMatch(record,settings,state.connection?.username,query)),effectiveStatusMapping(workspace,settings.scopeId,state.collections),overrides.statusIds))
-  const primaryIds = settings.scopeId === 'all' ? scopeIds : baseScopeRecordIds(workspace, base, settings.scopeId,membership)
-  const contextRecordIds = selected.filter(record => !primaryIds.has(record.id)).map(record => record.id)
+  const primaryIds = membership.scopes.get(settings.scopeId)
+  const contextRecordIds = scopeIds ? selected.filter(record => !primaryIds?.has(record.id)).map(record => record.id) : []
   const actions = selected.filter(action)
   // Parse each due date once per projection rather than in every sort
   // comparison and attention bucket. No cache outlives the current inputs.

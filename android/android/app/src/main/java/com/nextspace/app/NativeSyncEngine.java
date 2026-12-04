@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -54,9 +55,32 @@ final class NativeSyncEngine {
     private String deniedCollection;
     String deniedCollection(){return deniedCollection;}
     private final List<NativeSyncPolicy.Locator> changedBodies = new ArrayList<>();
+    private final Map<String,java.util.function.Supplier<java.util.stream.Stream<String>>> davMembers=new LinkedHashMap<>();
     String discoveryStamp() throws Exception {return NativeLoginFlow.digest(String.join("\n",discovery));}
+    private String deckStamp;
+    private final Map<String,String> deckResourceStamps=new HashMap<>();
+    String deckStamp(){return deckStamp;}
+    void verifyDeckBody(NativeSyncPolicy.Entry value)throws Exception{
+        if(deckStamp==null || value==null || !deckResourceStamp(value).equals(deckResourceStamps.get(value.href())))
+            throw NativeSyncPolicy.failure("CONFLICT","Deck data changed before its saved view was ready.");
+    }
     boolean reusedAll() {return reusedAll;}
     List<NativeSyncPolicy.Locator> changedBodies() {return canSelectBodies ? List.copyOf(changedBodies) : null;}
+    List<NativeSyncPolicy.Locator> missingDavBodies(Set<String> requested)throws Exception{
+        // A replay can ask for previously downloaded bodies after an interrupted
+        // projection. Only this run's verified discovery and membership may supply them.
+        Set<String> missing=new HashSet<>(requested);
+        Set<NativeSyncPolicy.Locator> selected=new LinkedHashSet<>(changedBodies);
+        for(var collection:davMembers.entrySet()){
+            check();
+            if(missing.isEmpty())break;
+            collection.getValue().get().forEach(href->{
+                if(missing.remove(href))selected.add(new NativeSyncPolicy.Locator("dav",collection.getKey(),href));
+            });
+        }
+        if(!missing.isEmpty())throw NativeSyncPolicy.failure("CONFLICT","The requested calendar resource is outside the verified listings.");
+        return List.copyOf(selected);
+    }
     NativeSyncEngine(String base, Network network, NativeResourceCache cache, NativeResourceCache.Guard guard, LongSupplier clock, Progress progress) {
         this(base,network,cache,guard,clock,progress,(url,reply)->{});
     }
@@ -72,7 +96,19 @@ final class NativeSyncEngine {
     void run(String kind) throws Exception {run(kind,null);}
     boolean run(String kind, ForegroundReceipt receipt) throws Exception {
         check();
-        if ("dav".equals(kind)) return dav(receipt);
+        if ("dav".equals(kind)) {
+            try { return dav(receipt); }
+            catch(NativeLoginFlow.Failure changed){
+                if(!"CONFLICT".equals(changed.code))throw changed;
+                // Re-read discovery and membership before certifying a changed resource.
+                // Reuse already verified body versions within the same deadline.
+                check();
+                changedBodies.clear();davMembers.clear();pendingListings.clear();pendingInventories.clear();discovery.clear();
+                completed=0;discoveryComplete=true;discovering=false;
+                progress.update("retry-changed-member",0,0);
+                return dav(receipt);
+            }
+        }
         if ("deck".equals(kind)) {deck();return false;}
         throw NativeSyncPolicy.failure("VALIDATION", "Unknown background source.");
     }
@@ -152,6 +188,7 @@ final class NativeSyncEngine {
             var prior=cache.verifiedInventory(collection);
             if(prior!=null && prior.properties().equals(properties)&&prior.tokenKind().equals(tokenKind)&&prior.token().equals(token)){
                 reusedCollections++;
+                davMembers.put(collection,()->prior.resources().stream().map(NativeResourceCache.ResourceProof::href));
                 completed+=prior.resources().size();progress.update("source-read",completed,completed);
                 listing(collection,()->inventoryXml(prior));continue;
             }
@@ -162,7 +199,7 @@ final class NativeSyncEngine {
             Delta delta;
             try { delta = direct && prior!=null && "sync-token".equals(tokenKind) && tokenKind.equals(prior.tokenKind()) ?
                     readDelta(collection,prior,token) : null;
-                if(delta==null){canSelectBodies=false;inventory=listResources(collection);}
+                if(delta==null)inventory=listResources(collection);
                 else inventory=delta.members;
             }
             catch (NativeLoginFlow.Failure error) {
@@ -170,6 +207,7 @@ final class NativeSyncEngine {
                 throw error;
             }
             List<DavResource> reads;
+            davMembers.put(collection,()->inventory.stream().map(item->item.locator.href()));
             int total = completed + inventory.size();
             Map<String, String> savedEtags = new HashMap<>();
             if(delta==null){
@@ -181,13 +219,12 @@ final class NativeSyncEngine {
             }else{
                 for(var removed:delta.removed){check();cache.remove(removed);}
                 reads=delta.changed;
-                for(var item:reads)changedBodies.add(item.locator);
                 completed+=inventory.size()-reads.size();
             }
             List<DavResource> needed=new ArrayList<>();
             for(var item:reads){
                 if(NativeSyncPolicy.strongEtag(item.etag)&&item.etag.equals(savedEtags.get(item.locator.href())))completed++;
-                else needed.add(item);
+                else {needed.add(item);changedBodies.add(item.locator);}
             }
             boolean batchSupported=direct;
             for(int offset=0;offset<needed.size();){
@@ -199,7 +236,9 @@ final class NativeSyncEngine {
                     if(batchSupported){offset=end;continue;}
                 }
                 var resource=needed.get(offset++);
-                var headers=NativeSyncPolicy.strongEtag(resource.etag)?Map.of("If-Match",List.of(resource.etag)):Map.<String,List<String>>of();
+                var headers=new HashMap<String,List<String>>();
+                headers.put("Accept-Encoding",List.of("identity"));
+                if(NativeSyncPolicy.strongEtag(resource.etag))headers.put("If-Match",List.of(resource.etag));
                 saveBody(resource,request(resource.locator.href(),"GET",headers,null,NativeSyncPolicy.DAV_BYTES));
             }
             var proof=cache.prepareInventory(collection,properties,tokenKind,token,inventory.stream().map(item->new NativeResourceCache.Metadata(item.locator.href(),item.etag)).toList());
@@ -225,6 +264,7 @@ final class NativeSyncEngine {
     }
     private void saveBody(DavResource resource,Reply reply)throws Exception {
         if(reply.status()==403){deniedCollection=resource.locator.collection();cache.remove(resource.locator);}
+        if(reply.status()==412)throw NativeSyncPolicy.failure("CONFLICT","A calendar resource changed during the check. Retry to read its current version.");
         success(reply);
         String etag=reply.headers().getOrDefault("etag","");
         if(NativeSyncPolicy.strongEtag(resource.etag)&&!etag.isEmpty()&&!etag.equals(resource.etag))throw NativeSyncPolicy.failure("CONFLICT","A calendar resource changed during the check. Retry to read its current version.");
@@ -335,6 +375,10 @@ final class NativeSyncEngine {
         for(Node node=element.getFirstChild();node!=null;node=node.getNextSibling()){if(node instanceof Element child)canonical(child,value);else if(node.getNodeValue()!=null&&!node.getNodeValue().isBlank())value.append(node.getNodeValue().length()).append(':').append(node.getNodeValue());}value.append('/');
     }
     private void deck() throws Exception {
+        deckStamp=null;
+        deckResourceStamps.clear();
+        changedBodies.clear();
+        canSelectBodies=false;
         progress.update("discovery", 0, 0);
         Reply boardsReply = request(base + "/index.php/apps/deck/api/v1.0/boards?details=true", "GET", Map.of(), null, NativeSyncPolicy.RESPONSE_BYTES); success(boardsReply);
         JsonElement parsed;
@@ -349,22 +393,146 @@ final class NativeSyncEngine {
             if (!collections.add(collection)) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned duplicate Deck boards.");
         }
         check(); cache.retain("deck", collections);
+        // Include board attributes, ordering, and the actual complete stack bodies.
+        // An ETag alone cannot establish what an earlier local projection contained.
+        List<String> contents=new ArrayList<>();
+        contents.add(NativeLoginFlow.digest(boardsReply.body()));
         for (String collection : collections.stream().sorted().toList()) {
             check(); progress.update("source-read", completed, collections.size());
             NativeSyncPolicy.Locator key = new NativeSyncPolicy.Locator("deck", collection, collection + "/stacks");
             NativeSyncPolicy.Entry existing = cache.get(key);
             Map<String, List<String>> headers = existing != null && !existing.etag().isEmpty() ? Map.of("If-None-Match", List.of(existing.etag())) : Map.of();
             Reply reply = request(key.href(), "GET", headers, null, NativeSyncPolicy.RESPONSE_BYTES);
-            if (reply.status() == 304 && existing != null && !existing.etag().isEmpty()) { completed++; continue; }
+            if (reply.status() == 304 && existing != null && !existing.etag().isEmpty()) {
+                String stamp=deckResourceStamp(existing);
+                contents.add(stamp);deckResourceStamps.put(key.href(),stamp);
+                changedBodies.add(key); completed++; continue;
+            }
             if (reply.status() == 403) cache.remove(key);
             success(reply);
             NativeSyncPolicy.Entry entry = new NativeSyncPolicy.Entry(1, "deck", collection, key.href(), reply.headers().getOrDefault("etag", ""), reply.body(), reply.body().getBytes(StandardCharsets.UTF_8).length);
             check();
-            if (NativeSyncPolicy.cacheEtag("deck", entry.etag())) cache.put(entry);
+            if (NativeSyncPolicy.cacheEtag("deck", entry.etag())) {
+                if (!entry.equals(existing)) cache.put(entry);
+                changedBodies.add(key);
+            }
             else { if (!NativeSyncPolicy.completeDeckStacks(JsonParser.parseString(reply.body()))) throw NativeSyncPolicy.failure("FORMAT", "Nextcloud returned invalid Deck stacks."); cache.remove(key); }
+            String stamp=deckResourceStamp(entry);
+            contents.add(stamp);
+            if (NativeSyncPolicy.cacheEtag("deck", entry.etag())) deckResourceStamps.put(key.href(),stamp);
             completed++;
         }
+        check();
+        canSelectBodies=true;
+        deckStamp=NativeLoginFlow.digest(String.join("\n",contents));
     }
+    private static String deckResourceStamp(NativeSyncPolicy.Entry value)throws Exception{
+        return NativeLoginFlow.digest(value.collection()+"\0"+value.etag()+"\0"+value.body());
+    }
+    private final Set<String> readableNotes=new HashSet<>();
+    private JsonArray membershipProofs=new JsonArray();
+    JsonArray noteMemberships(){return membershipProofs;}
+    void readNotes(Set<String> pins) throws Exception {
+        String endpoint=base+"/index.php/apps/notes/api/v1/notes";
+        String cursor="", first=endpoint+"?chunkSize=200&exclude=content";
+        Set<String> cursors=new HashSet<>(), matched=new HashSet<>();
+        do {
+            if(cursors.size()>=1000 || cursor.length()>2048 || !cursors.add(cursor))throw NativeSyncPolicy.failure("FORMAT","Invalid Notes continuation.");
+            String target=cursor.isEmpty()?first:first+"&chunkCursor="+java.net.URLEncoder.encode(cursor,"UTF-8");
+            Reply page=request(target,"GET",Map.of(),null,NativeSyncPolicy.RESPONSE_BYTES);
+            success(page);
+            JsonElement value=JsonParser.parseString(page.body());
+            if(!value.isJsonArray())throw NativeSyncPolicy.failure("FORMAT","Invalid Notes inventory.");
+            for(var item:value.getAsJsonArray()){
+                if(!item.isJsonObject())throw NativeSyncPolicy.failure("FORMAT","Invalid Notes inventory member.");
+                String id=NativeSyncPolicy.nativeId(item.getAsJsonObject().get("id"));
+                if(id==null)throw NativeSyncPolicy.failure("FORMAT","Invalid Notes inventory member.");
+                if(!readableNotes.add(id))throw NativeSyncPolicy.failure("FORMAT","Duplicate Notes inventory member.");
+                if(pins.contains(id))matched.add(id);
+            }
+            completed+=value.getAsJsonArray().size();
+            progress.update("source-read",completed,completed);
+            cursor=page.headers().getOrDefault("x-notes-chunk-cursor","");
+        }while(!cursor.isEmpty());
+        noteDetails(matched);
+    }
+
+    void noteDetails(Set<String> noteIds)throws Exception{
+        String endpoint=base+"/index.php/apps/notes/api/v1/notes";
+        for(String id:noteIds) {
+            if(!readableNotes.contains(id))continue;
+            Reply detail=request(endpoint+"/"+id,"GET",Map.of(),null,NativeSyncPolicy.RESPONSE_BYTES);
+            if(detail.status()==404 || detail.status()==403)throw NativeSyncPolicy.failure("CONFLICT","A visible note changed during the read.");
+            success(detail);
+        }
+    }
+
+    private List<DavRow> noteTagProperties(String endpoint,String properties)throws Exception{
+        String body="<d:propfind xmlns:d='DAV:'><d:prop>"+properties+"</d:prop></d:propfind>";
+        Reply reply=request(endpoint,"PROPFIND",Map.of("Depth",List.of("1"),"Content-Type",List.of("application/xml")),body,NativeSyncPolicy.RESPONSE_BYTES);
+        success(reply);
+        return parseDav(reply.body());
+    }
+
+    void readNoteMemberships(Set<String> filterNames,String username)throws Exception{
+        if(filterNames.isEmpty()||readableNotes.isEmpty()||!direct)return;
+        String dav=base+"/remote.php/dav/";
+        var filterIds=new LinkedHashMap<String,JsonObject>();
+        String tagProps="<oc:id xmlns:oc='http://owncloud.org/ns'/><oc:display-name xmlns:oc='http://owncloud.org/ns'/><oc:user-visible xmlns:oc='http://owncloud.org/ns'/><oc:user-assignable xmlns:oc='http://owncloud.org/ns'/><oc:can-assign xmlns:oc='http://owncloud.org/ns'/>";
+        var missing=new java.util.LinkedHashMap<String,String>();
+        for(String name:filterNames)missing.put(name.trim().toLowerCase(java.util.Locale.ROOT),name);
+        List<DavRow> catalog;
+        try {catalog=noteTagProperties(dav+"systemtags/",tagProps);}
+        catch(NativeLoginFlow.Failure failure){
+            if(!"PERMISSION".equals(failure.code))throw failure;
+            catalog=List.of(); // Files tag access can be revoked while Notes remains readable.
+        }
+        for(var row:catalog){
+            var id=row.props.get("id");var name=row.props.get("display-name");var visible=row.props.get("user-visible");
+            if(row.status>=300||id==null||name==null||!id.getTextContent().matches("[1-9][0-9]{0,15}")||
+                    visible!=null&&!Set.of("true","1").contains(visible.getTextContent())||!missing.containsKey(name.getTextContent().toLowerCase(java.util.Locale.ROOT)))continue;
+            missing.remove(name.getTextContent().toLowerCase(java.util.Locale.ROOT));
+            var proof=new JsonObject();proof.addProperty("id",id.getTextContent());proof.addProperty("title",name.getTextContent());
+            var assign=row.props.getOrDefault("can-assign",row.props.get("user-assignable"));
+            proof.addProperty("assignable",assign!=null && Set.of("true","1").contains(assign.getTextContent()));
+            proof.add("fileIds",new JsonArray());filterIds.put(id.getTextContent(),proof);
+        }
+        // A proof covers the complete membership. Without bulk REPORT support,
+        // keep the previous verified tags and continue loading visible excerpts.
+        membershipProofs=new JsonArray();
+        String files=dav+"files/"+java.net.URLEncoder.encode(username,"UTF-8").replace("+","%20")+"/";
+        for(var entry:filterIds.entrySet()){
+            Set<String> seen=new HashSet<>(), matches=new LinkedHashSet<>();
+            for(int offset=0;offset<100000;offset+=500){
+                String body=NativeRequestPolicy.noteTagReport(entry.getKey(),offset);
+                Reply result=request(files,"REPORT",Map.of("Content-Type",List.of("application/xml")),body,NativeSyncPolicy.RESPONSE_BYTES);
+                if(result.status()==405 || result.status()==501)break;
+                if(result.status()==403){membershipProofs.add(entry.getValue());break;}
+                success(result);
+                var rows=parseDav(result.body());
+                int previous=seen.size();
+                for(var row:rows){
+                    var file=row.props.get("fileid");
+                    if(row.status<300 && file!=null){
+                        String id=file.getTextContent();
+                        seen.add(id);
+                        if(readableNotes.contains(id))matches.add(id);
+                    }
+                }
+                if(rows.size()<500 || matches.size()==readableNotes.size()){
+                    matches.forEach(entry.getValue().getAsJsonArray("fileIds")::add);
+                    membershipProofs.add(entry.getValue());
+                    break;
+                }
+                if(previous==seen.size())break;
+            }
+        }
+        for(String title:missing.values()){
+            var missingTag=new JsonObject();missingTag.add("id",com.google.gson.JsonNull.INSTANCE);missingTag.addProperty("title",title);missingTag.add("fileIds",new JsonArray());
+            membershipProofs.add(missingTag);
+        }
+    }
+
     record DavResource(NativeSyncPolicy.Locator locator, String etag) {}
     record DavRow(String href, int status, Map<String, Element> props) {}
     private void requireCompleteInventory(List<DavRow> rows, String collection) throws Exception {
@@ -405,7 +573,7 @@ final class NativeSyncEngine {
                     List<Element> statuses = children(propstat, "status"); if (statuses.size() != 1) throw new IllegalArgumentException();
                     int code = status(statuses.get(0).getTextContent());
                     if (code == 200) {
-                        for (Element prop : children(propstat, "prop")) for (Node node = prop.getFirstChild(); node != null; node = node.getNextSibling()) if (node instanceof Element && List.of("DAV:", "urn:ietf:params:xml:ns:caldav", "http://calendarserver.org/ns/", "http://apple.com/ns/ical/").contains(node.getNamespaceURI())) props.put(node.getLocalName(), (Element) node);
+                        for (Element prop : children(propstat, "prop")) for (Node node = prop.getFirstChild(); node != null; node = node.getNextSibling()) if (node instanceof Element && (List.of("DAV:", "urn:ietf:params:xml:ns:caldav", "http://calendarserver.org/ns/", "http://apple.com/ns/ical/").contains(node.getNamespaceURI()) || "http://owncloud.org/ns".equals(node.getNamespaceURI()) && Set.of("id","display-name","fileid","user-visible","user-assignable","can-assign").contains(node.getLocalName()))) props.put(node.getLocalName(), (Element) node);
                     } else if (code != 404) status = code;
                 }
                 result.add(new DavRow(hrefs.get(0).getTextContent(), status, props));

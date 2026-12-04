@@ -57,7 +57,10 @@ function manualOrder(values, manualIds) {
   const rank = new Map(uniqueIds(manualIds).map((id, index) => [id, index]))
   return values.map((value, index) => ({value, index})).sort((a, b) => (rank.get(a.value.id) ?? Infinity) - (rank.get(b.value.id) ?? Infinity) || a.index - b.index).map(({value}) => value)
 }
-export function orderBoardRecords(records, manualIds = []) { return manualOrder([...records].sort(comparator(records)), manualIds) }
+export function orderBoardRecords(records, manualIds = []) {
+  const ordered=[...records].sort(comparator(records))
+  return manualIds?.length ? manualOrder(ordered,manualIds) : ordered
+}
 const work = record => record.kind === 'task' || record.kind === 'card'
 export function buildLinkIndex(relations = []) {
   const result = new Map()
@@ -81,6 +84,7 @@ export function boardColumnDropAllowed({mode, currentColumnId, columnId, canMove
   return mode === 'mapped' && Number.isInteger(statusTargetCount) && statusTargetCount > 0
 }
 export function orderTimelineRecords(records, relations = [], manualIds = []) {
+  if (records.length < 2) return records.slice()
   const compare = comparator(records), sorted = [...records].sort(compare), byId = new Map(sorted.map(record => [record.id, record]))
   const relevant = relations.filter(edge => ['depends_on', 'reference', 'related'].includes(edge.type) && work(byId.get(edge.fromId) || {}) && work(byId.get(edge.toId) || {}))
   const links = buildLinkIndex(relevant), seen = new Set(), result = []
@@ -155,8 +159,9 @@ export function reorderIds(savedIds, visibleIds, draggedId, targetId, placement 
   return result
 }
 export function boardTaskStacks(records, relations = []) {
-  const byId = new Map(records.map(record => [record.id, record])), cards = orderBoardRecords(records.filter(record => record.kind === 'card' && record.source === 'deck'))
   const links = new Map(), parentByTask = {}, byCard = {}
+  if (!relations.length) return {parentByTask, byCard}
+  const byId = new Map(records.map(record => [record.id, record]))
   const explicit = new Set()
   for (const edge of relations) if (edge.type === 'subtask_of') {
     explicit.add(edge.fromId)
@@ -178,7 +183,8 @@ export function boardTaskStacks(records, relations = []) {
     const existing = links.get(card.id).get(task.id)
     if (!existing || direction === 'incoming') links.get(card.id).set(task.id, {task, direction})
   }
-  for (const card of cards) for (const {task, direction} of links.get(card.id)?.values() || []) {
+  const cards = orderBoardRecords([...links.keys()].map(id => byId.get(id)))
+  for (const card of cards) for (const {task, direction} of links.get(card.id).values()) {
     if (own(parentByTask, task.id)) continue
     parentByTask[task.id] = card.id
     byCard[card.id] ||= {incoming: [], outgoing: []}; byCard[card.id][direction].push(task)

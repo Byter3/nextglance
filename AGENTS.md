@@ -43,7 +43,17 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 5. Require each client agent to report changed paths, exact verification commands/results, artifacts and outstanding ambiguities. Independently inspect the results before claiming completion.
 6. Update parity only for evidence actually obtained. Tests using fixtures, native compilation, emulator checks and physical-device checks are different evidence levels.
 
+For the 0.6.60 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence.
+
 ## Current owner decisions
+
+- RELEASE-60 packages the measured page performance improvements for Android, Windows and the installed Nextcloud app at 0.6.60/build62. Preserve the 0.6.59 packages for comparison and refresh the stable Windows portable. On 4 December 2026 the owner requested a GitHub source update with the changes since v0.6.56 and documentation for the next maintainer. The 0.6.60 packages are local.
+
+- RELEASE-59 packages Android, Windows and the installed Nextcloud client at 0.6.59/build61 for NOTES-01, DESKTOP-04, SYNC-37 and PERF-25. Preserve earlier packages and signing identities. The owner authorized a signed update and physical testing on the connected phone.
+
+- RELEASE-58 packages the Android foreground change check at 0.6.58/build60. Preserve the APK signing identity and earlier versioned builds.
+
+- RELEASE-57 packages EDIT-30 for Windows at 0.6.57/build59 after the focused checks. Preserve prior packages and refresh the stable Windows portable.
 
 - RELEASE-56 packages Windows, Android and the installed Nextcloud app at 0.6.56/build58 for EDIT-29 and VIEW-26. The owner requested a GitHub release containing the reviewed source, release notes since 0.6.42 and all three downloads. Retain the previous local packages and update the stable Windows portable.
 

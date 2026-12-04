@@ -1,6 +1,6 @@
 # Architecture
 
-NextGlance is a private multi-client monorepo. Windows, Android and the Nextcloud Web host reuse the Vue interface, portable planner rules and native Nextcloud protocol. Web implementation resumed under WEB-01; actual server acceptance remains separate from automated fixture checks.
+Windows, Android and the installed Nextcloud Web app share a Vue interface, portable planner rules and native Nextcloud protocol. Their hosts provide different storage, authorization and lifecycle guarantees.
 
 | Directory | Responsibility |
 | --- | --- |
@@ -21,7 +21,17 @@ Dependencies point from clients to shared packages. Core/contracts never import 
 
 Tasks and events stay in CalDAV; cards, stacks, labels and card dependencies stay in Deck; Notes content and file tags/attachments use their native services. Custom organization and cross-app relationships use workspace schema **2**, folder protocol **1**, under `/Workspace/Nextspace/`. Native bodies and credentials are excluded from those planner files. Windows/Android caches provide account-specific acceleration and offline data. Web has memory acceleration for an open page only, without persistent private browser data or an offline write queue.
 
-Android restores a small saved-view checkpoint before complete private stores and authorization. Native requests/projection run through its data worker, with ETag/token reuse, bounded resource transfer, cancellation and durable acknowledged-edit protection. Fresh permission discovery can enable implemented operations while a bulk refresh continues; it does not claim that source data is fresh. Files SSO has different transport capabilities from direct browser-authorized transport, so the protocol selects a validated fallback. Physical startup, thermal behavior and real-server throughput still require device evidence.
+Android restores a saved view from its local index and checks for changes when the app returns to the foreground. Native reads use collection revisions, bounded transfers and a fallback for the Nextcloud Files connection. Queued local edits are included when composing the saved view. The Calendar can read adjacent saved date ranges as the user swipes during startup. The physical phone runs cover cold swipes, manual refreshes, background work and a live task create/delete. Rapid continuous swiping into older history could still outrun the saved read. Device results and fixture results are recorded separately in the [performance report](NOTES-AND-PERFORMANCE-PLAN.md).
+
+## Code paths for the 0.6.60 handoff
+
+| Investigating | Start here |
+| --- | --- |
+| An empty Calendar range after cold open | The [shared saved-range coordinator](../packages/ui/src/saved-calendar-reads.mjs) schedules reads. The [Android index adapter](../android/src/indexed-source-view.mjs) and [native SQLite store](../android/android/app/src/main/java/com/nextspace/app/NativeSourceViewStore.java) load the saved rows. |
+| A slow page switch or long Board column | The shared [Board](../packages/ui/src/PlannerBoard.vue) renders the visible slice of each column. Compare phone, Windows and Web results in the [performance report](NOTES-AND-PERFORMANCE-PLAN.md). |
+| Notes reads or a missing folder or tag | The [Notes page model](../packages/core/src/notes-view.mjs) projects folders and filters. The [Notes content cache](../packages/nextcloud/src/note-content-cache.mjs) reuses verified text. Native Notes owns the note and category, and Files owns its tags. |
+| A Windows floating window updating unexpectedly | The [floating host](../win/electron/floating-host.mjs) publishes window content. [Change selection](../win/electron/floating-changes.mjs) identifies affected windows. [Quick note capture](../win/electron/note-capture.cjs) tracks the native create and tag steps. |
+| Web session expiry or write latency | The [session controller](../web/src/session-controller.mjs) handles current-account requests and updates in-memory state. The [Web guide](../web/README.md) lists its fast checks and current operation limits. |
 
 ## Web plan review
 
@@ -31,6 +41,6 @@ The shared `sessionHost` presentation option suppresses standalone login/theme c
 
 Targets are Server 34.x (PHP 8.2–8.5) and 35.x (PHP 8.3–8.5), verified against their official version guards. Actual installation, middleware authentication/CSRF, native edits and source-download acceptance are pending on both majors. Optional applications and unsupported writes remain capability-gated. Atomic create-and-link booking stays disabled until a durable server recovery path exists; normal event creation and subsequent linking remain separate supported operations.
 
-The [manual deployment guide](../web/DEPLOYMENT.md) covers local packaging, installation, updates and rollback. It does not authorize deployment. Signing, a genuine public support/repository URL and App Store publication remain future milestones.
+The [manual deployment guide](../web/DEPLOYMENT.md) covers local packaging, installation, updates and rollback. GitHub hosts the source and the 0.6.56 release downloads. The 0.6.60 packages are local. App Store signing and submission remain future milestones.
 
-The owner selected AGPL-3.0-or-later for project-owned code. See [LICENSE](../LICENSE) and [NOTICE](../NOTICE.md). The source/server app are intended to be free; store clients may be paid. Dependency licenses still apply, including Nextcloud Android SingleSignOn 1.3.4 (GPL-3.0-or-later) and ical.js 2.2.1 (MPL-2.0). A complete bundled-license inventory is still a public-distribution gate. The manual Web package contains matching source before a public repository exists.
+Project-owned code is licensed under AGPL-3.0-or-later. The manual Web package includes matching source. The source and server app are intended to be free, and store clients may be paid. Dependencies retain their own licenses. [Project license](../LICENSE) · [Third-party notices](../NOTICE.md)

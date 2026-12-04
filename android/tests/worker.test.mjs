@@ -44,12 +44,47 @@ test('RPC closes every pending request and rejects arbitrary methods and file pa
   assert.throws(()=>checkedCall({version:1,type:'call',session:'abcdef0123456789',id:1,method:'constructor',args:[]},'abcdef0123456789',COMMANDS),{code:'SECURITY'})
   assert.throws(()=>checkedFileEffect('files.read',['../credentials.json']),{code:'SECURITY'});assert.throws(()=>checkedFileEffect('files.keys',[]),{code:'SECURITY'});checkedFileEffect('files.read',[`cache/${'a'.repeat(64)}.0.json`])
 })
+
+test('one append or removal on 10,000 rows sends just the changed IDs and full order only for reordering',()=>{
+  const pub=createPublisher(),mirror=createPublicState(),state={...createEmptyState(),records:Array.from({length:10000},(_,i)=>({id:String(i),title:'Fixture'}))}
+  mirror.apply(pub.encode(state))
+  const added={...state,records:[...state.records,{id:'pending',title:'New task'}]}
+  const create=pub.encode(added)
+  assert.deepEqual(create.records,{upserts:[added.records.at(-1)],removed:[],appended:['pending']})
+  mirror.apply(create)
+  const removed={...added,records:added.records.filter(row=>row.id!=='437')}
+  const deletion=pub.encode(removed)
+  assert.deepEqual(deletion.records,{upserts:[],removed:['437']})
+  mirror.apply(deletion)
+  assert.deepEqual(mirror.peek().records,removed.records)
+  const moved={...removed,records:[removed.records.at(-1),...removed.records.slice(0,-1)]}
+  const reorder=pub.encode(moved)
+  assert.deepEqual(reorder.records.order,moved.records.map(row=>row.id))
+  mirror.apply(reorder);assert.deepEqual(mirror.peek().records,moved.records)
+  const bad={...pub.encode(moved),records:{upserts:[{id:'unknown'}],removed:[],appended:['pending']}}
+  assert.throws(()=>mirror.apply(bad),{code:'FORMAT'})
+})
 test('actual Worker publishes launch state before blocked hydration/auth and keeps private locators out',async t=>{
   const f=fixture({holdPrivate:true,holdAuth:true});t.after(()=>{f.releasePrivate.resolve();f.releaseAuth.resolve();f.api.dispose()})
   const state=await f.api.getState();assert.equal(state.records.length,3);assert.equal(state.deviceSync.restoring,true);assert.deepEqual(state.nativeOperations,[]);assert.equal(f.counts().authCalls,0);assert.ok(!JSON.stringify(state).includes('private-only'))
   state.records[0].title='caller change';assert.equal((await f.api.getState()).records[0].title,'Fixture note 0')
   await f.privateEntered.promise;const restored=deferred();f.api.subscribe(value=>{if(!value.deviceSync.restoring)restored.resolve(value)})
   f.releasePrivate.resolve();const next=await restored.promise;assert.equal(next.records.length,3);assert.ok(!JSON.stringify(next).includes('private-only'));assert.equal(f.counts().authCalls,0)
+})
+test('an unchanged Calendar swipe returns a plain acknowledgement across the actual worker while offline',async t=>{
+  const f=fixture({holdPrivate:true})
+  t.after(()=>{f.releasePrivate.resolve();f.api.dispose()})
+  await f.api.getState();await f.privateEntered.promise
+  const window={from:Date.UTC(2026,10,1),to:Date.UTC(2026,10,8)}
+  const messages=[]
+  f.workers[0].on('message',message=>messages.push(message))
+  assert.equal(await f.api.readCalendarWindow({...window,changesOnly:true}),null)
+  assert.ok(messages.some(message=>message.type==='result'&&message.value===null))
+  // Restore notifications can arrive independently. A generated snapshot would
+  // return its worker sequence instead of this plain null RPC result.
+  messages.length=0
+  assert.equal((await f.api.readCalendarWindow(window)).records.length,3)
+  assert.ok(messages.some(message=>message.type==='state'))
 })
 test('actual Worker restores a large private archive while presentation heartbeat continues',async t=>{
   const f=fixture({count:7000,holdPrivate:true});t.after(()=>{f.releasePrivate.resolve();f.api.dispose()});await f.api.getState();await f.privateEntered.promise

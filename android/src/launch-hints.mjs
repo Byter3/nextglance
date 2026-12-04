@@ -1,3 +1,4 @@
+import {parseScopePreferences,scopePreferenceStorageKey} from '@nextspace/core/scope-preferences.mjs'
 import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
 
 const KEY = 'nextspace-android-launch-appearance-v2'
@@ -17,6 +18,15 @@ export function createLaunchHints(storage) {
   }
   return {
     snapshot: () => readValue(),
+    navigation: (account, scopeId) => {
+      try {
+        const key=scopePreferenceStorageKey(account)
+        if (!key || typeof scopeId!=='string') return null
+        const local=parseScopePreferences(storage?.getItem(key+':android-local-first'))
+        const scope=Object.hasOwn(local.scopes,scopeId)?local.scopes[scopeId]:null
+        return scope?{view:scope.view,calendarMode:scope.calendarMode}:null
+      } catch {return null}
+    },
     initial: () => readValue()?.theme,
     read: key => {const value = readValue(); return value?.accountKey === key ? value.theme : undefined},
     save: (accountKey, theme) => {

@@ -26,8 +26,11 @@ export function listDateValue(record) {
 /** The date reader supplies the viewer's time zone and localized day labels. */
 export function listDueGroups(records, date) {
   const groups = new Map()
+  const days = new Map()
   for (const record of records) {
-    const day = date.day(listDateValue(record))
+    const value = listDateValue(record)
+    if (!days.has(value)) days.set(value,date.day(value))
+    const day = days.get(value)
     const id = !day ? 'undated' : day < date.today ? 'overdue' : day
     let group = groups.get(id)
     if (!group) {

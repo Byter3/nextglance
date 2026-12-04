@@ -6,6 +6,13 @@ contextBridge.exposeInMainWorld('floatingView',Object.freeze({
   setPinned:value=>ipcRenderer.invoke('nextspace:float:pin',value),
   close:()=>ipcRenderer.invoke('nextspace:float:close'),
   openInPlanner:id=>ipcRenderer.invoke('nextspace:float:navigate',id),
+  openSticky:id=>ipcRenderer.invoke('nextspace:float:sticky',id),
+  previewNotes:(ids,generation)=>ipcRenderer.invoke('nextspace:float:previews',{ids,generation}),
+  subscribeFreshness:listener=>{
+    const update=(_event,stamps)=>listener(stamps)
+    ipcRenderer.on('nextspace:floatFreshness',update)
+    return ()=>ipcRenderer.removeListener('nextspace:floatFreshness',update)
+  },
   openDate:date=>ipcRenderer.invoke('nextspace:float:date',date),
   create:kind=>ipcRenderer.invoke('nextspace:float:create',kind),
   configure:()=>ipcRenderer.invoke('nextspace:float:configure'),

@@ -54,6 +54,7 @@ final class NativeWidgetIndex {
             query.addProperty("from", -8640000000000000L);
             query.addProperty("to", 8640000000000000L);
             query.addProperty("includeWork", true);
+            query.addProperty("includeNotes", true);
             query.addProperty("after", after);
             JsonObject page = store.execute("rows", query);
             JsonArray rows = page.getAsJsonArray("records");

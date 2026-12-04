@@ -8,7 +8,7 @@ const omitUndefined = value => Array.isArray(value) ? value.map(omitUndefined) :
 const fail = () => { throw problem('The saved launch view is invalid. The durable planner files are preserved.', 'CACHE_FORMAT') }
 
 export function launchRecord({remote, identity, description, content, body, ...record}) {
-  return omitUndefined({...record, ...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})
+  return omitUndefined({...record, ...(record.source === 'notes' && typeof body === 'string' ? {noteExcerpt:body.slice(0,320)} : {}), ...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})
 }
 
 /** Disposable public presentation only. Never restore authorization or write bases. */

@@ -1,3 +1,4 @@
+import {hydrateWidgetNotes} from '@nextspace/nextcloud-client/widget-notes.mjs'
 import {applyReadDenials,readDenialsForStatuses} from './read-denials.mjs'
 import {createSourceArchiveWriter} from './segmented-source-archive.mjs'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
@@ -18,7 +19,7 @@ import {normalizeSyncSettings, validateSyncSettings, dueSyncSources} from '@next
 import {calendarPreferences,calendarHistoryEvidence,checkedCalendarHistoryDays} from './calendar-history.mjs'
 import {restoreSourceStatuses} from '@nextspace/core/cached-sources.mjs'
 import {checkedLaunchCheckpoint, launchCheckpoint} from './launch-cache.mjs'
-import {createIndexedSourceView, initialSourceViewRange, sourceDenied} from './indexed-source-view.mjs'
+import {createIndexedSourceView, initialSourceViewRange, sourceDenied, uncoveredDates} from './indexed-source-view.mjs'
 import {createPerformanceDiagnostics, DIAGNOSTIC_ENUMS} from '@nextspace/core/performance-diagnostics.mjs'
 import {eventEditOperation,eventDeleteOperation,eventRespondOperation,taskDeleteOperation} from '@nextspace/core/native-operations.mjs'
 import {adoptCalendarSeriesEdit} from '@nextspace/core/event-details.mjs'
@@ -64,6 +65,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   const archiveWriter = indexedView && cache.segmentedWrites ? createSourceArchiveWriter(native.sourceView.bind(native)) : undefined
   let indexedLaunchActive = false, publicLaunchOnly = false, rebaseIndexedRows, rebaseCalendarScope, savedTaskDestinations = new Set()
   const indexedCalendarCoverage = new Map()
+  const savedCalendarSlices = []
+  const savedCalendarReads = new Set()
+  let calendarRunway
+  let panRead, nextPanRead, lastPan
   const indexedWorkScopes = new Set()
   let loadIndexedArchive
   let indexedCalendarReadsBlocked = false
@@ -72,12 +77,13 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   let lastReconciliation
   let authorizationPending, plannerPass, hydrationPending, metadataRestorePending, settingsPending, resumePending, pendingEntry = false, appActive = true, authorized = false, lastForegroundEntry = -Infinity
   let deferredEntry = false, pendingOnline = false, lastCleanPlannerSync = -Infinity, checklistPublication = 0
-  let backgroundReadPending = false, backgroundPlannerPending = false, plannerAdoption
+  let backgroundReadPending = false, backgroundPlannerPending = false, plannerAdoption, lastBackgroundConfiguration = -Infinity
   let sourceAccessGeneration = 0
   const scopedReads = new Map(), scopedPublications = new Map(), fullPublications = new Map()
   let scopedReadGeneration = 0, loadedCalendarWindow
   let lastAttempts = {}, requestedSources = new Set(), activePass, resumePass, davContinuation
   let manualRequest, manualRestore
+  const foregroundVerifiedSources = new Set()
   const activeManualRequest = () => state.connection.authorizationMethod === 'direct' && manualRequest?.account === account && manualRequest?.epoch === generation &&
     manualRequest?.history === state.calendarHistoryDays ? manualRequest : undefined
   const persistManual = (request, completed) => {
@@ -112,6 +118,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   const stamp = () => new Date(now()).toISOString()
   const recentlyChecked = timestamp => {const age = now() - timestamp; return age >= 0 && age < 30_000}
   const syncState = () => state.deviceSync ||= {settings: normalizeSyncSettings(), restoring: false, background: {supported: false, scheduled: false}}
+  const visibleSyncState = () => {
+    const sync = syncState()
+    return !sync.activity && resumePass?.activity ? {...sync,activity:resumePass.activity} : sync
+  }
   // Stop read continuation without invalidating an in-flight native mutation.
   // Account changes still pass through the existing operation barrier.
   const cancelPlanner = () => { plannerPass?.cancel(); metadata?.cancelSync?.(); if (syncState().plannerSyncing) syncState().plannerSyncing = false }
@@ -125,6 +135,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (enteringBackground) stopDavTimer()
     else clearDavContinuation()
     activePass?.cancel(code, enteringBackground); resumePass?.cancel(); delete syncState().activity
+    if (resumePass) delete resumePass.activity
   }
   const noteFullPublication = sources => {
     for (const source of sources) fullPublications.set(source, (fullPublications.get(source) || 0) + 1)
@@ -157,6 +168,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     authorized = true
     deferredEntry = false; pendingOnline = false
     delete syncState().foregroundError
+    delete syncState().waitingForWifi
     lastCleanPlannerSync = -Infinity
     lastForegroundEntry = appActive ? now() : -Infinity
     // Native selection cancels the old jobs. Restore the hydrated policy even
@@ -230,12 +242,45 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     const durableView=durable.project(state,generalDurableAdmission(),earlyTaskAdmission()?taskCaptureDestination:undefined,indexedEditAdmission())
     const writeSources = !restoring && writableSession() ? [...nativeWriteSources] : calendarOnly ? ['calendar'] : []
     const operations = writableSession() && capabilities.nativeEdits === 'notes-dates-scheduling' ? restoring ? calendarOnly ? ['createEvent'] : [] : [...NATIVE_OPERATIONS] : []
-    return projectSnapshot({...state,...durableView,statuses,storage,nativeWriteSources:writeSources,nativeOperations:operations,pendingSchedules:(scheduler?.pending()||[]).map(pending=>({...pending,recordId:resolveId(pending.recordId)}))})
+    return projectSnapshot({...state,...durableView,statuses,storage,deviceSync:visibleSyncState(),nativeWriteSources:writeSources,nativeOperations:operations,pendingSchedules:(scheduler?.pending()||[]).map(pending=>({...pending,recordId:resolveId(pending.recordId)}))})
   }
+  let widgetNoteMembership
   const widgetPublisher=widgets?createWidgetPublisher({host:widgets,now,timeZone,locale,timers,current:()=>{
     if(disposed||!account||indexedLaunchActive||syncState().restoring||acknowledgedEdits?.invalid||state.storage.errorCode==='CACHE_UNREADABLE')return null
     const active=account,epoch=generation,records=state.records,collections=state.collections,statuses=state.statuses,workspace=state.workspace,revision=state.revision,sequence=acknowledgedSequence,fingerprint=sourceArchiveFingerprint
-    return {state,accountKey:cacheKey(active),sourceRevision:fingerprint,acknowledgedEditWatermark:sequence,isCurrent:()=>!disposed&&account===active&&generation===epoch&&state.records===records&&state.collections===collections&&state.statuses===statuses&&state.workspace===workspace&&state.revision===revision&&acknowledgedSequence===sequence&&sourceArchiveFingerprint===fingerprint}
+    const projected=durable.project(state,generalDurableAdmission(),earlyTaskAdmission()?taskCaptureDestination:undefined,indexedEditAdmission())
+    const isCurrent=()=>!disposed&&account===active&&generation===epoch&&state.records===records&&state.collections===collections&&state.statuses===statuses&&state.workspace===workspace&&state.revision===revision&&acknowledgedSequence===sequence&&sourceArchiveFingerprint===fingerprint&&durable.project(state,generalDurableAdmission(),earlyTaskAdmission()?taskCaptureDestination:undefined,indexedEditAdmission()).records===projected.records
+    const accountKey=cacheKey(active)
+    const enrichNotes=async(permitted,configs,options)=>{
+      if(!nativeWriteSources.has('notes') || !appActive || !writableSession() || !isCurrent())return
+      const network=await networkStatus()
+      if(!network.connected || syncState().settings.wifiOnly && network.connectionType!=='wifi' || !isCurrent())return
+      const checkActive=()=>{if(!isCurrent()||!appActive)throw problem('Notes scope changed.','CANCELLED')}
+      const tagNames=[...new Set(configs.flatMap(config=>config.tagNames??[]))].sort()
+      const key=JSON.stringify([accountKey,epoch,statuses.find(status=>status.source==='notes')?.lastSyncedAt,tagNames])
+      const {patches,tagMembership}=await hydrateWidgetNotes({client,state:permitted,records,configs,options,checkActive,
+        ...(widgetNoteMembership?.key===key?{tagMembership:widgetNoteMembership.membership}:{})})
+      checkActive()
+      widgetNoteMembership={key,membership:tagMembership}
+      if(!patches.length)return
+      const byId=new Map(patches.map(patch=>[patch.id,patch]))
+      const changed=[]
+      const next=records.map(record=>{
+        const patch=byId.get(record.id)
+        if(!patch || record.source!=='notes' || record.etag!==patch.etag || String(record.fileId)!==String(patch.fileId))return record
+        const update={...record,...patch}
+        if(JSON.stringify(record)===JSON.stringify(update))return record
+        changed.push(update)
+        return update
+      })
+      if(!changed.length)return
+      state={...state,records:next}
+      lastReconciliation=undefined
+      if(indexedView)void disk(()=>indexedView.patch(active,changed,{presentation:true,isCurrent:()=>account===active&&epoch===generation&&state.records===next})).catch(()=>{})
+      widgetPublisher.schedule()
+      emit()
+    }
+    return {state:{...state,records:projected.records},accountKey,sourceRevision:fingerprint,acknowledgedEditWatermark:sequence,isCurrent,enrichNotes}
   }}):undefined
   const emit = () => { if (!disposed) for (const listener of listeners) { try { listener(snapshot()) } catch { /* A view listener cannot fail persistence. */ } } }
   const currentAppearance = (active, epoch) => active && !disposed && account === active && epoch === generation
@@ -286,13 +331,13 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     call:isNative&&typeof native.durableSync==='function'?args=>native.durableSync(args):undefined,
     context:()=>({active:account,epoch:generation,visible:appActive&&!disposed}),
     current:({active,epoch})=>!disposed&&account===active&&generation===epoch,
-    adopt:adoptDurableReceipt,changed:emit,reconcilePlanner:()=>{
+    adopt:adoptDurableReceipt,changed:()=>{emit();widgetPublisher?.schedule()},reconcilePlanner:()=>{
       ++checklistPublication
       lastCleanPlannerSync = -Infinity
       scheduleCloudSync()
     },timers,now,makeId:()=>globalThis.crypto.randomUUID(),
   })
-  const emitSync = () => { if (!disposed) for (const listener of syncListeners) { try { listener(clone(syncState())) } catch { /* A progress listener cannot fail a source read. */ } } }
+  const emitSync = () => { if (!disposed) for (const listener of syncListeners) { try { listener(clone(visibleSyncState())) } catch { /* A progress listener cannot fail a source read. */ } } }
   const clearCloudTimer = () => { if (cloudTimer !== undefined) timers.clearTimeout(cloudTimer); cloudTimer = undefined }
   const requireReconnection = (context, message = 'Nextcloud authorization is unavailable. Sign in again to reconnect; your saved data is preserved.') => {
     if (context.epoch !== generation || account !== context.active) return false
@@ -415,7 +460,8 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     acknowledgedReady = false; sourceCacheReady = false; nativeRecoveryIssue = undefined; retryNativeRecovery = undefined
     rebaseCalendarRecord = undefined; retrySavedSources = undefined; deferredSourceTransfer = undefined
     indexedLaunchActive = false; publicLaunchOnly = false; rebaseIndexedRows = undefined; rebaseCalendarScope = undefined; savedTaskDestinations = new Set()
-    indexedCalendarCoverage.clear(); indexedWorkScopes.clear(); indexedCalendarReadsBlocked = false; loadIndexedArchive=undefined
+    indexedCalendarCoverage.clear(); savedCalendarSlices.length=0; indexedWorkScopes.clear(); indexedCalendarReadsBlocked = false; loadIndexedArchive=undefined
+    calendarRunway=undefined; nextPanRead=undefined; lastPan=undefined
     indexedView?.reset(); backgroundReadPending = false
     acknowledgedEdits = active ? createSourceEdits({cache,key:sourceEditsKey(active),accountKey:cacheKey(active),serverUrl:active.serverUrl}) : undefined
     launchPending = undefined; timers.clearTimeout(launchTimer); launchTimer = undefined
@@ -428,6 +474,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     backgroundPlannerPending = false
     scheduler = null
     durable.reset()
+    widgetNoteMembership=undefined
     sourceEdits = new Map()
     noteTagEdits = new Map()
     collectionLabelEdits = new Map()
@@ -435,16 +482,19 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     scopedReads.clear(); scopedPublications.clear(); fullPublications.clear(); loadedCalendarWindow = undefined
     nativeWriteSources.clear(); restoredAccessSources.clear()
     authorized = false; lastAttempts = {}; requestedSources.clear(); lastForegroundEntry = -Infinity; lastCleanPlannerSync = -Infinity
+    foregroundVerifiedSources.clear()
+    lastBackgroundConfiguration = -Infinity
     deferredEntry = false; pendingOnline = false; pendingEntry = false
     syncState().restoring = Boolean(account)
     if (!account) return
     state.mode = 'live'
     state.connection = withAuthorizationMethod({connected: false, serverUrl: active.serverUrl, username: active.username}, authorizationMethod)
     state.theme = launchHints?.read?.(cacheKey(active))
+    const queued=launch?durable.prefetch(active):undefined
     if (launch) try {
       const checkpointStarted = performanceNow()
       const indexed = await (indexedView
-        ? boundedLocal(indexedView.read(active,initialSourceViewRange(now()),{isCurrent:()=>epoch===generation&&account===active}), 'Reading the saved view timed out.').catch(()=>null)
+        ? boundedLocal(indexedView.read(active,initialSourceViewRange(now()),{firstPaint:true,navigation:launchHints?.navigation,pendingQueue:queued,isCurrent:()=>epoch===generation&&account===active}), 'Reading the saved view timed out.').catch(()=>null)
         : null)
       if (epoch !== generation) return
       if (indexed) {
@@ -454,7 +504,13 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         savedTaskDestinations = new Set(state.collections.filter(collection=>collection.source==='tasks'&&verifiedTasks.has(collection.id)&&!sourceDenied(state.statuses,'tasks',collection.id)).map(collection=>collection.id))
         indexedLaunchActive = true
         completedCalendarHistory = indexed.calendarHistoryDays
-        indexedWorkScopes.add(JSON.stringify([state.workspace.planner.scopeId,state.workspace.planner.view,state.revision]))
+        if(!indexed.partialWork)indexedWorkScopes.add(JSON.stringify([indexed.selectedScope,indexed.selectedView,state.revision]))
+        if(indexed.selectedView==='calendar' && indexed.partialWork) {
+          const density=state.records.length / Math.max(1,(indexed.window.to-indexed.window.from)/86_400_000)
+          if(density<=16)calendarRunway={active,epoch,scopeId:indexed.selectedScope,window:indexed.window,
+            days:Math.min(28,Math.max(3,Math.floor(70/Math.max(1,density))))}
+          rememberCalendarSlice(indexed,JSON.stringify([JSON.stringify([indexed.selectedScope,'calendar',state.revision]),null,sourceAccessGeneration,sourceRestoreRevision,acknowledgedSequence]),indexed.window,state.records)
+        }
         diagnostics.record({kind:'restore',stage:'first-checkpoint',durationMs:performanceNow()-checkpointStarted,count:state.records.length,success:true})
       } else {
         const saved = await cache.load(launchKey(active), value => checkedLaunchCheckpoint(value, cacheKey(active)))
@@ -470,7 +526,13 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (epoch !== generation) return
     if (Array.isArray(readDenials) && readDenials.some(denial => denial?.code === 'AUTH')) acceptAppearance(undefined, active, epoch)
     else void restoreAppearance(active, epoch)
-    durable.schedule(0)
+    if(queued) {
+      const savedQueue=await boundedLocal(queued,'Reading saved edits timed out.').catch(()=>undefined)
+      if(epoch!==generation||account!==active)return
+      if(readDenials?.length)state=applyReadDenials(state,readDenials,active.serverUrl)
+      if(savedQueue)void durable.refresh(savedQueue).catch(()=>{})
+      else durable.schedule(0)
+    }else durable.schedule(0)
     updateTransport(capabilities)
     const requireActive = () => { if (account !== active) throw problem('The selected Nextcloud account changed.', 'CANCELLED') }
     scheduler = createSchedulingJournal({cache, key: schedulingKey(active), context: {
@@ -761,6 +823,18 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     // A missing disposable checkpoint exposes the themed shell, never an I/O barrier.
     if (waitForRestore) await hydrationPending
   }
+  function reconciledAliases(records, remap) {
+    const aliases = Object.fromEntries(remap)
+    const pending = Object.entries(state.recordIdAliases || {}).filter(([id]) => id.startsWith('pending:'))
+    if (pending.length) {
+      const currentIds = new Set(records.map(record => record.id))
+      for (const [id, previous] of pending) {
+        const target = remap.get(previous) ?? previous
+        if (currentIds.has(target)) aliases[id] = target
+      }
+    }
+    return aliases
+  }
   async function reconcileMetadata(store, active, epoch, isCurrent = () => true, stopped) {
     if (!store || indexedLaunchActive || epoch !== generation || account !== active || !isCurrent()) return
     const recordsAtStart = state.records
@@ -779,7 +853,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     // not compare or serialize the large raw source documents to detect that.
     const references = record => [record.id, record.identity, record.nativeDependencies, record.nativeDependents, record.nativeRelatedIds]
     const changed = records.length !== recordsAtStart.length || records.some((record, index) => JSON.stringify(references(record)) !== JSON.stringify(references(recordsAtStart[index])))
-    state = {...state, ...metadataState, records, recordIdAliases: Object.fromEntries(remap), statuses: state.statuses.map(status => ({...status, count: records.filter(record => record.source === status.source).length}))}
+    state = {...state, ...metadataState, records, recordIdAliases: reconciledAliases(records, remap), statuses: state.statuses.map(status => ({...status, count: records.filter(record => record.source === status.source).length}))}
     rebaseIndexedRows?.(recordsAtStart)
     lastReconciliation = state.storage.syncStatus === 'error' ? undefined : {store, epoch, records, revision: state.revision, ready: state.metadata.ready}
     if (state.storage.syncStatus === 'error') diagnostics.record({kind:'planner',stage:'error',success:false,code:state.storage.errorCode||'UNKNOWN'})
@@ -947,6 +1021,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   }
   const archiveValue = (active, sequence = acknowledgedSequence) => ({accountKey:cacheKey(active), acknowledgedSequence:sequence, records:state.records,collections:state.collections,statuses:state.statuses,...(completedCalendarHistory!==undefined?{calendarHistoryDays:completedCalendarHistory}:{}),...(client?.davCheckpoint ? {davCheckpoint:client.davCheckpoint()} : {}),...(state.theme ? {theme:normalizeTheme(state.theme)} : {})})
   const archiveFingerprint = sourceCacheFingerprint
+  const compactArchive = value => archiveWriter ? archiveWriter.compact(value) : compactSourceCache(value)
   const persistSourceArchive = async (active,value,isCurrent) => {
     const key=cacheKey(active)
     if (!archiveWriter) {await cache.save(key,value,{isCurrent}); return archiveFingerprint(value)}
@@ -967,7 +1042,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
             durableArchive = next
             return 0
           }
-          const value = compactSourceCache(next), fingerprint = archiveWriter ? undefined : archiveFingerprint(value)
+          const value = compactArchive(next), fingerprint = archiveWriter ? undefined : archiveFingerprint(value)
           const changed = Boolean(archiveWriter || sourceWriteIssue) || fingerprint !== sourceArchiveFingerprint
           if (changed) {
             if (archiveWriter) sourceArchiveFingerprint=await persistSourceArchive(active,value,isCurrent)
@@ -999,6 +1074,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   const purgeCache = active => acknowledge(() => disk(async () => {
     lastReconciliation = undefined
     sourceArchiveFingerprint = undefined; durableArchive = undefined
+    archiveWriter?.reset()
     if (indexedView) await indexedView.clear(active).catch(()=>{})
     try { await cache.remove(launchKey(active)); await cache.remove(cacheKey(active)); await cache.remove(sourceEditsKey(active)) }
     catch {
@@ -1037,7 +1113,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       if(!current())return
       const saved=archive && applyReadDenials(edits.apply(archive),denials,active.serverUrl)
       if(saved){
-        const compact=compactSourceCache(saved)
+        const compact=compactArchive(saved)
         await persistSourceArchive(active,compact,current)
         const revision=await persistSourceArchive(active,compact,current)
         if(!current())return
@@ -1158,7 +1234,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     retry.timer?.unref?.()
     emitSync()
   }
-  async function refresh(selected = sources, {verified = false, isCurrent = () => true, davRetry = {remaining: 8, verified: 0},trigger='manual'} = {}) {
+  async function refresh(selected = sources, {verified = false, isCurrent = () => true, davRetry = {remaining: 8, verified: 0},trigger='manual', foregroundEntry = false} = {}) {
     await initialize()
     await hydrationPending
     if (loadIndexedArchive && isCurrent()) await loadIndexedArchive()
@@ -1205,6 +1281,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (selected.includes('deck')) lastAttempts.deck = startTime
     if (selected.some(source => ['notes', 'collectives'].includes(source))) lastAttempts.other = startTime
     syncState().activity = {sources: [...selected], stage: verified ? 'discovery' : 'authorization', startedAt: stamp(), lastProgressAt: stamp(), completed: 0, message: verified ? 'Checking selected Nextcloud sources.' : 'Checking Nextcloud authorization.'}
+    delete syncState().waitingForWifi
     emitSync()
     const onProgress = progress => {
       if (!currentRead()) return
@@ -1224,14 +1301,14 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       deadline = timers.setTimeout(() => { terminal('TIMEOUT'); valid = false; reject(problem('Source refresh reached its two-minute time limit. Saved items are preserved; retry continues from downloaded resources.', 'TIMEOUT')) }, 120_000)
       deadline?.unref?.()
     })
-    activePass = {sources: selected, cancel, calendarWindows}
+    const pass = activePass = {sources: selected, cancel, calendarWindows, generation:readGeneration, committed:[]}
     const operation = (async () => {
       try {
         if (!verified && !await Promise.race([verifyAuthorization(currentRead), stopped])) return snapshot()
         if (!currentRead()) return snapshot()
-        // The ten-second deadline releases the UI. A still-running private
-        // read can seed a broad DAV pass even when the public view is ready.
-        if (deferredSourceTransfer && client?.primeDavState && selected.some(source=>source==='calendar'||source==='tasks')) {
+        // The public view is already usable. Entry checks must preserve the
+        // late private records of other families even when only Notes is due.
+        if (deferredSourceTransfer && (foregroundEntry || client?.primeDavState && selected.some(source=>source==='calendar'||source==='tasks'))) {
           await Promise.race([deferredSourceTransfer.catch(()=>{}),stopped])
           if (!currentRead()) return snapshot()
         }
@@ -1363,6 +1440,8 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         }
         const successful = result.statuses.filter(status=>status.state==='connected'&&!status.metadataStale&&!status.permissionDenied&&!status.revokedCollectionIds?.length).map(status=>status.source)
         const confirmFreshness = async () => {
+          pass.committed = successful
+          if (isNative && appActive && currentRead()) for (const source of successful) foregroundVerifiedSources.add(source)
           if (!activeManualRequest()) return
           await confirmManualSources(successful)
           if (currentRead()) emit()
@@ -1492,7 +1571,8 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         await initialize()
         if (operation && (!hostAvailable || capabilities.nativeEdits !== 'notes-dates-scheduling')) return unavailable()
         if (loadIndexedArchive && operation!=='createEvent') {
-          if (detailId) await api.readSavedRecordDetails({id:detailId})
+          const deleting=operation==='deleteTask'||operation==='deleteEvent'
+          if (detailId && (!deleting || !syncState().restoring && state.records.some(row=>row.id===detailId))) await api.readSavedRecordDetails({id:detailId})
           else await loadIndexedArchive()
         }
         requireLive(operation === 'createEvent' && earlyCalendarCreation())
@@ -1534,7 +1614,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     await armPlannerUpload(store, active, epoch)
     scheduleCloudSync(); emit()
   }
-  async function adoptRecord(record, context, previous, verifiedCollection, {tagOnly = false, deferMetadata = false} = {}) {
+  async function adoptRecord(record, context, previous, verifiedCollection, {tagOnly = false, deferMetadata = false, pendingId = undefined} = {}) {
     assertContext(context)
     if (state.statuses.some(status => status.source === record.source && (status.permissionDenied || status.revokedCollectionIds?.includes(record.collectionId)))) throw problem('Nextcloud access to this source changed. Refresh before editing again.', 'PERMISSION')
     const key = nativeKey(record), old = previous ? state.records.find(item => item.id === resolveId(previous.id)) : state.records.find(item => nativeKey(item) === key)
@@ -1564,7 +1644,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       return sibling
     })
     const before = state
-    state = {...state, collections, records: [...records, updated]}
+    // Install the verified native record and its temporary ID in one state
+    // change. An observer may run while reconciliation or persistence awaits.
+    state = {...state, collections, records: [...records, updated],
+      ...(pendingId?{recordIdAliases:{...state.recordIdAliases,[pendingId]:updated.id}}:{})}
     if (deferMetadata && ['tasks','calendar'].includes(updated.source)) rebaseCalendarRecord?.(before,updated)
     for (const changed of changedKeys) sourceEdits.set(changed, (sourceEdits.get(changed) || 0) + 1)
     if (keepProjection) lastReconciliation = {...priorProjection,records:state.records}
@@ -1597,7 +1680,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       acknowledgedSequence = await edits.saveBatch(records,collection,acknowledgedSequence,{isCurrent:current,deleted,withFold:disk,fold:async sequence=>{
         if (!current()) throw problem('The saved source changed while this edit was confirmed.', 'CANCELLED')
         if (indexedLaunchActive || deferredSourceTransfer) throw problem('Wait for saved source details before folding acknowledged edits.','METADATA_NOT_READY')
-        const next=archiveValue(context.active,sequence),value=compactSourceCache(next)
+        const next=archiveValue(context.active,sequence),value=compactArchive(next)
         sourceArchiveFingerprint=await persistSourceArchive(context.active,value,current)
         durableArchive=next
       }})
@@ -1614,6 +1697,8 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (result?.deleted !== true) throw problem(`Nextcloud did not confirm ${record.kind} deletion. Refresh before retrying.`, 'NEXTCLOUD')
     cancelSourceReads()
     state.records = state.records.filter(item => nativeKey(item) !== nativeKey(record))
+    if (state.recordIdAliases) state.recordIdAliases = Object.fromEntries(
+      Object.entries(state.recordIdAliases).filter(([,target]) => target !== record.id))
     lastReconciliation = undefined
     state.statuses = state.statuses.map(status => ({...status, count: state.records.filter(item => item.source === status.source).length}))
     try { await persistAcknowledged([record], collection, context, true) }
@@ -1657,16 +1742,15 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     const denied=state.statuses.some(status=>status.source===record.source&&(status.permissionDenied||status.revokedCollectionIds?.includes(record.collectionId)))
     if (denied) return true
     const canApplyCollection=collection&&state.collections.some(item=>item.id===collection.id&&item.source===collection.source)
-    let confirmed
     if (alreadyCurrent) {
-      confirmed=state.records.find(item=>nativeKey(item)===nativeKey(record))
+      const confirmed=state.records.find(item=>nativeKey(item)===nativeKey(record))
       if(!confirmed)return false
+      if(tempId)state={...state,recordIdAliases:{...state.recordIdAliases,[tempId]:confirmed.id}}
       const confirmedCollection=state.collections.find(item=>item.id===confirmed.collectionId&&item.source===confirmed.source)
       // The same version may be visible after an earlier failed local write.
       // Confirm its durable overlay before consuming the only upload receipt.
       await persistAcknowledged([confirmed],confirmedCollection,context)
-    } else confirmed=await adoptRecord(record,context,previous,canApplyCollection?collection:undefined,{deferMetadata:earlyTask})
-    if (tempId&&confirmed) state={...state,recordIdAliases:{...state.recordIdAliases,[tempId]:confirmed.id}}
+    } else await adoptRecord(record,context,previous,canApplyCollection?collection:undefined,{deferMetadata:earlyTask,pendingId:tempId})
     if(row.entry.checklist){
       // The queue confirmed the server's property, dependency and identity.
       // Reconcile that server publication once for the burst of acknowledgements.
@@ -1692,7 +1776,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     const current = state.records.find(item => item.id === resolveId(record.id))
     if (!current) throw problem('This note is no longer available.', 'UNAVAILABLE')
     if (JSON.stringify(current.fileTags) === JSON.stringify(result.tags)) return result
-    const updated = {...current, fileTags: result.tags, tagDetails: result.tags, tags: [...new Set([...(current.tags?.includes('Favorite') ? ['Favorite'] : []), ...result.tags.map(tag => tag.title)])]}
+    const updated = {...current, fileTags: result.tags, tagDetails: result.tags, tags: [...new Set([...(current.favorite ? ['Favorite'] : []), ...result.tags.map(tag => tag.title)])]}
     lastReconciliation = undefined
     state.records = state.records.map(item => item.id === current.id ? updated : item)
     const key = nativeKey(current)
@@ -1762,7 +1846,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     }
     try {
       const result = await boundedLocal(native.configureSync({accountName: active.name, settings: normalizeSyncSettings(settings)}), 'Android background scheduling timed out.')
-      if (epoch === generation && account === active) syncState().background = result.background
+      if (epoch === generation && account === active) {
+        syncState().background = result.background
+        lastBackgroundConfiguration = now()
+      }
     } catch {
       if (epoch === generation && account === active) syncState().background = {supported: true, scheduled: false, error: 'Android could not schedule background checks. Retry in Settings.'}
     }
@@ -1777,7 +1864,6 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   async function adoptBackgroundPlanner(isCurrent = () => true, stopped) {
     if (plannerAdoption) return plannerAdoption
     const store = metadata, active = account, epoch = generation
-    const observedChecklistPublication = checklistPublication
     if (!backgroundPlannerPending || !store?.adoptSaved || !state.metadata.ready) return
     const current = () => !disposed && appActive && account === active && metadata === store && generation === epoch && isCurrent()
     if (!current()) return
@@ -1790,10 +1876,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         if (!changed) return
         state = {...state,...store.getState()}
         lastReconciliation = undefined
-        if (state.storage.syncStatus === 'synced') {
-          if (observedChecklistPublication === checklistPublication) lastCleanPlannerSync = now()
-          if (state.storage.lastSyncedAt) syncState().plannerVerifiedAt = state.storage.lastSyncedAt
-        }
+        if (state.storage.syncStatus === 'synced' && state.storage.lastSyncedAt) syncState().plannerVerifiedAt = state.storage.lastSyncedAt
         diagnostics.record({kind:'planner',stage:'finish',success:state.storage.syncStatus==='synced'})
         emitSync(); emit()
       } catch (error) {
@@ -1848,7 +1931,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     const resolved=await metadata.reconcileRecords(saved.records,{isCurrent:current})
     if (!current()) return
     const {records,remap,...metadataState}=resolved
-    state={...state,...metadataState,records,collections:saved.collections,statuses:restoreSourceStatuses(saved.statuses.map(afterSourceArchiveRead),records),recordIdAliases:Object.fromEntries(remap)}
+    state={...state,...metadataState,records,collections:saved.collections,statuses:restoreSourceStatuses(saved.statuses.map(afterSourceArchiveRead),records),recordIdAliases:reconciledAliases(records,remap)}
     noteFullPublication(TIMELINE_SOURCES)
     if(!accountAppearance&&saved.theme)state.theme=saved.theme
     completedCalendarHistory=calendarHistoryEvidence(saved.calendarHistoryDays)
@@ -1874,18 +1957,28 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (disposed || !appActive || loginPaused() || !hostAvailable || !account || state.connection.reconnectRequired || state.connection.recoveryOnly) return snapshot()
     const entering = reason === 'open' || reason === 'resume'
     if (entering||reason==='online') {durable.wake();scheduleDavContinuation();void retryNativeRecovery?.()}
+    const newEntry = entering && (isNative ? !Number.isFinite(lastForegroundEntry) : !recentlyChecked(lastForegroundEntry))
     if (resumePending) {
-      if (entering && resumePass?.generation !== sourceReadGeneration) pendingEntry = true
+      if (entering && (resumePass?.generation !== sourceReadGeneration || isNative && newEntry)) pendingEntry = true
       if (reason === 'online' && deferredEntry) pendingOnline = true
       return snapshot()
     }
-    const entryWork = entering && !recentlyChecked(lastForegroundEntry) || reason === 'online' && deferredEntry
-    if (entering && entryWork) deferredEntry = true
+    if (isNative && entering && !newEntry) return snapshot()
+    const entryWork = newEntry || reason === 'online' && deferredEntry
+    const nativeEntry = isNative && entryWork
+    if (newEntry) {
+      deferredEntry = true
+      if (isNative) lastForegroundEntry = now()
+    }
     const active = account, epoch = generation, foregroundGeneration = sourceReadGeneration
     const currentEntry = () => !disposed && appActive && !loginPaused() && epoch === generation && account === active && sourceReadGeneration === foregroundGeneration
     let cancel
     const stopped = new Promise((_, reject) => {cancel = () => reject(problem('Foreground checking was cancelled.', 'CANCELLED'))})
     const pass = resumePass = {cancel, generation: foregroundGeneration}
+    if (nativeEntry) {
+      pass.activity = {sources:[],stage:'authorization',startedAt:stamp(),lastProgressAt:stamp(),completed:0,message:'Checking connection for source updates.'}
+      emitSync()
+    }
     const wait = value => Promise.race([value, stopped])
     const restoreReady = (async () => {
       await wait(hydrationPending)
@@ -1905,10 +1998,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         if (disposed || !currentEntry()) return
         // Restoring the saved job policy is local work. It must not depend on
         // connectivity, a responsive SSO provider or the larger source archive.
-        if (entering && (entryWork || !syncState().background.scheduled)) void configureBackground(active, epoch, settings)
+        if (entering && (!syncState().background.scheduled || !recentlyChecked(lastBackgroundConfiguration))) void configureBackground(active, epoch, settings)
         if (entering) void wait(metadataRestorePending).then(() => checkBackgroundPlanner(currentEntry, stopped)).catch(() => {})
         if (!currentEntry()) return
-        const scheduling={independentAccessSources:typeof client?.readSourceAccess==='function'?independentAccessSources:[]}
+        const scheduling={foregroundEntry:nativeEntry,independentAccessSources:typeof client?.readSourceAccess==='function'?independentAccessSources:[]}
         const restoring = syncState().restoring
         const due = restoring ? dueSyncSources(settings,state.statuses,lastAttempts,now(),scheduling) : dueSources(scheduling)
         const pendingPlanner = state.storage.syncStatus === 'pending' && (entering || reason === 'online')
@@ -1916,15 +2009,21 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         if (!entryWork && !due.length && !pendingPlanner && !activeManualRequest()?.suspended) return
         const network = await wait(boundedLocal(networkStatus(), 'Network availability could not be checked.'))
         const policy = syncState().restoring ? settings : syncState().settings
-        if (!currentEntry() || !network.connected || policy.wifiOnly && network.connectionType !== 'wifi') return
+        if (!currentEntry()) return
+        const waitingForWifi = network.connected && policy.wifiOnly && network.connectionType !== 'wifi'
+        if (nativeEntry && waitingForWifi) syncState().waitingForWifi = true
+        else if (!waitingForWifi) delete syncState().waitingForWifi
+        if (!network.connected || waitingForWifi) return
         checkStage = 'authorization'
-        syncState().activity = {sources: [], stage: 'authorization', startedAt: stamp(), lastProgressAt: stamp(), completed: 0, message: 'Checking Nextcloud authorization.'}
+        pass.activity = {sources: [], stage: 'authorization', startedAt: stamp(), lastProgressAt: stamp(), completed: 0, message: 'Checking Nextcloud authorization.'}
         emitSync()
         const verified = await wait(verifyAuthorization(currentEntry))
         if (!verified || !currentEntry()) return
-        delete syncState().activity; delete syncState().foregroundError; emitSync()
+        if (nativeEntry) pass.activity = {...pass.activity,stage:'discovery',sources:due,lastProgressAt:stamp(),message:'Checking selected Nextcloud sources.'}
+        else delete pass.activity
+        delete syncState().foregroundError; emitSync()
         if (entryWork || pendingPlanner) void gate.run(() => currentEntry() ? syncMetadata({automatic: true}) : undefined).catch(() => {})
-        const earlyDue = (syncState().restoring || indexedLaunchActive) && entryWork ? dueSyncSources(settings,state.statuses,lastAttempts,now(),scheduling) : undefined
+        const earlyDue = (syncState().restoring || indexedLaunchActive) && entryWork ? dueSyncSources(settings,state.statuses,lastAttempts,now(),{...scheduling,foregroundEntry:false}) : undefined
         const earlySources = earlyDue ? scheduling.independentAccessSources.filter(source => (indexedLaunchActive || source === 'calendar' || !earlyDue.includes(source)) && !activePass?.sources.includes(source)) : []
         const accessChecks = []
         const checkAccess = (sources, ready) => {
@@ -1937,15 +2036,18 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         if (!currentEntry()) return
         // A cancelled foreground request may still be committing families
         // which finished before Android suspended it. Join that commit first.
-        if (activeManualRequest()?.suspended && refreshPending) await wait(refreshPending)
+        if ((nativeEntry || activeManualRequest()?.suspended) && refreshPending) await wait(refreshPending)
         if (!currentEntry()) return
         const interrupted = activeManualRequest()
-        const selected = interrupted?.suspended ? [...interrupted.remaining] : dueSources(scheduling)
+        const dueNow = dueSources(scheduling)
+        const selected = nativeEntry
+          ? sources.filter(source => !foregroundVerifiedSources.has(source) && (dueNow.includes(source) || interrupted?.suspended && interrupted.remaining.has(source)))
+          : interrupted?.suspended ? [...interrupted.remaining] : dueNow
         if (interrupted?.suspended) interrupted.suspended=false
         if (entryWork) {deferredEntry = false; pendingOnline = false}
-        const accessSources = entryWork ? scheduling.independentAccessSources.filter(source => !earlySources.includes(source) && !selected.includes(source) && !activePass?.sources.includes(source)) : []
+        const accessSources = entryWork ? scheduling.independentAccessSources.filter(source => !earlySources.includes(source) && !selected.includes(source) && !(nativeEntry && foregroundVerifiedSources.has(source)) && !activePass?.sources.includes(source)) : []
         checkAccess(accessSources)
-        const reading = selected.length ? gate.run(() => refresh(selected, {verified: true, isCurrent: currentEntry,trigger:reason})) : undefined
+        const reading = selected.length ? gate.run(() => refresh(selected, {verified: true, isCurrent: currentEntry,trigger:reason,foregroundEntry:nativeEntry})) : undefined
         const checkedAccess = Promise.all(accessChecks).then(() => {
           // Bulk reads already track their own attempts and can outlive entry checks.
           if (entryWork && currentEntry()) lastForegroundEntry = now()
@@ -1957,7 +2059,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         syncState().foregroundError = error?.code === 'TIMEOUT' ? `${checkStage === 'authorization' ? 'Nextcloud authorization' : 'Network availability'} check timed out. Retry when connected; saved data is preserved.` : 'Nextcloud could not be checked. Retry or reconnect in Settings.'
       } finally {
         if (resumePass === pass) resumePass = undefined
-        if (epoch === generation && account === active && !activePass) {delete syncState().activity; emitSync()}
+        if (epoch === generation && account === active) emitSync()
       }
     })()
     resumePending = operation
@@ -1973,6 +2075,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
   }
   const refreshManually = () => gate.run(async () => {
     await initialize(); durable.wake()
+    if (syncState().waitingForWifi) {delete syncState().waitingForWifi; emitSync()}
     const recoveringNativeEdits = retryNativeRecovery?.()
     await hydrationPending
     await Promise.all([retrySavedSources?.(),recoveringNativeEdits])
@@ -1984,14 +2087,18 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     if (request.running) return request.running
     request.suspended=!appActive
     const foreground = sourceReadGeneration
+    const current = () => appActive && foreground===sourceReadGeneration && activeManualRequest()===request
     const run = (async()=>{
-      const joined = refreshPending, already = joined ? new Set(activePass?.sources??[]) : new Set()
+      const joined = refreshPending, pass = activePass?.generation===foreground ? activePass : undefined
       // Commit the request before an upload-free network read can be lost to
       // process death. Replaying a read after an uncertain local commit is safe.
       await persistManual(request)
       if (joined) await joined
-      if (appActive && foreground===sourceReadGeneration && activeManualRequest()===request) {
-        const missing = [...request.remaining].filter(source=>!already.has(source))
+      // The tap can arrive after this pass certified its data but while the
+      // native handoff is still completing. Credit that exact commit once.
+      if (pass?.committed.length && current()) await confirmManualSources(pass.committed)
+      if (current()) {
+        const missing = [...request.remaining].filter(source=>!pass?.sources.includes(source))
         if (missing.length) await refresh(missing)
       }
       return snapshot()
@@ -2028,7 +2135,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       const result={records,collections,statuses}
       if (!current()) throw problem('The selected Calendar period changed.', 'CANCELLED')
       const refreshed = result.statuses.map(status => status.source)
-      if (!refreshed.length) return snapshot()
+      if (!refreshed.length) return null
       if (access !== sourceAccessGeneration || refreshed.some(source => full.get(source) !== fullPublications.get(source))) {
         if (attempt === 0) continue
         throw problem('Another sync updated Calendar. Try loading these dates again.', 'CONFLICT')
@@ -2062,20 +2169,31 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       if (denied) await purgeDeniedSources(context.active,result.statuses,previous.collections)
       if (metadata && state.metadata.ready) await reconcileMetadata(metadata, context.active, context.epoch, accepted)
       if (!accepted()) throw problem('The selected Calendar period changed.', 'CANCELLED')
-      if (result.statuses.some(status => status.source === 'calendar' && status.state === 'connected')) loadedCalendarWindow = {from:scope.from,to:scope.to}
+      if (result.statuses.some(status => status.source === 'calendar' && status.state === 'connected' && !status.metadataStale && !status.permissionDenied && !status.revokedCollectionIds?.length)) loadedCalendarWindow = scope
       emit()
       // The renderer adopts the scoped rows first. Normal scan checkpoints and
       // complete-history timestamps still belong to the periodic source pass.
       if (denied) void saveCache(context.active,context.epoch,false,context.current)
       else queueLaunch(context.active,context.epoch)
       if (result.statuses.some(status => status.state !== 'connected' && !status.permissionDenied && !status.revokedCollectionIds?.length)) throw problem('Calendar could not load these dates. Saved items remain available.', 'NEXTCLOUD')
-      return snapshot()
+      return true
     }
   })
   const readCalendarWindow = async input => {
     const window = normalizeCalendarWindow(input)
     if (!window) throw problem('Choose a calendar period of at most 120 days.', 'VALIDATION')
+    const before = state, connection = state.connection, epochBefore = generation, accessBefore = sourceAccessGeneration
+    // A settled swipe can overlap account restoration, access verification or another read.
+    // Return the current view in those cases even when these dates are already covered.
+    const publishOnly=input.publishOnly===true && listeners.size>0
+    const unchanged = () => publishOnly || input.changesOnly === true && state === before && state.connection === connection &&
+      generation === epochBefore && sourceAccessGeneration === accessBefore ? null : snapshot()
     await initialize()
+    // History metadata belongs to the complete durable generation. Only a
+    // bounded part of that generation has crossed into the indexed opening view.
+    const activeAtRead=account
+    const saved=indexedLaunchActive && await readIndexedCalendarWindow(input,window,true).catch(()=>null)
+    if(activeAtRead!==account)return unchanged()
     if (indexedView && !authorized && appActive && account && client && !state.connection.reconnectRequired && !state.connection.recoveryOnly) {
       const active = account, epoch = generation
       const current = () => !disposed && appActive && account===active && generation===epoch && !loginPaused()
@@ -2085,46 +2203,157 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       ])
       const settings = syncState().restoring ? savedSettings : syncState().settings
       if (current() && network?.connected && (!settings?.wifiOnly || network.connectionType==='wifi')) await verifyAuthorization(current)
-      if (!current()) return snapshot()
+      if (!current()) return unchanged()
     }
-    if (!authorized || !appActive || !account || !client || state.connection.reconnectRequired || state.connection.recoveryOnly) return snapshot()
+    if (!authorized || !appActive || !account || !client || state.connection.reconnectRequired || state.connection.recoveryOnly) return unchanged()
     const currentAccount = account, epoch = generation
     const advertisedHistory = indexedLaunchActive && syncState().restoring ? (await settingsPending).calendarHistoryDays : state.calendarHistoryDays
-    if (account!==currentAccount || generation!==epoch || !appActive || !authorized) return snapshot()
+    if (account!==currentAccount || generation!==epoch || !appActive || !authorized) return unchanged()
     const seen = state.statuses.find(item => item.source === 'calendar')?.lastSyncedAt
     const anchor = advertisedHistory === completedCalendarHistory && seen && Number.isFinite(Date.parse(seen)) ? Date.parse(seen) : now()
     const normal = davProjectionWindow(anchor,{calendarHistoryDays:advertisedHistory})
     const covers = known => known && known.from <= window.from && known.to >= window.to
-    if (covers(loadedCalendarWindow) || covers(normal) && (!indexedView || completedCalendarHistory === advertisedHistory && seen && (indexedLaunchActive || !syncState().restoring))) return snapshot()
     const collectionIds = Array.isArray(input.collectionIds)?input.collectionIds:state.collections.filter(item => item.source === 'calendar').map(item => item.id)
-    return loadCalendarWindow({...window,collectionIds:collectionIds.length ? collectionIds : null})
+    const sameCollections = !loadedCalendarWindow?.collectionIds || collectionIds.length>0&&collectionIds.every(id=>loadedCalendarWindow.collectionIds.includes(id))
+    if (covers(loadedCalendarWindow) && sameCollections || covers(normal) && (!indexedView || completedCalendarHistory === advertisedHistory && seen &&
+      (indexedLaunchActive ? saved?.populated && saved.current() : !publicLaunchOnly && !syncState().restoring))) return unchanged()
+    if(Array.isArray(input.collectionIds)&&!collectionIds.length)return unchanged()
+    const changed = await loadCalendarWindow({...window,collectionIds:collectionIds.length ? collectionIds : null})
+    return changed && !publishOnly?snapshot():unchanged()
   }
-  const readSavedCalendarWindow = async input => {
-    const window = normalizeCalendarWindow(input)
-    if (!window) throw problem('Choose a calendar period of at most 120 days.', 'VALIDATION')
-    await initialize()
-    if (!indexedView || !account || !indexedLaunchActive || indexedCalendarReadsBlocked) return null
+  function rememberCalendarSlice(local,key,window,readable) {
+    const emptySource=local.state.statuses.some(status=>status.source==='calendar'&&status.count===0&&status.lastSyncedAt&&!status.permissionDenied&&!status.metadataStale)
+    const events=[]
+    for(const row of readable)if(row.source==='calendar'&&events.length<128)events.push({start:row.start,end:row.end})
+    if(savedCalendarSlices.length===48)savedCalendarSlices.pop()
+    savedCalendarSlices.unshift({key,...window,revision:local.revision,events,emptySource})
+  }
+  const readIndexedCalendarWindow = async (input,window,settled=false,edgeDirection=0) => {
+    if (!indexedView || !account || !indexedLaunchActive || indexedCalendarReadsBlocked || !appActive) return null
     const active = account, epoch = generation, access = sourceAccessGeneration, revision = sourceRestoreRevision
-    const current = () => !disposed && account === active && generation === epoch && indexedLaunchActive &&
-      access === sourceAccessGeneration && revision === sourceRestoreRevision
-    const collectionIds = Array.isArray(input.collectionIds)?input.collectionIds:null
+    const workspaceRevision=state.revision
+    const current = () => !disposed && appActive && account === active && generation === epoch && indexedLaunchActive &&
+      access === sourceAccessGeneration && revision === sourceRestoreRevision && state.revision===workspaceRevision
+    const collectionIds = Array.isArray(input.collectionIds)?[...new Set(input.collectionIds)].sort():null
     const scopeId = typeof input.scopeId==='string'?input.scopeId:undefined
     const view = input.view??state.workspace.planner.view
     const scopeKey=JSON.stringify([scopeId,view,state.revision])
     const includeWork = scopeId!==undefined && !indexedWorkScopes.has(scopeKey)
     if (view==='list' && scopeId!==undefined && !includeWork) return null
-    const local = await indexedView.read(active,window,{calendarOnly:!includeWork,collectionIds,scopeId,view,scopeWorkspace:state.workspace,scopeRecords:state.records,isCurrent:current})
-    if (!local || !current()) return null
-    if (includeWork) indexedWorkScopes.add(scopeKey)
-    const before = state.records, known = new Set(before.map(record=>record.id)), covered = [...indexedCalendarCoverage.values()]
-    const newRows = local.state.records.filter(record=>!known.has(record.id)&&
-      !sourceDenied(state.statuses,record.source,record.collectionId)&&!acknowledgedEdits?.excludes(record)&&
-      (record.source!=='calendar'||!covered.some(scope=>(scope.ids===null||scope.ids.has(record.collectionId))&&inTimelineWindow(record,scope))))
-    if (!newRows.length) return null
-    state = {...state,records:[...before,...newRows]}
-    rebaseIndexedRows?.(before)
-    emit()
-    return snapshot()
+    const sliceKey=JSON.stringify([scopeKey,collectionIds,access,revision,acknowledgedSequence])
+    // A broad nonempty slice can contain empty dates. Settled verification
+    // needs evidence for the requested period; panning only needs its rows.
+    const covers=slice=>slice.key===sliceKey && slice.from<=window.from && slice.to>=window.to &&
+      (!settled || slice.from===window.from && slice.to===window.to)
+    const speculative=edgeDirection!==0
+    // A speculative interval may narrow to a fraction of its requested
+    // dates. Only a mandatory read can promise that its whole window fits.
+    const inflight=[...savedCalendarReads].find(read=>read.active===active && read.epoch===epoch && !read.speculative && covers(read))
+    if(inflight)return inflight.promise
+    const prior=savedCalendarSlices.find(covers)
+    const coveredSlices=savedCalendarSlices.filter(slice=>slice.key===sliceKey)
+    if(!settled && !speculative && view==='calendar' && coveredSlices.length &&
+      !uncoveredDates(window,coveredSlices.filter(slice=>slice.revision===coveredSlices[0].revision)).length){
+      // The gesture can already paint these rows from this access epoch.
+      // Settling still validates the native revision and server coverage.
+      return {changed:false,current}
+    }
+    const hasEvent=version=>coveredSlices.some(slice=>slice.revision===version && (slice.emptySource || slice.events.some(event=>inTimelineWindow(event,window))))
+    const read = async () => {
+      const readStats=diagnostics.summary().recording?{count:0,bytes:0}:undefined
+      const local = await measure({kind:'cache',page:'calendar',stage:speculative?'prefetch-date-read':'visible-date-read'},()=>indexedView.read(active,window,{
+        calendarOnly:!includeWork,collectionIds,scopeId,view,scopeWorkspace:state.workspace,scopeRecords:state.records,rowsOnly:true,speculative,edgeDirection,visibleWindow:input.visibleWindow,coveredSlices,
+        pendingQueue:includeWork&&view==='calendar'?{entries:durable.pendingRows()}:undefined,coveredRevision:prior?.revision,readStats,isCurrent:current,
+      }),result=>({...readStats,success:true,...(result?.overBudget||result?.narrowed?{code:'LIMIT'}:{})}))
+      if (!local || !current()) return null
+      if(local.overBudget)return {overBudget:true,changed:false,current}
+      if (local.alreadyRead) return {populated:hasEvent(local.revision),changed:false,current}
+      if (includeWork && !local.partialWork) indexedWorkScopes.add(scopeKey)
+      const before = state.records, known = new Set(before.map(record=>record.id)), covered = [...indexedCalendarCoverage.values()]
+      const readable = record => !sourceDenied(state.statuses,record.source,record.collectionId) && !acknowledgedEdits?.excludes(record)
+      const newRows = local.state.records.filter(record=>!known.has(record.id)&&readable(record)&&
+        (record.source!=='calendar'||!covered.some(scope=>(scope.ids===null||scope.ids.has(record.collectionId))&&inTimelineWindow(record,scope))))
+      const visible=local.state.records.filter(readable)
+      const populated = hasEvent(local.revision) || visible.some(record=>record.source==='calendar') ||
+        local.state.statuses.some(status=>status.source==='calendar' && status.count===0 && status.lastSyncedAt && !status.permissionDenied && !status.metadataStale)
+      for(const period of local.periods)rememberCalendarSlice(local,sliceKey,period,visible)
+      const period=local.periods.length===1?local.periods[0]:undefined
+      if (!newRows.length) return {populated,period,changed:false,current}
+      state = {...state,records:[...before,...newRows]}
+      rebaseIndexedRows?.(before)
+      emit()
+      return {populated,period,changed:true,current}
+    }
+    const entry={key:sliceKey,...window,active,epoch,speculative,promise:read()}
+    savedCalendarReads.add(entry)
+    try {return await entry.promise} finally {savedCalendarReads.delete(entry)}
+  }
+  const readSavedCalendarWindow = async input => {
+    const window = normalizeCalendarWindow(input)
+    if (!window) throw problem('Choose a calendar period of at most 120 days.', 'VALIDATION')
+    const visible=input.visibleWindow && normalizeCalendarWindow(input.visibleWindow)
+    if(input.visibleWindow && (!visible || visible.from<window.from || visible.to>window.to))throw problem('Choose visible dates inside the saved Calendar period.','VALIDATION')
+    await initialize()
+    if(calendarRunway && (input.view && input.view!=='calendar' || input.scopeId && input.scopeId!==calendarRunway.scopeId))calendarRunway=undefined
+    const extra=visible && (visible.from!==window.from || visible.to!==window.to)
+    let direction=0,panIntent
+    if(extra){
+      const previous=lastPan && lastPan.scope===input.scopeId && lastPan.active===account && lastPan.epoch===generation ? lastPan.from : undefined
+      direction=previous!==undefined && previous!==visible.from ? Math.sign(visible.from-previous) :
+        (visible.from-window.from>window.to-visible.to?-1:1)
+      lastPan=panIntent={scope:input.scopeId,active:account,epoch:generation,from:visible.from}
+      // Let the required view take priority. Already-running native reads can
+      // still publish their verified slice; subsequent warm work follows the pan.
+      calendarRunway=undefined
+    }
+    const result=await readIndexedCalendarWindow(input,visible??window)
+    const continuePan=extra && panIntent===lastPan && panIntent.active===account && panIntent.epoch===generation
+    // Publish the viewport before asking SQLite for affordable adjacent days.
+    if(input.publishOnly===true && listeners.size){
+      if(continuePan)schedulePanRead(input,window,direction)
+      return null
+    }
+    const additional=continuePan && await readIndexedCalendarWindow(input,window,false,direction)
+    return result?.changed || additional?.changed?snapshot():null
+  }
+  function schedulePanRead(input,window,direction) {
+    nextPanRead={input,window,direction,active:account,epoch:generation}
+    if(panRead)return
+    // Let the next visible request proceed while an earlier speculative
+    // window completes. Only the most recent remaining runway is useful.
+    const drain=async()=>{
+      while(nextPanRead){
+        const job=nextPanRead
+        nextPanRead=undefined
+        if(job.active===account && job.epoch===generation && appActive && indexedLaunchActive)
+          await readIndexedCalendarWindow(job.input,job.window,false,job.direction).catch(()=>{})
+      }
+    }
+    panRead=drain().finally(()=>{panRead=undefined;if(nextPanRead)schedulePanRead(nextPanRead.input,nextPanRead.window,nextPanRead.direction)})
+  }
+  function warmInitialCalendar() {
+    const warm=calendarRunway
+    if(!warm || warm.started)return
+    warm.started=true
+    const current=()=>calendarRunway===warm && indexedLaunchActive && !disposed && appActive && account===warm.active && generation===warm.epoch
+    const distance=warm.days*86_400_000
+    const sides=[{edge:warm.window.from,sign:-1},{edge:warm.window.to,sign:1}]
+    const step=async number=>{
+      if(!current() || number>=4)return
+      const side=sides[number%2]
+      if(!side.dense){
+        const next=side.edge+side.sign*distance
+        const period={from:Math.min(next,side.edge),to:Math.max(next,side.edge)}
+        const result=await readIndexedCalendarWindow({scopeId:warm.scopeId,view:'calendar'},period,false,side.sign)
+        if(!current())return
+        side.dense=!result || result.overBudget
+        side.edge=result?.period ? (side.sign<0?result.period.from:result.period.to) : next
+      }
+      if(!sides.every(side=>side.dense))timers.setTimeout(()=>void step(number+1).catch(()=>{}),10)?.unref?.()
+    }
+    // The opening view has already been returned to its caller. Each
+    // optional side gets at most two short queries between foreground work.
+    timers.setTimeout(()=>void step(0).catch(()=>{}),50)?.unref?.()
   }
   const api = {
     isNative,
@@ -2137,7 +2366,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     saveDiagnostics: async () => {if (typeof saveDiagnostics !== 'function') return {saved:false}; return saveDiagnostics(diagnostics.read())},
     copyDiagnostics: async () => {if (typeof copyDiagnostics !== 'function') return {copied:false}; return copyDiagnostics(diagnostics.read())},
     canAuthenticate: hostAvailable,
-    getState: async () => { await initialize(); return snapshot() },
+    getState: async () => { await initialize(); const ready=snapshot();warmInitialCalendar();return ready },
     getViewPreferences: () => (isNative ? gate.observe : gate.run)(async () => {
       await initialize(); await hydrationPending
       if (!account || !client || !authorized) throw problem('Connect to load saved filters.', 'UNAVAILABLE')
@@ -2160,13 +2389,16 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     readCalendarWindow, readSavedCalendarWindow,
     readSavedRecordDetails: async ({id}) => {
       await initialize()
+      if (!indexedLaunchActive || !loadIndexedArchive) return null
       const active=account, epoch=generation, access=sourceAccessGeneration
+      const preview=state.records.find(row=>row.id===id)
+      // The Notes reader loads the selected body directly from its indexed row.
+      if (!preview || preview.source==='notes') return null
       await retryNativeRecovery?.()
       if (!acknowledgedReady || acknowledgedEdits?.invalid) return null
-      const preview=state.records.find(row=>row.id===id)
       const current=()=>active===account && epoch===generation && access===sourceAccessGeneration && !disposed && indexedLaunchActive &&
         state.records.includes(preview) && !sourceDenied(state.statuses,preview.source,preview.collectionId) && !acknowledgedEdits?.excludes(preview)
-      if (!preview || !loadIndexedArchive || !current()) return null
+      if (!current()) return null
       if (['tasks','deck','calendar'].includes(preview.source)) {
         if (preview.remote && (preview.source!=='calendar' || isOrdinaryDurableEvent(preview)&&preview.remote.raw&&preview.remote.uid&&preview.etag)) return null
         const detail=preview.remote ? null : await indexedView.readDetail(active,preview,current)
@@ -2208,6 +2440,10 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       if (active === appActive) return
       appActive = active
       if (!active) {
+        lastForegroundEntry = -Infinity
+        if (isNative) lastCleanPlannerSync = -Infinity
+        foregroundVerifiedSources.clear()
+        delete syncState().waitingForWifi
         const interrupted=activeManualRequest()
         if (interrupted) interrupted.suspended=true
         deferredEntry = false; pendingOnline = false; pendingEntry = false; backgroundReadPending = true
@@ -2215,7 +2451,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         clearCloudTimer(); cancelSourceReads('CANCELLED',true); cancelPlanner(); requestedSources.clear(); emitSync()
         durable.schedule(0)
         if (isNative) diagnostics.record({kind:'restore',stage:'lifecycle-background',success:true})
-        else {lastForegroundEntry = -Infinity; diagnostics.stop('background')}
+        else diagnostics.stop('background')
       }
       else {durable.schedule(0);queueAuthorizationRefresh();scheduleDavContinuation()}
     },
@@ -2227,6 +2463,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       await cache.save(syncSettingsKey(active), {...checked,calendarHistoryDays:state.calendarHistoryDays})
       if (epoch !== generation || account !== active) throw problem('The account changed.', 'CANCELLED')
       syncState().settings = checked
+      if (appActive && deferredEntry && syncState().waitingForWifi && !checked.wifiOnly) void resumeSync('online').catch(() => {})
       await configureBackground(active, epoch); emit()
       return snapshot()
     })),
@@ -2322,11 +2559,15 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       if (!metadata || !state.metadata.ready) throw problem('Load your saved planner before creating a note.', 'METADATA_NOT_READY')
       const title = boundedString(input.title, 'Note title', 500), content = boundedString(input.content, 'Note content', 500000, true)
       const collection = input.collectionId ? currentCollection(input.collectionId, 'notes') : undefined
-      const category = collection ? collection.remote?.category ?? '' : input.category === undefined ? '' : boundedString(input.category, 'Note category', 200, true)
-      const saved = await context.client.createNote({title, content, category})
+      const category = input.category === undefined ? collection?.remote?.category ?? '' : boundedString(input.category, 'Note category', 200, true)
+      const saved = await context.client.createNote({title, content, category, tagIds:input.tagIds, newTags:input.newTags})
       try {
         const {creationWarning, ...record} = await context.client.createdRecord('notes', saved, collection)
         const created = await adoptRecord(record, context)
+        if(input.tagIds?.length||input.newTags?.length){
+          try{await rememberTags(created,await context.client.addNoteTags(input,created),context)}
+          catch(error){assertContext(context);return {...snapshot(),createdRecordId:created.id,creationWarning:'The note was created. Its tags still need to be applied.'}}
+        }
         return {...snapshot(), createdRecordId: created.id, ...(creationWarning || saved?.warning ? {creationWarning: creationWarning || saved.warning} : {})}
       } catch (error) {
         throw problem('The note was created in Nextcloud, but its local details could not be saved. Refresh Notes before creating another note.', error.code === 'CANCELLED' ? 'CANCELLED' : 'CREATED_NOT_ADOPTED')
@@ -2337,18 +2578,74 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       const record = currentRecord(input.id, 'notes'), change = noteUpdate(input)
       return commitRecord(record, await context.client.updateNote({...change, etag: change.etag ?? record.etag}, record), context)
     }),
-    readNote: input => gate.run(async () => {
-      await initialize(); inputObject(input)
-      const record = currentRecord(input.id, 'notes', false), context = {active: account, epoch: generation, client}
-      try {
-        const note = await context.client.readNote(record); assertContext(context)
-        return {id: record.id, title: note.title, content: note.content, category: note.category, etag: note.etag, readonly: Boolean(note.readonly)}
-      } catch (error) { await deniedAuthentication(context, error); throw error }
+    readNote: input => gate.observe(async () => {
+      await initialize();inputObject(input)
+      const active=account,epoch=generation
+      const current=()=>account===active && epoch===generation && !disposed
+      const id=resolveId(input.id)
+      const readable=()=>{
+        if(!current())throw problem('The selected account changed.','CANCELLED')
+        if(state.connection.reconnectRequired||state.connection.recoveryOnly)throw problem('Reconnect this account before opening the note.','UNAVAILABLE')
+        const row=state.records.find(item=>item.id===id && item.source==='notes')
+        if(!active||!row || sourceDenied(state.statuses,'notes',row.collectionId))throw problem('This note is unavailable.','PERMISSION')
+        return row
+      }
+      let record=readable()
+      if(!record.remote?.nativeId && indexedView && indexedLaunchActive){
+        const preview=record,detail=await indexedView.readDetail(active,preview,current)
+        record=readable()
+        if(detail && record===preview)record=detail
+        else if(!record.remote?.nativeId && loadIndexedArchive){
+          // Oversize and older saved rows may have a full body only in the archive.
+          await loadIndexedArchive()
+          record=readable()
+        }
+      }
+      const cached=()=> {
+        const latest=readable()
+        const saved=latest.etag===record.etag && latest.collectionId===record.collectionId ? record : latest
+        if(typeof saved.body!=='string')throw problem('Open this note online once to read its full text offline.','UNAVAILABLE')
+        return {id:saved.id,title:saved.title,content:saved.body,category:saved.remote?.category??'',etag:saved.etag,readonly:saved.readonly===true||latest.readonly===true}
+      }
+      if(!writableSession()||!state.connection.connected||!client||!record.remote?.nativeId)return cached()
+      const context={active,epoch,client}
+      try{
+        const note=await context.client.readNote(record);assertContext(context)
+        const latest=state.records.find(item=>item.id===id && item.source==='notes')
+        if(!latest||sourceDenied(state.statuses,'notes',latest.collectionId))throw problem('This note is unavailable.','PERMISSION')
+        // Only add the full text to the inventory revision that certified it.
+        if(latest.etag===note.etag && latest.body!==note.content){
+          const updated={...latest,body:note.content,noteExcerpt:note.content.slice(0,320)}
+          state={...state,records:state.records.map(item=>item===latest?updated:item)}
+          lastReconciliation=undefined
+          queueLaunch(active,epoch)
+          widgetPublisher?.schedule()
+        }
+        return {id:record.id,title:note.title,content:note.content,category:note.category,etag:note.etag,readonly:Boolean(note.readonly)}
+      }catch(error){
+        await deniedAuthentication(context,error)
+        if(current() && ['NETWORK','TIMEOUT','FILES_TRANSPORT'].includes(error?.code) && !sourceDenied(state.statuses,'notes',record.collectionId))return cached()
+        throw error
+      }
     }),
     readNoteTags: input => nativeOperation(null, async context => {
       inputObject(input)
       const record = currentRecord(input.id, 'notes', false)
       return rememberTags(record, await context.client.readNoteTags(record), context)
+    }),
+    listNoteTags: () => nativeOperation(null,async context=>{
+      requireSource('notes')
+      const tags=await context.client.listNoteTags();assertContext(context);return tags
+    }),
+    readNoteTagMembers: input => nativeOperation(null,async context=>{
+      requireSource('notes')
+      const records=state.records.filter(record=>record.source==='notes'&&record.kind==='note'&&record.remote?.nativeId)
+      const ids=await context.client.noteTagMemberFileIds(input.tagId,records);assertContext(context)
+      return state.records.filter(record=>record.source==='notes'&&record.remote?.nativeId&&ids.has(String(record.remote.nativeId))).map(record=>record.id)
+    }),
+    addNoteTags: input => nativeOperation('setNoteTags',async context=>{
+      const record=currentRecord(input.id,'notes')
+      return rememberTags(record,await context.client.addNoteTags(input,record),context)
     }),
     setNoteTags: input => nativeOperation('setNoteTags', async context => {
       inputObject(input)
@@ -2592,7 +2889,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     deleteEvent: input=>nativeOperation('deleteEvent',async context=>{
       inputObject(input);const {record,collection}=eventRecord(input.id,'deleteEvent')
       return adoptDeletedDav(await context.client.deleteEvent({id:record.id},record,collection), record, collection, context)
-    }),
+    },input?.id),
     deleteTask: input => nativeOperation('deleteTask', async context => {
       inputObject(input)
       checkExpectedAccount(inputObject(input.expectedAccount))
@@ -2600,7 +2897,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       if (record.id !== input.id || record.etag !== input.etag) throw problem('This task changed. Refresh and review it before deleting.', 'CONFLICT')
       if (taskDeleteOperation(record, [collection]) !== 'deleteTask') throw problem('This task cannot be deleted in NextGlance.', 'PERMISSION')
       return adoptDeletedDav(await context.client.deleteTask({id: input.id, etag: input.etag}, record, collection), record, collection, context)
-    }),
+    },input?.id),
     createLinkedEvent: input => nativeOperation('createLinkedEvent', async () => {
       requireSource('calendar')
       if (!metadata || !state.metadata.ready) throw problem('Load your saved planner before scheduling work.', 'METADATA_NOT_READY')

@@ -15,6 +15,15 @@ test('all API calls use the installation path, session cookies and fresh CSRF to
   for(const call of calls){assert.equal(call.credentials,'same-origin');assert.equal(call.redirect,'manual');assert.equal(call.cache,'no-store');assert.equal(call.headers.get('requesttoken'),'fixture-csrf');assert.equal(call.headers.has('Authorization'),false)}
   transport.dispose()
 })
+
+test('Notes can follow a native opaque chunk cursor containing an encoded separator',async()=>{
+  const {transport,calls}=fixture()
+  await transport.verify()
+  const url=serverUrl+'/index.php/apps/notes/api/v1/notes?chunkSize=200&exclude=content&chunkCursor=a%2Fb%2B'
+  await transport.fetch(url)
+  assert.equal(calls.at(-1).url,url)
+  transport.dispose()
+})
 test('cross-origin, escaped/base-path, unsupported API and authorization header requests are rejected before fetch',async()=>{
   const {transport,calls}=fixture();await transport.verify()
   for(const url of ['https://elsewhere.example.test/remote.php/dav/','https://cloud.example.test/remote.php/dav/','https://cloud.example.test/cloud/../remote.php/dav/',`${serverUrl}/remote.php/dav/%2e%2e/secret`,`${serverUrl}/remote.php/dav/a%2fb`,`${serverUrl}/index.php/settings/admin`,`${serverUrl}/index.php/apps/mail/api/messages`])await assert.rejects(transport.fetch(url),{code:'SECURITY'})

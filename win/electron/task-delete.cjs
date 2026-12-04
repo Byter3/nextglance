@@ -1,5 +1,3 @@
-const {removeConfirmedRecord} = require('./native-delete-cache.cjs')
-
 const fields = (value, allowed) => value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => allowed.includes(key))
 const text = (value, limit) => typeof value === 'string' && value.trim() && value.length <= limit && !/[\u0000-\u001f\u007f]/.test(value)
 const sameAccount = (active, expected) => active?.connected === true && active.serverUrl === expected.serverUrl && active.username === expected.username
@@ -15,7 +13,7 @@ function createTaskDeleteHandler({getContext, getAccount, isCurrent, state}) {
     const result = await client.deleteTask({id: record.id, etag}, record, collection)
     if (!isCurrent(context) || !sameAccount(getAccount(), expectedAccount)) throw new Error('The signed-in account changed. Refresh the task list to see the current items.')
     if (result?.deleted !== true) throw new Error('Nextcloud did not confirm that this task was deleted. Refresh before trying again.')
-    await removeConfirmedRecord(store, record, collection)
+    await store.removeConfirmedDavRecord(record, collection)
     return state()
   }
 }

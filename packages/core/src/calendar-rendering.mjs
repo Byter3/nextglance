@@ -32,11 +32,35 @@ export function calendarTimedLayout(items, days, {minimumMinutes = 27.5, minimum
 /** Reuse the saved geometry during a drag. A native interval can hide a plan
  * with identical dates, so preview the moved record and its own plans together. */
 export function calendarDragLayout(records, plans, days, minimumMinutes) {
-  const native = records.map(calendarItem).filter(Boolean)
-  const base = {
-    allDay: calendarAllDayLayout(native, days),
-    timed: calendarTimedLayout(calendarTimedItems(records, plans, native), days, {minimumMinutes}),
+  return calendarLayoutSource(records,plans)(days,minimumMinutes)
+}
+
+// Keep native dates and overlap lookups across pans and zoom changes. Dates are
+// milliseconds. A zero-duration item occupies its starting instant.
+function calendarSpanQuery(items) {
+  const sorted = items.map((item,ordinal)=>({item,ordinal})).sort((a,b)=>a.item.start-b.item.start)
+  const latestEnd = []
+  for (const {item} of sorted) latestEnd.push(Math.max(latestEnd.at(-1) ?? -Infinity, item.end, item.start+1))
+  return (start,end)=>{
+    let low=0, high=sorted.length
+    while(low<high){
+      const mid=Math.floor((low+high)/2)
+      if(latestEnd[mid]<=start)low=mid+1
+      else high=mid
+    }
+    const matches=[]
+    for(let i=low;i<sorted.length && sorted[i].item.start<end;i++){
+      const entry=sorted[i]
+      if(entry.item.end>start || entry.item.end===entry.item.start && entry.item.start>=start)matches.push(entry)
+    }
+    return matches.sort((a,b)=>a.ordinal-b.ordinal).map(entry=>entry.item)
   }
+}
+
+export function calendarLayoutSource(records,plans) {
+  const native=records.map(calendarItem).filter(Boolean)
+  const allDayItems=calendarSpanQuery(native.filter(item=>item.allDay))
+  const timedItems=calendarSpanQuery(calendarTimedItems(records,plans,native))
   const recordOrder = new Map(records.map((record, index) => [record.id, index]))
   const planOrder = new Map(plans.map((plan, index) => [plan.id, records.length + index]))
   const order = item => (item.planned ? planOrder : recordOrder).get(item.id)
@@ -45,9 +69,17 @@ export function calendarDragLayout(records, plans, days, minimumMinutes) {
     if (!plansByRecord.has(plan.recordId)) plansByRecord.set(plan.recordId, [])
     plansByRecord.get(plan.recordId).push(plan)
   }
-  const dayEnds = days.map(day => +localCalendarClock.tomorrow(day))
+  return (days,minimumMinutes)=>{
+    const dayEnds = days.map(day => +localCalendarClock.tomorrow(day))
+    const start=+days[0],end=dayEnds.at(-1)
+    const base={
+      allDay:calendarAllDayLayout(allDayItems(start,end),days),
+      timed:calendarTimedLayout(timedItems(start,end),days,{minimumMinutes})
+    }
+    return {base,preview:(id,dateEdit,planEdit)=>preview(base,days,dayEnds,minimumMinutes,id,dateEdit,planEdit)}
+  }
 
-  function preview(id, dateEdit, planEdit) {
+  function preview(base, days, dayEnds, minimumMinutes, id, dateEdit, planEdit) {
     const record = records[recordOrder.get(id)]
     if (!record || (!dateEdit && !planEdit)) return base
     const moved = dateEdit ? {...record, ...dateEdit} : record
@@ -78,7 +110,6 @@ export function calendarDragLayout(records, plans, days, minimumMinutes) {
     }
     return {allDay, timed}
   }
-  return {base, preview}
 }
 
 /** Render controls near the viewport without changing buffered date geometry. */

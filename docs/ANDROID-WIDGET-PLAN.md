@@ -2,7 +2,7 @@
 
 Updated 2026-11-23. WIDGET-09 tightens work rows and places dependency arrows in the date grid in Android 0.6.27. WIDGET-03 defines the underlying widget behavior. [Behavior specification](../specs/BEHAVIOR_SPEC.md) · [Verification](../specs/FEATURE_PARITY.md#denser-widget-work-timelines--widget-09--release-27)
 
-For setup instructions, see [Android home widgets](../android/README.md#home-widgets). This document explains the current correction and remaining limits. Examples use fictional data.
+This plan records the designs through 0.6.27. Current widgets include explicit Deck subtasks, independent dependency links, configurable Calendar layouts and Notes collections or pinned notes. For current behavior and setup, use the [Android guide](../android/README.md#home-widgets), [widget examples](WIDGET-EXAMPLES.md) and [verification ledger](../specs/FEATURE_PARITY.md). Examples below use fictional data.
 
 ## Work list and schedule grid
 

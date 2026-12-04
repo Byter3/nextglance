@@ -10,6 +10,21 @@ import {mergeWorkspaces} from '@nextspace/core/workspace-merge.mjs'
 const clone = value => structuredClone(value)
 const scope = accountScope('https://fixture.invalid', 'same-user')
 const initialState = () => ({workspace:createPlannerWorkspace(),records:[],collections:[],statuses:[]})
+test('identical planner snapshots still reconcile duplicate links and return detached editing state',()=>{
+  const baseline=createPlannerWorkspace()
+  const local=clone(baseline)
+  local.relations=[
+    {id:'first',type:'reference',fromId:'task',toId:'note'},
+    {toId:'note',fromId:'task',type:'reference',id:'second'}
+  ]
+  const remote=clone(local)
+  const result=mergeWorkspaces(baseline,local,remote)
+  assert.deepEqual(result.conflicts,[])
+  assert.deepEqual(result.workspace.relations,[local.relations[0]])
+  result.workspace.planner.view='list'
+  result.workspace.relations[0].toId='other'
+  assert.deepEqual(local,remote)
+})
 async function device(t) {
   const dataDir=await mkdtemp(join(tmpdir(),'nextspace-multi-pc-'))
   t.after(()=>rm(dataDir,{recursive:true,force:true}))

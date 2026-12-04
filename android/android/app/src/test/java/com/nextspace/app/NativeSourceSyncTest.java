@@ -158,11 +158,37 @@ public class NativeSourceSyncTest {
         version.set(2);methods.clear();
         var expired=new NativeSyncEngine(base,network,resources,()->{},()->0,(s,c,t)->{},(u,r)->{},true);
         expired.run("dav");expired.projected();
-        assertEquals(List.of("REPORT","PROPFIND"),methods);assertNull(expired.changedBodies());
+        assertEquals(List.of("REPORT","PROPFIND"),methods);assertTrue(expired.changedBodies().isEmpty());
         version.set(3);methods.clear();
         var denied=new NativeSyncEngine(base,network,resources,()->{},()->0,(s,c,t)->{},(u,r)->{},true);
         assertEquals("PERMISSION",assertThrows(NativeLoginFlow.Failure.class,()->denied.run("dav")).code);
         assertEquals(List.of("REPORT"),methods);assertNull(resources.verifiedInventory(calendar));
+    }
+
+    @Test public void fullListingWithoutNativeProofSelectsOnlyNewBodiesAndExplicitLocalMisses()throws Exception{
+        var resources=cache();
+        String old=calendar+"already-saved.ics",other=calendar+"also-saved.ics",fresh=calendar+"new.ics";
+        for(var href:List.of(old,other)){
+            resources.put(new NativeSyncPolicy.Entry(1,"dav",calendar,href,"\"one\"","abc",3));
+        }
+        List<String> reads=new ArrayList<>();
+        NativeSyncEngine.Network remote=(url,method,headers,body,max,remaining)->{
+            var discovery=tokenDiscovery(url,"current","");
+            if(discovery!=null)return discovery;
+            if(method.equals("PROPFIND"))return reply(xml(row(calendar,"")+row(old,"<d:getetag>&quot;one&quot;</d:getetag>")
+                +row(other,"<d:getetag>&quot;one&quot;</d:getetag>")+row(fresh,"<d:getetag>&quot;two&quot;</d:getetag>")));
+            reads.add(url);return new NativeSyncEngine.Reply(200,Map.of("etag","\"two\""),"new");
+        };
+        var run=new NativeSyncEngine(base,remote,resources,()->{},()->0,(s,n,t)->{},(u,r)->{},true);
+        run.run("dav");
+        var changed=new NativeSyncPolicy.Locator("dav",calendar,fresh);
+        assertEquals(List.of(fresh),reads);
+        assertEquals(List.of(changed),run.changedBodies());
+        assertEquals(List.of(changed,new NativeSyncPolicy.Locator("dav",calendar,old)),run.missingDavBodies(Set.of(old)));
+        assertEquals("CONFLICT",assertThrows(NativeLoginFlow.Failure.class,()->run.missingDavBodies(Set.of(calendar+"revoked.ics"))).code);
+        assertNull(resources.verifiedInventory(calendar));
+        run.projected();
+        assertEquals(3,resources.verifiedInventory(calendar).resources().size());
     }
 
     @Test public void directInitialReadBatchesFourAndFilesUsesIndividualRequests()throws Exception{
@@ -177,7 +203,7 @@ public class NativeSourceSyncTest {
                     return reply(xml(listing.toString()));
                 }
                 reads.add(method);
-                if(method.equals("GET"))return new NativeSyncEngine.Reply(200,Map.of("etag","\"one\""),"BEGIN:VCALENDAR\nEND:VCALENDAR");
+                if(method.equals("GET")){assertEquals(List.of("identity"),headers.get("Accept-Encoding"));return new NativeSyncEngine.Reply(200,Map.of("etag","\"one\""),"BEGIN:VCALENDAR\nEND:VCALENDAR");}
                 NativeRequestPolicy.checkedRequest("direct",base,"user",url,method,headers,body);
                 StringBuilder rows=new StringBuilder();
                 for(int i=1;i<=4;i++){
@@ -344,7 +370,60 @@ public class NativeSourceSyncTest {
         assertThrows(Exception.class, () -> engine(cache, (url,m,h,b,max,r) -> { var discovery = discovery(url); return discovery != null ? discovery : reply(xml(row(calendar + "a.ics", "<d:getetag>&quot;a&quot;</d:getetag>"))); }).run("dav"));
         assertEquals(old, cache.get(old.locator()));
     }
+    @Test public void notesPagesFetchOnlyReadablePinnedBodies() throws Exception {
+        var requests=new ArrayList<String>();
+        engine(cache(),(url,method,headers,body,max,remaining)->{
+            requests.add(url);assertEquals("GET",method);
+            if(url.endsWith("&exclude=content"))return new NativeSyncEngine.Reply(200,Map.of("x-notes-chunk-cursor","next +"),"[{\"id\":1},{\"id\":2}]");
+            if(url.endsWith("&chunkCursor=next+%2B"))return reply("[{\"id\":3}]");
+            assertTrue(url.endsWith("/notes/2"));
+            return reply("{\"id\":2,\"content\":\"Pinned\"}");
+        }).readNotes(Set.of("2","99"));
+        assertEquals(3,requests.size());
+    }
+
+    @Test public void directWidgetTagProofIsBoundedToAccessibleNoteFileIds() throws Exception {
+        var methods=new ArrayList<String>();
+        var resource=base+"/remote.php/dav/files/user/";
+        String ns=" xmlns:oc='http://owncloud.org/ns'";
+        var engine=new NativeSyncEngine(base,(url,method,headers,body,max,remaining)->{
+            methods.add(method);
+            if(method.equals("GET"))return reply("[{\"id\":1},{\"id\":2}]");
+            if(method.equals("PROPFIND"))return reply(xml(row(url+"7","<oc:id"+ns+">7</oc:id><oc:display-name"+ns+">Sprint</oc:display-name>")));
+            assertEquals(resource,url);
+            NativeRequestPolicy.checkedRequest("direct",base,"user",url,method,headers,body);
+            return reply(xml(row(url+"visible","<oc:fileid"+ns+">2</oc:fileid>")+row(url+"other","<oc:fileid"+ns+">75</oc:fileid>")));
+        },cache(),()->{},()->0,(stage,done,total)->{},(url,reply)->{},true);
+        engine.readNotes(Set.of());
+        engine.readNoteMemberships(Set.of("Sprint"),"user");
+        assertEquals(List.of("GET","PROPFIND","REPORT"),methods);
+        var proof=engine.noteMemberships().get(0).getAsJsonObject();
+        assertEquals("Sprint",proof.get("title").getAsString());
+        assertEquals("[\"2\"]",proof.getAsJsonArray("fileIds").toString());
+    }
+
+    @Test public void failedIfMatchRefreshesInventoryBeforeRetryingOneMember() throws Exception {
+        var checks=new java.util.concurrent.atomic.AtomicInteger();
+        var seen=new ArrayList<String>();
+        var cache=cache();
+        engine(cache,(url,method,headers,body,max,r)->{
+            var discovery=discovery(url);
+            if(discovery!=null)return discovery;
+            if(method.equals("PROPFIND")){
+                String revision=checks.incrementAndGet()==1?"first":"updated";
+                return reply(xml(row(calendar,"<d:resourcetype><d:collection/></d:resourcetype>")+row(calendar+"one.ics","<d:getetag>&quot;"+revision+"&quot;</d:getetag>")));
+            }
+            seen.add(headers.get("If-Match").get(0));
+            assertEquals(List.of("identity"),headers.get("Accept-Encoding"));
+            return seen.size()==1?new NativeSyncEngine.Reply(412,Map.of(),""):new NativeSyncEngine.Reply(200,Map.of("etag","\"updated\""),"BEGIN:VCALENDAR\r\nEND:VCALENDAR");
+        }).run("dav");
+        assertEquals(List.of("\"first\"","\"updated\""),seen);
+        assertEquals("\"updated\"",cache.get(new NativeSyncPolicy.Locator("dav",calendar,calendar+"one.ics")).etag());
+    }
+
     @Test public void deckCacheNeedsCompleteUniqueStacksAndCards() throws Exception {
+        assertTrue(NativeSyncPolicy.completeDeckStacks(JsonParser.parseString("[{\"id\":1,\"title\":\"Empty\"}]")));
+        assertFalse(NativeSyncPolicy.completeDeckStacks(JsonParser.parseString("[{\"id\":1,\"title\":\"Broken\",\"cards\":null}]")));
         assertTrue(NativeSyncPolicy.completeDeckStacks(JsonParser.parseString("[{\"id\":1,\"title\":\"Todo\",\"cards\":[{\"id\":2,\"title\":\"Work\"}]}]")));
         for (String body : List.of("[{\"id\":1}]", "[{\"id\":1,\"title\":\"Todo\",\"cards\":[{\"id\":2}]}]", "[{\"id\":1,\"title\":\"Todo\",\"cards\":[{\"id\":2,\"title\":\"A\"},{\"id\":2,\"title\":\"B\"}]}]")) assertThrows(Exception.class, () -> cache().put(entry("deck", board, board + "/stacks", "\"a\"", body)));
     }
@@ -363,6 +442,53 @@ public class NativeSourceSyncTest {
         List<String> requests = new ArrayList<>();
         engine(cache, (url,m,h,b,max,r) -> { requests.add(url); if (url.endsWith("/boards?details=true")) return reply("[{\"id\":12}]"); assertEquals(List.of("W/\"abc\""), h.get("If-None-Match")); return new NativeSyncEngine.Reply(304, Map.of(), ""); }).run("deck");
         assertEquals(2, requests.size()); assertEquals(old, cache.get(old.locator()));
+    }
+    @Test public void deckStampVerifiesBoardsAndStacksEvenWithWeakOrMissingValidators() throws Exception {
+        var resources=cache();
+        var fixture=new Object(){
+            String inventory="[{\"id\":12,\"title\":\"Production\"}]";
+            String stacks="[{\"id\":2,\"title\":\"First\"}]";
+            String etag="W/\"weak\"";
+            int status=200;
+        };
+        NativeSyncEngine.Network remote=(url,m,h,b,max,r)->url.endsWith("/boards?details=true")?reply(fixture.inventory):
+                new NativeSyncEngine.Reply(fixture.status,Map.of("etag",fixture.etag),fixture.status==304?"":fixture.stacks);
+        var run=engine(resources,remote);
+        run.run("deck");String initial=run.deckStamp();
+        assertNotNull(initial);var key=run.changedBodies().get(0);
+        run.verifyDeckBody(resources.get(key));
+        fixture.status=304;run.run("deck");assertEquals(initial,run.deckStamp());
+        fixture.inventory="[{\"id\":12,\"title\":\"Review\"}]";
+        run.run("deck");String renamed=run.deckStamp();assertNotEquals(initial,renamed);
+        fixture.status=200;fixture.stacks="[{\"id\":2,\"title\":\"Second\"}]";
+        run.run("deck");assertNotEquals(renamed,run.deckStamp());
+        assertThrows(NativeLoginFlow.Failure.class,()->run.verifyDeckBody(null));
+        assertThrows(NativeLoginFlow.Failure.class,()->run.verifyDeckBody(entry("deck",board,key.href(),fixture.etag,"[]")));
+        fixture.etag="";run.run("deck");String noTag=run.deckStamp();assertNotNull(noTag);assertTrue(run.changedBodies().isEmpty());
+        run.run("deck");assertEquals(noTag,run.deckStamp());
+        fixture.stacks="[]";run.run("deck");assertNotEquals(noTag,run.deckStamp());
+        fixture.stacks="[{\"id\":2}]";assertThrows(Exception.class,()->run.run("deck"));assertNull(run.deckStamp());
+        fixture.status=403;assertThrows(Exception.class,()->run.run("deck"));assertNull(run.deckStamp());
+        fixture.inventory="[]";run.run("deck");assertNotNull(run.deckStamp());assertTrue(run.changedBodies().isEmpty());
+    }
+    @Test public void coldDeckPruneAndSnapshotDoNotOpenUnrelatedCalendarMetadata() throws Exception {
+        var warm=cache();
+        for(int i=0;i<100;i++)warm.put(entry("dav",calendar,calendar+i+".ics","\"rev\"","calendar body"));
+        var present=entry("deck",board,board+"/stacks","\"ok\"","[]");
+        String oldBoard=board+"3";var revoked=entry("deck",oldBoard,oldBoard+"/stacks","\"old\"","[]");
+        warm.put(present);warm.put(revoked);forgetResourceIndexes();
+        var cold=cache();cold.retain("deck",Set.of(board));
+        var rows=new ArrayList<NativeSyncPolicy.Entry>();cold.visitSnapshot("deck",Set.of(),rows::add);
+        assertEquals(List.of(present),rows);assertNull(cold.get(revoked.locator()));
+        assertEquals(new NativeResourceCache.IoCounts(0,1),cold.ioCounts());
+        var index=temporary.getRoot().toPath().resolve(NativeLoginFlow.digest("account")).resolve("deck-locators-v1.index");
+        Files.write(index,"{\"collections\":[],\"checksum\":\"stale\"}".getBytes(StandardCharsets.UTF_8));forgetResourceIndexes();
+        var recovery=cache();recovery.retain("deck",Set.of());
+        assertNull(recovery.get(present.locator()));
+        assertNotNull(recovery.get(new NativeSyncPolicy.Locator("dav",calendar,calendar+"0.ics")));
+        assertTrue(recovery.ioCounts().metadataReads()>0);
+        forgetResourceIndexes();cold=cache();cold.retain("deck",Set.of());
+        assertEquals(new NativeResourceCache.IoCounts(0,0),cold.ioCounts());
     }
     @Test public void corruptCacheForcesReadAnd304CannotInventAResult() throws Exception {
         NativeResourceCache cache = cache();

@@ -256,6 +256,50 @@ test('Android controller closes between durable save and upload, then adopts the
   assert.equal(f.writes().length,before+1,'reopening adopts the receipt without transmitting another write')
 })
 
+for (const discoveryFirst of [false,true]) test(`one selected local task stays addressable and becomes editable with discovery ${discoveryFirst?'before':'after'} upload adoption`,async t=>{
+  const f=await fixture({isNative:true,durable:true});t.after(f.close)
+  const title='Confirm a new task', frames=[]
+  const capture=state=>{
+    const records=state.records.filter(record=>record.title===title)
+    if(records.length)frames.push({records,aliases:state.recordIdAliases})
+  }
+  const unsubscribe=f.api.subscribe(capture)
+  t.after(unsubscribe)
+  const queued=await f.api.createTask({collectionId:f.record('task').collectionId,title})
+  const pendingId=queued.createdRecordId
+  assert.match(pendingId,/^pending:/)
+  capture(queued)
+  const receipt=f.pendingNative.get(queued.queuedNativeEditId)
+  await f.drainNative()
+  assert.equal(receipt.status,'confirmed')
+  if(discoveryFirst)capture(await f.api.refresh())
+  for(let tries=0;f.pendingNative.size&&tries<100;tries++)await new Promise(resolve=>setTimeout(resolve,20))
+  assert.equal(f.pendingNative.size,0)
+  capture(await f.api.getState())
+  const refreshed=await f.api.refresh()
+  capture(refreshed)
+  const task=refreshed.records.find(record=>record.title===title)
+  assert.equal(refreshed.recordIdAliases[pendingId],task.id)
+  for(const frame of frames){
+    assert.equal(frame.records.length,1,'the task is displayed only once in every notification')
+    const [item]=frame.records
+    if(item.id===pendingId){
+      assert.equal(item.readonly,true)
+      assert.equal(item.etag,undefined)
+    }else{
+      assert.equal(frame.aliases?.[pendingId],item.id,'selection can follow the same publication that introduces its confirmed identity')
+      assert.notEqual(item.readonly,true)
+      assert.match(item.etag,/^".+"$/)
+    }
+  }
+  assert.ok(refreshed.nativeOperations.includes('deleteTask'))
+  const {serverUrl,username}=refreshed.connection
+  const deleted=await f.api.deleteTask({id:task.id,etag:task.etag,expectedAccount:{serverUrl,username}})
+  assert.equal(deleted.records.some(record=>record.title===title),false)
+  assert.equal(deleted.recordIdAliases?.[pendingId],undefined)
+  assert.deepEqual(f.writes().filter(call=>call.url===receipt.entry.href).map(call=>call.method),['PUT','DELETE'])
+})
+
 test('ordinary Deck, Notes and Calendar operations share the same detached upload path',async t=>{
   const f=await fixture({isNative:true,durable:true});t.after(f.close)
   for(let tries=0;!(await f.api.getState()).queuedNativeOperations?.includes('setCardCompleted')&&tries<50;tries++)
@@ -424,8 +468,8 @@ test('known-created event deletion is never recreated and malformed journal rema
 
 test('note create preserves chosen category and returns stable identity; malformed edits make no write',async t=>{
   const f=await fixture();t.after(f.close);const collection=f.state.collections.find(c=>c.source==='notes')
-  const state=await f.api.createNote({title:'Created note',content:'Body',collectionId:collection.id,category:'Ignored'})
-  assert.equal(f.note.category,'Clients/Studio');assert.ok(state.records.some(r=>r.id===state.createdRecordId&&r.title==='Created note'))
+  const state=await f.api.createNote({title:'Created note',content:'Body',collectionId:collection.id,category:'Clients/Studio/Review'})
+  assert.equal(f.note.category,'Clients/Studio/Review');assert.ok(state.records.some(r=>r.id===state.createdRecordId&&r.title==='Created note'))
   const before=f.writes().length
   await assert.rejects(f.api.updateNote({id:state.createdRecordId,title:'Bad\0title',content:'Text'}),/missing or too long/)
   assert.equal(f.writes().length,before)

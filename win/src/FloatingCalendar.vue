@@ -5,7 +5,8 @@ import type {WidgetSnapshot} from '@nextspace/core/widgets.mjs'
 import {calendarViewport} from './floating-layout'
 const props=defineProps<{view:WidgetSnapshot;today:string;minute:number;focus:boolean}>()
 const emit=defineEmits<{select:[id:string];date:[date:string]}>()
-const grid=computed(()=>props.view.calendarGrid && calendarViewport(props.view.calendarGrid,props.today,props.minute,props.focus))
+const focusHour=computed(()=>props.focus && props.view.calendarGrid?.days.length===1 ? Math.floor(props.minute/60) : 0)
+const grid=computed(()=>props.view.calendarGrid && calendarViewport(props.view.calendarGrid,props.today,focusHour.value*60,props.focus))
 const month=computed(()=>props.view.month)
 const chosen=ref('')
 const cell=computed(()=>month.value?.cells.find(cell=>cell.date===(chosen.value||props.today)) || month.value?.cells.find(cell=>cell.inMonth))

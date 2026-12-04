@@ -26,6 +26,16 @@ final class NativeWidgetStore {
     private void write(JsonObject state)throws Exception{writeFile("nextspace-widgets-v1.json",state,8*1024*1024);}
     private JsonArray currentDenials()throws Exception{var account=NativeSyncRuntime.savedAccount(context);return account==null?new JsonArray():NativeSyncRuntime.readDenials(context,account);}
     private String currentAccessProof()throws Exception{return NativeLoginFlow.digest(currentDenials().toString());}
+    static java.util.Set<String> noteTagFilters(NativeSyncRuntime.Session session)throws Exception {
+        String key=accountKey(session.context());
+        var tags=new java.util.HashSet<String>();
+        for(var value:NativeWidgetPolicy.array(new NativeWidgetStore(session.context()).projectionSettings(key),"configs")){
+            var config=value.getAsJsonObject();
+            if("notes".equals(NativeWidgetPolicy.text(config,"page","")))for(var tag:NativeWidgetPolicy.array(config,"tagNames"))tags.add(tag.getAsString());
+        }
+        return tags;
+    }
+
     JsonObject projectionSettings(String account)throws Exception{synchronized(LOCK){
         JsonObject state=read(),settings=new JsonObject();settings.addProperty("revision",NativeWidgetPolicy.number(state,"revision",0));
         settings.add("configs",NativeWidgetState.projectionConfigs(state,account));return settings;

@@ -49,6 +49,7 @@ test('Android-capability App keeps personal columns, work blocks and related lin
       await column.selectOption('doing')
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.planner.workflow['card-mine']==='doing')
 
+      await inspector.getByRole('tab',{name:'Schedule',exact:true}).tap()
       await inspector.locator('.planner-block-options > summary').tap()
       await inspector.getByRole('button',{name:'Add planner block',exact:true}).tap()
       const plan=page.getByRole('dialog',{name:'Plan a work session',exact:true})
@@ -70,6 +71,7 @@ test('Android-capability App keeps personal columns, work blocks and related lin
       await inspector.getByRole('button',{name:/^Remove work session on /}).tap()
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.plans.length===0)
 
+      await inspector.getByRole('tab',{name:'Links',exact:true}).tap()
       await inspector.getByRole('button',{name:'Link another item',exact:true}).tap()
       const relation=page.getByRole('dialog',{name:'Link related item',exact:true})
       await relation.getByLabel('Connection type',{exact:true}).selectOption('related')

@@ -1,6 +1,8 @@
-**Android sync and responsiveness review — updated 2026-11-22**
+# Android sync and responsiveness review, November 2026
 
-**Current investigation: local startup before synchronization**
+This review describes the November implementation. For current foreground and background behavior, worker entry points and open device checks, use the [Android sync guide](ANDROID-BACKGROUND-SYNC.md). The [0.6.60 measurements](NOTES-AND-PERFORMANCE-PLAN.md) cover cold Calendar navigation and closed-app publication.
+
+## Local startup before synchronization
 
 The Android 0.6.17 source still contained three gaps despite earlier improvements: restored source status forced another content refresh on each process start; cold cache restoration read both full slot bodies even when the newest was valid; and a suspended controller did not adopt a newer headless background generation on resume. The native background reader also requested collection tokens without comparing them. The earlier claim of complete native token checks was too broad; foreground token reuse existed, native background reuse did not.
 

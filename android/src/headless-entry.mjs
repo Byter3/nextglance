@@ -7,7 +7,16 @@ import {createHeadlessNativeEditExchange} from './headless-native-edit.mjs'
 globalThis.URL ||= URL
 globalThis.URLSearchParams ||= URLSearchParams
 // All runtime input/output is validated JSON. No DOM, network, or Activity exists.
-globalThis.structuredClone ||= value => value === undefined ? undefined : JSON.parse(JSON.stringify(value))
+// Keep repeated immutable strings shared when the sandbox lacks structuredClone.
+// Serializing a workspace with recurring events would repeat an entire calendar
+// document for every occurrence and can exhaust the isolate's heap.
+function cloneValue(value) {
+  if(value===null || typeof value!=='object')return value
+  if(Array.isArray(value))return value.map(cloneValue)
+  if(value instanceof Date)return new Date(value.getTime())
+  return Object.fromEntries(Object.entries(value).map(([key,child])=>[key,cloneValue(child)]))
+}
+globalThis.structuredClone ||= cloneValue
 let timer = 0
 const scheduled = new Set()
 globalThis.setTimeout ||= (callback, delay = 0) => {const id = ++timer; scheduled.add(id); if (delay===0) Promise.resolve().then(()=>{if(scheduled.delete(id))callback()}); return id}

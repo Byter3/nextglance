@@ -307,6 +307,25 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
         });
     }
 
+    String createdNote(String account,String id)throws Exception{
+        try(var cursor=getReadableDatabase().rawQuery("SELECT p.bytes FROM outgoing q JOIN outgoing_part p USING(sequence) WHERE q.account=? AND q.id=? AND p.kind='created-note' AND p.offset=0",new String[]{account,id})){
+            return cursor.moveToFirst()?new String(cursor.getBlob(0),StandardCharsets.US_ASCII):null;
+        }
+    }
+
+    void saveCreatedNote(String account,String id,String drainer,String fileId)throws Exception{
+        if(!fileId.matches("[1-9][0-9]{0,15}"))throw invalidEntry();
+        transaction(database->{
+            try(var claim=database.rawQuery("SELECT sequence FROM outgoing WHERE account=? AND id=? AND drainer=? AND status='sending'",new String[]{account,id,drainer})){
+                if(!claim.moveToFirst())throw staleClaim();
+                String saved=createdNote(account,id);
+                if(saved==null)writeParts(database,claim.getLong(0),"created-note",fileId.getBytes(StandardCharsets.US_ASCII));
+                else if(!fileId.equals(saved))throw invalidEntry();
+            }
+            return null;
+        });
+    }
+
     JsonObject checklistStage(String account, String id, String drainer) throws Exception {
         try (Cursor cursor = getReadableDatabase().rawQuery("SELECT p.bytes FROM outgoing q JOIN outgoing_part p USING(sequence) WHERE q.account=? AND q.id=? AND q.drainer=? AND q.status='sending' AND p.kind='checklist' AND p.offset=0", new String[]{account,id,drainer})) {
             return cursor.moveToFirst() ? JsonParser.parseString(new String(cursor.getBlob(0), StandardCharsets.UTF_8)).getAsJsonObject() : null;
@@ -346,6 +365,56 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     }
 
     record QueueRead(String revision, JsonArray entries) {}
+
+    QueueRead widgetEdits(String account) throws Exception {
+        var saved=queue(account,null);
+        JsonArray rows=new JsonArray();
+        for(var element:saved.entries()){
+            var row=element.getAsJsonObject();
+            var entry=row.getAsJsonObject("entry");
+            var projected=new JsonObject();var display=new JsonObject();
+            for(String field:java.util.List.of("id","accountKey"))display.add(field,entry.get(field));
+            var optimistic=entry.getAsJsonObject("optimistic").deepCopy();
+            if(optimistic.has("body")){
+                var content=optimistic.remove("body");
+                if(content.isJsonPrimitive()&&!optimistic.has("noteExcerpt")){
+                    String text=content.getAsString().strip();
+                    optimistic.addProperty("noteExcerpt",text.substring(0,Math.min(320,text.length())));
+                }
+            }
+            display.add("optimistic",optimistic);
+            for(String field:java.util.List.of("collection","record")){
+                if(!entry.has(field))continue;
+                var original=entry.getAsJsonObject(field);
+                var target=new JsonObject();
+                for(String property:java.util.List.of("id","source","collectionId"))
+                    if(original.has(property))target.add(property,original.get(property));
+                if(original.has("identity")){
+                    var identity=new JsonObject();
+                    identity.add("key",original.getAsJsonObject("identity").get("key"));
+                    target.add("identity",identity);
+                }
+                display.add(field,target);
+            }
+            projected.add("entry",display);
+            String status=row.get("status").getAsString();
+            if("confirmed".equals(status) && row.has("outcome")){
+                var receipt=row.getAsJsonObject("outcome").getAsJsonObject("record");
+                if(receipt!=null){
+                    var target=new JsonObject();for(String field:java.util.List.of("id","source","fileId","collectionId"))
+                        if(receipt.has(field))target.add(field,receipt.get(field));
+                    projected.add("confirmedRecord",target);
+                }
+                status="pending";
+            }
+            projected.addProperty("status",status);rows.add(projected);
+        }
+        return new QueueRead(saved.revision(),rows);
+    }
+
+    boolean currentWidgetEdits(String account,String revision)throws Exception{
+        return revision.equals(queueRevision(getReadableDatabase(),account));
+    }
 
     QueueRead queue(String account, String knownRevision) throws Exception {
         requireAccount(account);

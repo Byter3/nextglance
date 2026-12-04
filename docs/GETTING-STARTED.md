@@ -1,6 +1,6 @@
 # NextGlance: a practical guide
 
-Updated for **NextGlance 0.6.56** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Download the apps](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+Updated for **NextGlance 0.6.60** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Public 0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 ## Start here
 
@@ -18,7 +18,7 @@ Open navigation, choose **+ beside Spaces**, name the Space **Work**, and select
 
 ![Work Space shows its selected work sources; Home tasks remain outside it.](images/guide/01-space-view.png)
 
-Work now contains those sources across all five pages. Home tasks remain in My overview. Nothing is copied or moved in Nextcloud. Use Work’s **⋯ menu** to change sources or **Delete Space**; deleting a Space keeps the original items.
+Work’s pages show items from the selected sources wherever they apply. For example, Board shows the Work tasks and Deck cards, and Notes shows notes included in that Space. Home tasks remain in My overview. Use Work’s **⋯ menu** to change sources or **Delete Space**. Deleting a Space keeps the original items.
 
 ## 2. Source group: combine related sources under one heading
 
@@ -50,6 +50,8 @@ Standalone tasks use a compact row with the title, source list and due date. The
 
 Enable **Group linked tasks** in the Board toolbar (or its menu on smaller screens). Tasks the card waits for appear above it, such as **Gather reference images**; tasks that need the card appear below it, such as **Share design summary**.
 
+An explicit subtask belongs to its parent card. Choose **Links → Add subtask** or **From checklist** to set that relationship. A task connected only by a dependency keeps its own Timeline row even when Board shows the two items together.
+
 Under **Board → Filters → Completed items**, choose how long completed tasks and cards stay visible. The default is 14 days. You can set another number of days, hide completed items, or show them all.
 
 **Timeline → Filters → Completed items** has the same 14-day default and remembers its own setting.
@@ -57,6 +59,12 @@ Under **Board → Filters → Completed items**, choose how long completed tasks
 ![Board shows linked tasks stacked around Deck cards, including an expanded stack and a clearly crossed-out completed task.](images/guide/05-board-linked-tasks.png)
 
 Tasks peek out from behind the card until you hover or select it; the stack then expands so you can read them. Completed tasks are crossed out. Completed Deck cards stay visible; archived cards are hidden. Completed tasks linked to a visible card remain visible even when other completed tasks are hidden. On touch, hold the card before dragging it—the card follows your finger and highlights its destination.
+
+## Notes
+
+Open **Notes** after **List** in My overview or a Space. Choose a folder, a Files tag or **Favorites** to narrow the collection. Open a note to read or edit its Markdown. **Quick note** uses the first line as the title when you leave the title empty. Type a nested folder such as `Production/Reviews`, choose tags, then save. Nextcloud Notes holds the text and folder. Nextcloud Files holds the tags.
+
+On Android, add a NextGlance home widget, choose **Notes** and select a folder or a single note. Tap a sticky to open it. On Windows, use **Floating windows** in the main menu for a collection. It shows a title and excerpt for each note. Select one to open its own editable sticky, or use **Quick note** to add to the collection. Both windows share the other widgets’ frosted glass when Windows transparency is available.
 
 ## Everyday planning
 
@@ -68,7 +76,7 @@ Tasks peek out from behind the card until you hover or select it; the stack then
 
 **Keep a view close by.** On Windows, choose **Floating windows** from navigation to save a view, or pop out an individual item from its inspector. The tray menu can reopen saved windows. On Android, add a NextGlance widget from your launcher's widget picker. Choose its Space, sources and layout. Calendar widgets offer agenda, day, week and month views.
 
-- **Choose a page:** Overview combines a work timeline and calendar; Calendar offers **Day / Week / Month**; Timeline shows work ranges and dependencies; Board uses status columns; List gives a compact item list. On phones, tap the current page name to switch.
+- **Choose a page.** Overview combines the work timeline and calendar. Calendar offers **Day / Week / Month**. Timeline shows work ranges and dependencies, Board uses status columns, List groups work by due date, and Notes opens your note collection. On phones, tap the current page name to switch.
 - **Calendar history:** Windows and Android default to **All history** under **Settings & connection → Calendar sync → Calendar history**. You can set a past-day limit there. In the Nextcloud app, pick an earlier date to load that part of the calendar when you need it. [DAVx⁵ past event limit](https://manual.davx5.com/settings.html#past-event-time-limit)
 - **Unscheduled work:** open **Not scheduled** on Overview, Calendar or Timeline. Hide the sidebar with its header button or drag its left edge to resize. On Timeline, **Hide unscheduled items in timeline** controls chart rows independently of the sidebar. Calendar and Overview’s dated panes already omit undated work.
 - **Dates and bookings** — **Edit dates** changes a task or card’s work range. On Windows and Android, **Schedule in calendar** creates a linked booking and preselects the work item’s tags. You can edit its title, description, location, reminders and tags. On Web, create the event first and use **Link existing event**. Moving a booking does not automatically move the work deadline.
@@ -89,6 +97,6 @@ On Android, **New item** opens while saved destinations are being checked. Fill 
 
 On Android with a direct connection, **Saved on this device** means an eligible edit is in the durable upload queue. NextGlance attempts the upload promptly and can resume after the app closes. Tap the **cloud icon** to see how many uploads are pending and review any failed edit. Invitations, recurring events and attachments can require a live connection. The six-hour default is for periodic background checks. Android schedules those checks according to network and battery conditions.
 
-An ordinary refresh checks each saved calendar for changes. A first sync, a change in permissions or an expired checkpoint can require more work. The saved view remains available during that check.
+Android checks enabled sources and planner data when you open the app or return to it. You can browse the saved view during this check. Calendar reads nearby saved dates while you swipe. A busy week can briefly fill in when you reach it. The cloud icon reports whether the app is checking, waiting for Wi-Fi or has a change to upload. A first sync, a change in permissions or an expired checkpoint can require a longer read.
 
 For Web installation, use the [manual deployment guide](../web/DEPLOYMENT.md). Current platform limits and unverified device/server behavior are recorded in the [parity ledger](../specs/FEATURE_PARITY.md).

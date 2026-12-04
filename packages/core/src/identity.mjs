@@ -13,13 +13,13 @@ export function publicTaskIdentity(record) {
   if ((source === 'tasks' || source === 'deck') && identity?.source === source && typeof identity.key === 'string' && identity.key) return {source,key:identity.key}
 }
 
-function referenceIds(workspace) {
+function referenceIds(workspace, nativeId=portableRecordId) {
   const result = new Set([...Object.keys(workspace.properties || {}), ...Object.keys(workspace.planner?.workflow || {})])
   for (const properties of Object.values(workspace.properties || {})) if (properties) {
-    if (typeof properties.subtaskParentKey === 'string') result.add(portableRecordId('deck',properties.subtaskParentKey))
+    if (typeof properties.subtaskParentKey === 'string') result.add(nativeId('deck',properties.subtaskParentKey))
     for (const key of Object.keys(properties.checklistSubtasks || {})) {
       const taskKey = properties.cardTasks?.[key]?.taskIdentityKey
-      if (taskKey) result.add(portableRecordId('tasks',taskKey))
+      if (taskKey) result.add(nativeId('tasks',taskKey))
     }
   }
   for (const {fromId,toId} of workspace.relations || []) { result.add(fromId);result.add(toId) }
@@ -34,6 +34,29 @@ function referenceIds(workspace) {
 
 export function projectNativeIdentities(workspace, records, makeId) {
   return reconcileIdentities(workspace,records,makeId,'project')
+}
+
+/** A newly confirmed and unreferenced native item can use the normal portable
+ * projection alone. Any alias collision or link still needs the entire graph. */
+export function projectIndependentNativeCreate(workspace, records, record) {
+  const {identity,source}=record
+  if (!record.id || !identity || identity.source!==source || typeof identity.key!=='string' || nativeKey.exec(identity.key)?.[1]!==source) return null
+  const references=['nativeDependencies','nativeDependents','nativeRelatedIds']
+  if (references.some(field=>record[field]?.length)) return null
+  const projected=projectNativeIdentities({},[record]).records[0]
+  const keys=new Set([record.id,projected.id,identity.key,...(identity.aliases || []),...projected.identity.aliases])
+  for (const id of keys) if (/^native-[a-f0-9]{64}$/.test(id) && id!==projected.id) return null
+  const overlaps=(entry,id)=>keys.has(id)||keys.has(entry?.key)||entry?.aliases?.some(alias=>keys.has(alias))
+  if (workspace.identities?.some(entry=>overlaps(entry,entry.id))) return null
+  // A checklist can reference thousands of native identity keys. Compare
+  // those keys directly instead of hashing every linked task for each create.
+  const matchingNativeId=(relatedSource,key)=>relatedSource===source&&key===identity.key?projected.id:null
+  for (const id of referenceIds(workspace,matchingNativeId)) if (keys.has(id)) return null
+  for (const existing of records) {
+    if (overlaps(existing.identity,existing.id)) return null
+    for (const field of references) if (existing[field]?.some(id=>keys.has(id))) return null
+  }
+  return projected
 }
 
 export function promoteNativeIdentities(workspace, records, makeId) {

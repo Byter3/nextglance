@@ -34,7 +34,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     @Override public void onAppWidgetOptionsChanged(Context c,AppWidgetManager manager,int id,Bundle options){update(c,id);}
     @Override public void onEnabled(Context c){NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
     @Override public void onDisabled(Context c){NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
-    @Override public void onDeleted(Context c,int[] ids){try{new NativeWidgetStore(c).delete(ids);}catch(Exception ignored){}NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
+    @Override public void onDeleted(Context c,int[] ids){try{new NativeWidgetStore(c).delete(ids);var account=NativeSyncRuntime.savedAccount(c);if(account!=null){var session=NativeSyncRuntime.session(c,account.name());NativeSyncRuntime.scheduleNotes(c,session,NativeSyncRuntime.savedSettings(session));}}catch(Exception ignored){}NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
     @Override public void onRestored(Context c,int[] oldIds,int[] newIds){try{new NativeWidgetStore(c).restore(oldIds,newIds);}catch(Exception ignored){}for(int id:newIds)updateOne(c,id);NativeWidgetProjector.schedule(c);NativeWidgetRollover.reconcile(c);NativeWidgetClock.reconcile(c);}
     @Override public void onReceive(Context c,Intent intent){
         if(NativeWidgetClock.ACTION.equals(intent.getAction())){NativeWidgetClock.tick(c,goAsync());return;}
@@ -82,7 +82,9 @@ public class NativeWidgetProvider extends AppWidgetProvider {
     static boolean dark(Context c,JsonObject config){String theme=NativeWidgetPolicy.text(config,"theme","system");return "dark".equals(theme)||("system".equals(theme)&&(c.getResources().getConfiguration().uiMode&Configuration.UI_MODE_NIGHT_MASK)==Configuration.UI_MODE_NIGHT_YES);}
     static Intent action(Context context,JsonObject config,String action){
         int id=NativeWidgetPolicy.number(config,"widgetId",0),generation=NativeWidgetPolicy.number(config,"generation",0);
-        return new Intent(context,MainActivity.class).setAction(ACTION).setData(Uri.parse("nextglance-widget://instance/"+id+"/"+generation+"/"+action)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        Intent launch=new Intent(context,MainActivity.class);
+        if("create".equals(action)&&"notes".equals(NativeWidgetPolicy.text(config,"page","")))launch.putExtra("kind","note");
+        return launch.setAction(ACTION).setData(Uri.parse("nextglance-widget://instance/"+id+"/"+generation+"/"+action)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK|Intent.FLAG_ACTIVITY_CLEAR_TOP)
             .putExtra("widgetId",id).putExtra("generation",generation).putExtra("accountKey",NativeWidgetPolicy.text(config,"accountKey","")).putExtra("widgetAction",action);
     }
     static PendingIntent pending(Context c,JsonObject config,String action){return PendingIntent.getActivity(c,0,action(c,config,action),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);}
@@ -468,6 +470,18 @@ public class NativeWidgetProvider extends AppWidgetProvider {
                            NativeWidgetPresentation.Timeline timeline,int position){
         String page=NativeWidgetPolicy.text(config,"page","calendar");
         if(timeline!=null&&timeline.split())return splitTimelineRow(c,value,config,snapshot,timeline,position);
+        if("notes".equals(page)&&"item".equals(NativeWidgetPolicy.text(value,"type",""))){
+            RemoteViews sticky=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_note);
+            boolean night=dark(c,config);
+            sticky.setInt(R.id.widget_row,"setBackgroundColor",night?0xff403c2d:0xfffff2b3);
+            sticky.setTextColor(R.id.widget_row_title,night?0xfffff4c3:0xff312c20);
+            sticky.setTextColor(R.id.widget_row_subtitle,night?0xffeee6c9:0xff493f2a);
+            sticky.setTextViewText(R.id.widget_row_title,NativeWidgetPolicy.text(value,"title",""));
+            sticky.setTextViewText(R.id.widget_row_subtitle,NativeWidgetPolicy.text(value,"summary",""));
+            sticky.setInt(R.id.widget_row_subtitle,"setMaxLines",config.has("noteId")?14:3);
+            sticky.setOnClickFillInIntent(R.id.widget_row,new Intent().putExtra("recordId",NativeWidgetPolicy.text(value,"recordId","")));
+            return sticky;
+        }
         NativeWidgetPresentation.Row row=NativeWidgetPresentation.row(value,page,contentWidth);
         NativeWidgetPresentation.Cluster cluster=NativeWidgetPresentation.cluster(value,snapshot,page);
         boolean dark=dark(c,config);int ink=Color.parseColor(dark?"#eff4fb":"#243044"),muted=Color.parseColor(dark?"#c3cfde":"#435666"),color=ink;

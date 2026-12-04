@@ -130,6 +130,77 @@ public class NativeSourceViewHeaderDeviceTest {
         assertEquals(parts.get(9),read(sparse,digest,9));
     }
 
+    @Test public void speculativeDateReadsRequireTheWholeScopedResultToFit() throws Exception {
+        JsonObject empty = descriptor();
+        String header = "{\"spaces\":[]}", digest = hash(header);
+        store.execute("putHeaderPart",putArgs(empty,digest,0,1,header));
+        String revision = commit(activateArgs(empty,digest,1));
+        String first = "{\"id\":\"one\",\"title\":\"☀\"}", second = "{\"id\":\"two\"}";
+        int bytes = first.getBytes(StandardCharsets.UTF_8).length + second.getBytes(StandardCharsets.UTF_8).length;
+        SQLiteDatabase db = database.getWritableDatabase();
+        String insert = "INSERT INTO source_view_row(account,id,source,position,starts,ends,body,collection) VALUES(?,?,'calendar',?,1,3,?,?)";
+        db.execSQL(insert,new Object[]{ACCOUNT,"two",2,second,"work"});
+        db.execSQL(insert,new Object[]{ACCOUNT,"one",1,first,"work"});
+        db.execSQL(insert,new Object[]{ACCOUNT,"hidden",0,"malformed fixture body","hidden"});
+        JsonObject args = new JsonObject();
+        args.addProperty("revision",revision); args.addProperty("from",0); args.addProperty("to",4); args.addProperty("after",-1);
+        JsonArray scope = new JsonArray(); scope.add("work"); args.add("collectionIds",scope);
+        assertFalse(store.execute("rows",args).has("bytes"));
+        args.addProperty("reportBytes",true);
+        assertEquals(bytes,store.execute("rows",args).get("bytes").getAsInt());
+        args.remove("reportBytes");
+        args.addProperty("maxRows",2); args.addProperty("maxBytes",bytes);
+        JsonObject exact = store.execute("rows",args);
+        assertEquals(bytes,exact.get("bytes").getAsInt());
+        assertEquals("one",exact.getAsJsonArray("records").get(0).getAsJsonObject().get("id").getAsString());
+        assertEquals("two",exact.getAsJsonArray("records").get(1).getAsJsonObject().get("id").getAsString());
+        args.addProperty("maxBytes",bytes-1);
+        assertTrue(store.execute("rows",args).get("overBudget").getAsBoolean());
+        args.addProperty("maxRows",0);
+        args.remove("collectionIds");
+        JsonObject dense = store.execute("rows",args);
+        assertTrue(dense.get("overBudget").getAsBoolean());
+        assertEquals(0,dense.getAsJsonArray("records").size());
+        assertFalse(dense.has("after"));
+        args.addProperty("from",4); args.addProperty("to",5); args.addProperty("maxBytes",0);
+        JsonObject none = store.execute("rows",args);
+        assertEquals(0,none.getAsJsonArray("records").size());
+        assertEquals(0,none.get("bytes").getAsInt());
+        args.addProperty("revision","stale fixture revision");
+        assertThrows(Exception.class,()->store.execute("rows",args));
+    }
+
+    @Test public void overloadedPrefetchReturnsOnlyVerifiedUnpaddedCoverageInEitherDirection() throws Exception {
+        long day=86_400_000L;
+        JsonObject empty=descriptor();
+        String header="{\"spaces\":[]}",digest=hash(header);
+        store.execute("putHeaderPart",putArgs(empty,digest,0,1,header));
+        String revision=commit(activateArgs(empty,digest,1));
+        SQLiteDatabase db=database.getWritableDatabase();
+        String insert="INSERT INTO source_view_row(account,id,source,position,starts,ends,body) VALUES(?,?,'calendar',?,?,?,?)";
+        long[] times={day/2,8*day,16*day-day/2};
+        for (int i=0;i<times.length;i++)
+            db.execSQL(insert,new Object[]{ACCOUNT,"r"+i,i,times[i],times[i]+1,"{\"id\":\"r"+i+"\"}"});
+        JsonObject input=new JsonObject();
+        input.addProperty("revision",revision);input.addProperty("from",-day);input.addProperty("to",17*day);input.addProperty("after",-1);
+        input.addProperty("maxRows",1);input.addProperty("maxBytes",196608);
+        assertTrue(store.execute("rows",input).get("overBudget").getAsBoolean());
+        for (int direction : new int[]{1,-1}) {
+            input.addProperty("edgeDirection",direction);
+            JsonObject result=store.execute("rows",input);
+            assertEquals(direction==1 ? 0 : 12*day,result.get("coveredFrom").getAsLong());
+            assertEquals(direction==1 ? 4*day : 16*day,result.get("coveredTo").getAsLong());
+            assertEquals(1,result.getAsJsonArray("records").size());
+            assertEquals(direction==1?"r0":"r2",result.getAsJsonArray("records").get(0).getAsJsonObject().get("id").getAsString());
+        }
+        input.addProperty("maxRows",3);
+        JsonObject full=store.execute("rows",input);
+        assertFalse(full.has("coveredFrom"));assertFalse(full.has("coveredTo"));assertEquals(3,full.getAsJsonArray("records").size());
+        input.addProperty("maxRows",0);
+        JsonObject dense=store.execute("rows",input);
+        assertTrue(dense.get("overBudget").getAsBoolean());assertFalse(dense.has("coveredFrom"));assertEquals(0,dense.getAsJsonArray("records").size());
+    }
+
     @Test public void invalidOrIncompleteGenerationCannotReplaceOrCorruptThePublishedWorkspace() throws Exception {
         final String oldBody = "{\"previous\":\"✓\"}", newBody = "{\"next\":\"🧭\"}";
         final String oldDigest = hash(oldBody), newDigest = hash(newBody);

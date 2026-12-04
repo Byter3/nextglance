@@ -25,6 +25,9 @@ export function createWidgetPublisher({host, current, now=Date.now, timeZone='UT
       const publication=widgetPublication(permitted,saved.configs,{accountKey:value.accountKey,now:now(),timeZone,locale,sourceRevision:value.sourceRevision,metadataRevision:value.state.revision,acknowledgedEditWatermark:value.acknowledgedEditWatermark})
       if(closed||!value.isCurrent())return
       await host.publish({accountKey:value.accountKey,revision:saved.revision,publicationToken:saved.publicationToken,...publication})
+      const notes=saved.configs.filter(config=>config.page==='notes')
+      if(notes.length&&!closed&&value.isCurrent()&&value.enrichNotes)
+        await value.enrichNotes(permitted,notes,{accountKey:value.accountKey,now:now(),timeZone,locale})
     }catch{/* A disposable widget snapshot cannot fail an acknowledged save. */}
     finally{running=false;if(pending&&!closed)schedule()}
   }

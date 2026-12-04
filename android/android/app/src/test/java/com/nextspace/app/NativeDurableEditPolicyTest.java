@@ -56,6 +56,18 @@ public class NativeDurableEditPolicyTest {
         return new NativeSourceTransport.Reply(200, "test", Map.of(), body.getBytes(StandardCharsets.UTF_8));
     }
 
+    @Test public void confirmedNoteRetriesOnlySelectedTagsOnItsOwnFile()throws Exception{
+        var entry=entry("notes","createNote","{\"id\":\"folder\",\"remote\":{\"category\":\"\"}}","{\"tagIds\":[\"12\"]}",null);
+        var policy=new NativeDurableEditPolicy(ACCOUNT,entry,true);
+        policy.restoreCreatedNote("17");policy.marked();
+        String root=SERVER+"/remote.php/dav/systemtags-relations/files/";
+        assertTrue(policy.request("direct",effect(root+"17/12","PUT","{}","")).writes());
+        assertThrows(NativeLoginFlow.Failure.class,()->policy.request("direct",effect(root+"19/12","PUT","{}","")));
+        assertThrows(NativeLoginFlow.Failure.class,()->policy.request("direct",effect(root+"17/91","PUT","{}","")));
+        assertThrows(NativeLoginFlow.Failure.class,()->policy.request("direct",effect(root+"17/12","DELETE","{}",null)));
+        assertThrows(NativeLoginFlow.Failure.class,()->policy.request("direct",effect(SERVER+"/index.php/apps/notes/api/v1/notes","POST","{}","{}")));
+    }
+
     @Test public void stableCalDavCreationNeedsDurableMarkerAndCreateCondition() throws Exception {
         String href = TASKS + ID + ".ics";
         JsonObject row = entry("tasks", "createTask", "{\"id\":\"list\",\"remote\":{\"href\":\"" + TASKS + "\"}}",

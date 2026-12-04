@@ -36,13 +36,20 @@ final class NativeBackgroundStatus {
     }
 
     static JsonObject aggregate(JsonObject caldav, JsonObject deck) {
+        return aggregate(caldav,deck,null);
+    }
+
+    static JsonObject aggregate(JsonObject caldav, JsonObject deck, JsonObject notes) {
         JsonObject out = new JsonObject(), sources = new JsonObject();
-        sources.add("caldav", caldav);sources.add("deck", deck);out.add("sources", sources);
+        sources.add("caldav", caldav);sources.add("deck", deck);
+        if(notes!=null)sources.add("notes",notes);
+        out.add("sources",sources);
+        var families=notes!=null?List.of(caldav,deck,notes):List.of(caldav,deck);
         out.addProperty("supported", true);
-        List<JsonObject> enabled = List.of(caldav, deck).stream().filter(value -> value.get("enabled").getAsBoolean()).toList();
+        List<JsonObject> enabled = families.stream().filter(value -> value.get("enabled").getAsBoolean()).toList();
         out.addProperty("scheduled", !enabled.isEmpty() && enabled.stream().allMatch(value -> value.get("scheduled").getAsBoolean()));
-        latest(out, "lastAttemptAt", "lastAttemptAt", List.of(caldav, deck));
-        latest(out, "lastSuccessAt", "downloadedAt", List.of(caldav, deck));
+        latest(out, "lastAttemptAt", "lastAttemptAt", families);
+        latest(out, "lastSuccessAt", "downloadedAt", families);
         // Aggregate usable freshness cannot hide a family which has never published.
         if (!enabled.isEmpty() && enabled.stream().allMatch(value -> value.has("readGenerationAt"))) {
             out.addProperty("readGenerationAt", enabled.stream().map(value -> value.get("readGenerationAt").getAsString()).min(java.util.Comparator.comparing(Instant::parse)).orElseThrow());

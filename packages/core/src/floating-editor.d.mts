@@ -5,5 +5,5 @@ interface DestinationChoice {title:string; target:{collectionId:string;stackId?:
 
 export function floatingEditorChoices(catalog:Pick<WidgetCatalog,'sources'|'statuses'|'tags'|'projects'>, config:WidgetConfig):{
   sources:EditorChoice[]; statuses:EditorChoice[]; tags:EditorChoice[]; savedGroups:string[]
-  destinations:Record<'event'|'task'|'card',DestinationChoice[]>
+  destinations:Record<'event'|'task'|'card'|'note',DestinationChoice[]>
 }

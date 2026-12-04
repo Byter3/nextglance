@@ -7,8 +7,10 @@ export function plannerSettings(input?: Partial<PlannerSettings>): PlannerSettin
 export function showCompletedForView(settings: Partial<PlannerSettings>, view?: PlannerView): boolean
 export function filterCompletedWork(records:WorkspaceRecord[],relations?:Relation[],view?:PlannerView,showCompleted?:boolean):WorkspaceRecord[]
 export function plannerAssignmentAndQueryMatch(record:WorkspaceRecord,settings:Pick<PlannerSettings,'assignment'|'includeUnassigned'|'unassignedBoardIds'>,username:string|undefined,normalizedQuery:string):boolean
-export function selectPlanner(state: State, overrides?: Partial<PlannerSettings> & {query?: string; now?: Date|string; statusIds?:string[];completedDays?:number|null;boardCompletedDays?:number|null}): PlannerModel
-export function countPlannerActions(state: State, overrides?: Partial<PlannerSettings> & {query?: string;statusIds?:string[]}): number
+export function agendaPreview(records:WorkspaceRecord[],rankFor:(record:WorkspaceRecord)=>number|null,breakTie?:(a:WorkspaceRecord,b:WorkspaceRecord)=>number):{records:WorkspaceRecord[];count:number}
+export function plannerSelectionIndex(workspace:Workspace, records:WorkspaceRecord[]):{records:WorkspaceRecord[];membership:ReturnType<typeof import('./organization-tags.mjs').organizationMembership>;relations:Relation[]}
+export function selectPlanner(state: State, overrides?: Partial<PlannerSettings> & {query?: string; now?: Date|string; statusIds?:string[];completedDays?:number|null;boardCompletedDays?:number|null},index?:ReturnType<typeof plannerSelectionIndex>): PlannerModel
+export function countPlannerActions(state: State, overrides?: Partial<PlannerSettings> & {query?: string;statusIds?:string[]},index?:ReturnType<typeof plannerSelectionIndex>): number
 export function scopeRecordIds(workspace: Workspace, records: WorkspaceRecord[], scopeId: string): Set<string>
 export function scopeMembership(workspace: Workspace, scopeId: string, availableIds?: string[]): {collectionIds: Set<string>; explicit: Set<string>}
 export function boardCollectionsForScope(workspace: Workspace, records: WorkspaceRecord[], collections: Collection[], scopeId: string): Collection[]

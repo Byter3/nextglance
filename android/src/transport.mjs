@@ -79,7 +79,13 @@ export function createSsoFetch(native, account, capabilities) {
     if (options.body != null && typeof options.body !== 'string') throw fail('Unsupported native request body.', 'VALIDATION')
     if (options.body && new TextEncoder().encode(options.body).length > MAX_BYTES) throw fail('Request exceeds the mobile size limit.', 'LIMIT')
     if(method==='SEARCH'&&supportsReport)checkFileSearch(account,url,options.body)
-    else if (method === 'REPORT' && supportsReport) checkCalendarQuery(headers, options.body)
+    else if (method === 'REPORT' && supportsReport) {
+      const root=accountUrl(account,normalizeServerUrl(account.serverUrl)+'/remote.php/dav/files/'+encodeURIComponent(account.username)+'/')
+      if(url===root || url+'/'===root) {
+        const pattern=/^<\?xml version="1\.0"\?><oc:filter-files xmlns:d="DAV:" xmlns:oc="http:\/\/owncloud\.org\/ns" xmlns:nc="http:\/\/nextcloud\.org\/ns"><d:prop><oc:fileid\/><\/d:prop><oc:filter-rules><oc:systemtag>[1-9]\d{0,15}<\/oc:systemtag><\/oc:filter-rules><d:limit><d:nresults>500<\/d:nresults><nc:firstresult>\d{1,5}<\/nc:firstresult><\/d:limit><\/oc:filter-files>$/
+        if(typeof options.body!=='string'||!pattern.test(options.body))throw fail('Invalid Notes tag report.','VALIDATION')
+      } else checkCalendarQuery(headers, options.body)
+    }
     else if (!READ_METHODS.has(method)) {
       const path = new URL(url).pathname
       if (method === 'MKCOL' || path.includes('/remote.php/dav/files/')) checkMetadataWrite(account, url, method, headers, options.body)

@@ -6,7 +6,7 @@ Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending
 
 ## 1. Get the server package
 
-Download **NextGlance-0.6.56-Nextcloud.tar.gz** from the release assets. It contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. Continue with step 2 if you have downloaded it. [GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+Use the local **NextGlance-0.6.60-Nextcloud.tar.gz** archive and its companion checksum from `web/release/`. The GitHub source checkout can also produce this archive with the commands below. The package contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. If you need the earlier 0.6.56 package, its download is on GitHub. [0.6.60 release record and checksum](../docs/RELEASES.md) · [0.6.56 GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 ### Building from source
 
@@ -31,17 +31,17 @@ The package command writes the archive and its companion `.sha256` file to `web/
 
 You need administrator shell access and a configured writable custom-app directory. Nextcloud 34 requires PHP 8.2–8.5; Nextcloud 35 requires PHP 8.3–8.5. The web server and `occ` CLI must use compatible PHP. Optional Deck, Notes and Collectives apps must be enabled for the test user to use those integrations. Calendar/Tasks data and Files permissions remain native. See [Nextcloud's custom-app directory configuration](https://docs.nextcloud.com/server/stable/admin_manual/configuration_server/config_sample_php_parameters.html#apps-paths).
 
-Copy the archive to the server. Under Linux, compute its SHA-256 digest and compare it with the Nextcloud archive entry for 0.6.56 before extracting. For an archive you built yourself, compare against the companion checksum from your build. [Release checksums](../docs/RELEASES.md)
+Copy the archive and its companion checksum to the server. Verify the SHA-256 digest before extracting.
 
 The commands below assume a first installation at `/var/www/nextcloud`, a custom directory at `custom_apps/`, and web user `www-data`. Adapt these to your installation. Docker/AIO uses the persistent mapped custom-app volume and runs `occ` inside the Nextcloud container. For an existing installation, use the update procedure in step 4.
 
 ```bash
 cd /tmp
-sha256sum NextGlance-0.6.56-Nextcloud.tar.gz
-tar -tzf NextGlance-0.6.56-Nextcloud.tar.gz
+sha256sum -c NextGlance-0.6.60-Nextcloud.tar.gz.sha256
+tar -tzf NextGlance-0.6.60-Nextcloud.tar.gz
 # Check that every entry is under nextglance/ before extracting.
 sudo mkdir -p /var/www/nextcloud/custom_apps
-sudo tar -xzf NextGlance-0.6.56-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo tar -xzf NextGlance-0.6.60-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
 sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
 ```
@@ -52,7 +52,8 @@ The release archive is unsigned. Keep your normal Nextcloud file permissions and
 
 Sign in normally, refresh Nextcloud and choose **NextGlance** in its app navigation. No additional password is requested. Check:
 
-- Native header/theme stay intact; Overview, Calendar, Timeline, Board and List open.
+- The native header and theme stay intact when opening Overview, Calendar, Timeline, Board, List and Notes.
+- Open Notes and create a tagged note in a nested category using a test account. Open the saved note in Nextcloud Notes, then check its folder, contents and Files tags.
 - Expected sources and Spaces load. Planner metadata remains in `/Workspace/Nextspace/`; no account data is copied from another client.
 - On disposable test items, try a supported edit and verify it in the native Nextcloud app. Then verify a Space/group change in another current NextGlance client.
 - Create a test task with a dependency from the current Space. Check the link in the new task’s inspector and try assigning a tag name already loaded from another task list.

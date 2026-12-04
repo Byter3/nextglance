@@ -1,3 +1,18 @@
+import {validDay} from './calendar-date-context.mjs'
+
+const deckTimestamp = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d{1,3})?)?(?:Z|[+-]\d{2}:\d{2})$/
+
+function deckBoundaryInstant(value) {
+  if (value == null || value === '') return null
+  if (typeof value !== 'string' || !deckTimestamp.test(value) || !validDay(value.slice(0, 10)) || Number(value.slice(11, 13)) >= 24) return NaN
+  return Date.parse(value)
+}
+
+export function deckDateRangeMatches(saved, current) {
+  if (!saved || !current) return false
+  return ['start', 'due'].every(field => deckBoundaryInstant(saved[field]) === deckBoundaryInstant(current[field]))
+}
+
 /** A Deck description draft owns only its original Markdown field. */
 export function deckDescriptionMatches(baseDescription, currentDescription) {
   return typeof baseDescription === 'string' && baseDescription === (currentDescription ?? '')
@@ -24,6 +39,13 @@ export function recoverLocalEdit({base, desired, current}) {
 export function canRetryRecordEdit(baseline, fresh, patches) {
   if (!fresh || fresh.readonly || fresh.id !== baseline.id || fresh.source !== baseline.source || fresh.collectionId !== baseline.collectionId) return false
   const fields = new Set(patches.flatMap(Object.keys))
+  if (baseline.source === 'deck' && (fields.has('start') || fields.has('due'))) {
+    const stack = baseline.stackId ?? baseline.remote?.stackId
+    const freshStack = fresh.stackId ?? fresh.remote?.stackId
+    if (stack == null || freshStack == null || String(stack) !== String(freshStack) || !deckDateRangeMatches(baseline, fresh)) return false
+    fields.delete('start')
+    fields.delete('due')
+  }
   return [...fields].every(field => JSON.stringify(fresh[field]) === JSON.stringify(baseline[field]))
 }
 

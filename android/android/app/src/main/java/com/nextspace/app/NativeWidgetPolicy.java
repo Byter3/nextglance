@@ -5,7 +5,7 @@ import java.util.Set;
 
 /** Native envelope/intent fences only. Planner selection and business rules stay in shared core. */
 final class NativeWidgetPolicy {
-    static final Set<String> PAGES=Set.of("overview","calendar","timeline","board","list");
+    static final Set<String> PAGES=Set.of("overview","calendar","timeline","board","list","notes");
     static String text(JsonObject value,String key,String fallback){try{return value.has(key)&&value.get(key).isJsonPrimitive()?value.get(key).getAsString():fallback;}catch(Exception error){return fallback;}}
     static int number(JsonObject value,String key,int fallback){try{return value.get(key).getAsBigDecimal().intValueExact();}catch(Exception error){return fallback;}}
     static boolean flag(JsonObject value,String key,boolean fallback){try{return value.get(key).getAsBoolean();}catch(Exception error){return fallback;}}

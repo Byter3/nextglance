@@ -43,7 +43,7 @@ test('Notes commits deletions and the first page timestamp only after complete p
   }
 })
 
-test('an exact unpaged Notes 304 retains contents, refreshes file tags and respects older API permissions', async () => {
+test('an exact unpaged Notes 304 leaves tag verification to the separate explicit read and respects older API permissions', async () => {
   const {client, calls} = fixture([
     () => response([note(1)], {ETag:'"complete"', 'X-Notes-API-Versions':'1.3'}),
     () => new Response(null, {status:304, headers:{'X-Notes-API-Versions':'1.1'}}),
@@ -51,15 +51,19 @@ test('an exact unpaged Notes 304 retains contents, refreshes file tags and respe
     () => response([note(2)]),
   ])
   let tag='Original'
-  client.primeFileMetadata([{source:'notes', remote:{nativeId:1}, fileTags:[{title:tag}]}])
-  client.fileTags = async () => [{title:tag}]
+  client.primeFileMetadata([{id:client.id('notes',1),source:'notes', remote:{nativeId:1}, fileTags:[{title:tag}]}])
+  let tagReads=0
+  client.fileTags = async () => {tagReads++;return [{title:tag}]}
   const first = await client.readNotes()
   assert.equal(first.records[0].readonly, false)
   tag='Revised'
   const next = await client.readNotes()
   assert.equal(calls[0].url.href, calls[1].url.href)
   assert.equal(calls[1].headers.get('If-None-Match'), '"complete"')
-  assert.deepEqual(next.records[0].tags, ['Favorite','Revised'])
+  assert.deepEqual(next.records[0].tags, ['Favorite','Original'])
+  assert.equal(tagReads,0)
+  assert.deepEqual((await client.readNoteTags(next.records[0])).tags,[{title:'Revised'}])
+  assert.equal(tagReads,1)
   assert.equal(next.records[0].readonly, true)
   assert.equal(next.records[0].body, 'Text 1')
   await assert.rejects(client.readNotes(), {code:'PERMISSION'})
@@ -102,4 +106,55 @@ test('revoking Notes during a pruned read fences the late reply and the next req
   const restored = await client.readNotes()
   assert.deepEqual(restored.records.map(row => row.fileId), ['2'])
   assert.equal(calls[2].url.searchParams.has('pruneBefore'), false)
+})
+
+test('2,049 notes reopen as summaries and five callers opening one note share a body read', async () => {
+  const summaries=Array.from({length:2049},(_,i)=>({id:i+1,title:`Note ${i+1}`,category:'Production/Reviews',favorite:false,etag:`v${i+1}`}))
+  let listRequests=0, fullBodies=0, tagRequests=0
+  const client=new NextcloudClient({serverUrl:'https://cloud.example.test',username:'reader',appPassword:'fixture'}, {
+    fetch:async(url, options)=>{
+      const target=new URL(url)
+      if (target.pathname.endsWith('/notes/12')) {
+        fullBodies++
+        return response({...summaries[11], content:'Native text'})
+      }
+      if (options.method==='PROPFIND') {tagRequests++;throw new Error('Unrequested tag listing')}
+      listRequests++
+      assert.equal(target.searchParams.get('exclude'),'content')
+      if (target.searchParams.get('pruneBefore')) return response(summaries.map(({id})=>({id})),{'Last-Modified':laterStamp})
+      const offset=Number(target.searchParams.get('chunkCursor')??0)
+      return response(summaries.slice(offset,offset+200),{'Last-Modified':firstStamp,...(offset+200<summaries.length?{'X-Notes-Chunk-Cursor':String(offset+200)}:{})})
+    },
+  })
+  client.primeFileMetadata(summaries.slice(0,80).map(({id})=>({id:client.id('notes',id),source:'notes',remote:{nativeId:id},fileTags:[{title:'Favorite',id:'8'}]})))
+  const first=await client.readNotes()
+  assert.equal(first.records.length,2049)
+  assert.equal(listRequests,11)
+  assert.equal(fullBodies,0)
+  const selected=first.records[11]
+  assert.equal('body' in selected,false)
+  assert.equal(selected.favorite,false)
+  assert.deepEqual(selected.tags,['Favorite'])
+  const details=await Promise.all(Array.from({length:5},()=>client.readNote(selected)))
+  assert.ok(details.every(detail=>detail.content==='Native text'))
+  const next=await client.readNotes()
+  assert.equal(listRequests,12)
+  assert.equal(fullBodies,1)
+  assert.equal(tagRequests,0)
+  assert.equal(next.records[11].body,'Native text')
+})
+
+test('a saved row from another account cannot prime a same-numbered note body or tags',async()=>{
+  const {client}=fixture([()=>response([{id:12,title:'Public inventory',etag:'v',category:''}])])
+  client.primeFileMetadata([{id:'other-account:notes:12',source:'notes',remote:{nativeId:12},body:'Other text',etag:'v',fileTags:[{title:'Other tag'}]}])
+  const {records}=await client.readNotes()
+  assert.equal(records[0].body,undefined)
+  assert.equal(records[0].fileTags,undefined)
+})
+
+test('a successfully verified empty Notes inventory exposes the native root for first capture',async()=>{
+  const {client}=fixture([()=>response([])])
+  const result=await client.readNotes()
+  assert.deepEqual(result.records,[])
+  assert.deepEqual(result.collections,[{id:client.id('notes','category:'),source:'notes',title:'Uncategorized (default)',remote:{category:''}}])
 })

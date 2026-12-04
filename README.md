@@ -6,11 +6,14 @@ This is an **early development project**, licensed **AGPL-3.0-or-later** for pro
 
 - **Using the app:** [short illustrated guide](docs/GETTING-STARTED.md).
 - **Android home screen:** [illustrated widget examples](docs/WIDGET-EXAMPLES.md).
-- **Download 0.6.56** for Windows (portable executable), Android (debug APK) or Nextcloud Server (installable archive). [GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Release notes](docs/RELEASE-NOTES-0.6.56.md) · [Package checksums](docs/RELEASES.md)
+- **Current source is 0.6.60.** This includes Notes, typed item windows, Android resume checks and faster planner pages. [Changes since 0.6.56](docs/RELEASE-NOTES-0.6.60.md) · [Maintainer handoff](docs/MAINTAINER-HANDOFF.md)
+- **Packages.** The 0.6.60 builds are local. GitHub hosts the 0.6.56 Windows portable, Android debug APK and installable Nextcloud archive. [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Package checksums](docs/RELEASES.md)
 - **Development:** [architecture](docs/PLATFORM-ARCHITECTURE.md), [verification](docs/VERIFICATION.md), [Windows](win/README.md), [Android](android/README.md), [Nextcloud app](web/README.md), [manual server installation](web/DEPLOYMENT.md).
 - **Behavior authority:** [specification](specs/BEHAVIOR_SPEC.md), [feature parity](specs/FEATURE_PARITY.md), [shared test vectors](specs/TEST_VECTORS.json). Read [AGENTS.md](AGENTS.md) before changing clients.
 
 On Windows, drag the start or end of an editable Calendar range to resize it. You can also keep a view or a single item in a floating window. On Android, the cloud icon shows edits waiting for upload. Home widgets let you choose a Space, sources and Calendar layout. On all three clients, open an item’s labeled tabs to see its schedule, related work and attachments. Deck cards also have a Comments tab.
+
+Open **Notes** after **List** to search your notes, filter by folder, favourite or Files tag, or write a quick note. A folder such as `Production/Reviews` creates that category in Nextcloud Notes. Windows and Android can display a Notes collection or a single note. On Windows, a task window shows completion and due information, an event window shows its booking, and a Deck card window shows its explicit subtasks.
 
 ## Repository
 
@@ -65,4 +68,4 @@ node scripts/check-repository.mjs --staged
 
 The source check inspects Git candidates (or the exact staged blobs), rejects common private/generated paths and secret formats, and reports locations without copying secret values. It complements manual review; it cannot recognize every personal title or credential. Changes to application behavior follow the shared spec and focused checks in [verification](docs/VERIFICATION.md).
 
-Public binary distribution additionally needs a complete dependency notice inventory, appropriate signing and live-platform acceptance. The current Android artifact is a development APK. Source is available at [Byter3/nextglance](https://github.com/Byter3/nextglance); the packages recorded in the release evidence remain local artifacts.
+Public binary distribution additionally needs a complete dependency notice inventory, appropriate signing and live-platform acceptance. The current Android artifact is a development APK. Each release entry records where its packages are available. [Release history](docs/RELEASES.md)

@@ -1,5 +1,6 @@
 import {createPerformanceDiagnostics, diagnosticDurationMs} from '@nextspace/core/performance-diagnostics.mjs'
 import {createPublicState,isFreshnessFrame,sameSyncControls} from './publication.mjs'
+import {createViewSnapshotReader} from './view-snapshot.mjs'
 import {createDiagnosticCheckpoint} from '../diagnostic-checkpoint.mjs'
 import {COMMANDS,EFFECTS,USER_ACTION_COMMANDS,WORKER_PROTOCOL,checkedCall,checkedFileEffect,checkedExternalUrl,createRpc,fail,wireError} from './protocol.mjs'
 
@@ -8,6 +9,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
   let ownerEpoch=Date.now(),worker,rpc,session,failed,disposed=false,startPending,readyControl,diagnosticGeneration=0,recordingOrigin=0
   let states=createPublicState(),fallback,sync,publishTimer,pendingFull=false,needsResnapshot=false,durationTimer
   const listeners=new Map(),syncListeners=new Set(),fileQueues=new Map()
+  const readViewSnapshot=createViewSnapshotReader()
   const platform=isNative?'android':'preview'
   const diagnostics=createPerformanceDiagnostics({now,wallNow,platform,appVersion,canSaveFile:typeof saveDiagnostics==='function'})
   const storage=isNative?diagnosticStorage:undefined
@@ -83,14 +85,15 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
         }
         subscription.session=undefined
         try{
-          listener(snapshot())
+          listener(snapshot(subscription.readonlyRows))
           if(state&&!failed&&!needsResnapshot){subscription.session=session;subscription.sync=sync}
         }catch{}
       }
     },0)
   }
-  function snapshot(){
-    const value=states.read()||(fallback?structuredClone(fallback):undefined)
+  function snapshot(readonlyRows=false){
+    const current=states.peek()
+    const value=readonlyRows&&current&&!failed&&!needsResnapshot?readViewSnapshot(current):states.read()||(fallback?structuredClone(fallback):undefined)
     if(value&&sync)value.deviceSync=structuredClone(sync)
     if(value&&failed){
       value.records=value.records.map(record=>({...record,readonly:true}));value.collections=value.collections.map(collection=>({...collection,readonly:true}));value.nativeOperations=[];value.nativeWriteSources=[]
@@ -106,8 +109,11 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     else stopDiagnostics('background')
     publish()
   }
+  function requirePublished(value){
+    if(!value?.$nextglanceState||!states.peek()||value.$nextglanceState>states.sequence)throw fail('The background state has not arrived.','STATE_GAP')
+  }
   const decode=value=>{
-    if(value?.$nextglanceState){const state=snapshot();if(!state||value.$nextglanceState>states.sequence)throw fail('The background state has not arrived.','STATE_GAP');return {...state,...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}}
+    if(value?.$nextglanceState){requirePublished(value);return {...snapshot(),...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}}
     if(value&&typeof value==='object'&&value.state?.$nextglanceState)return {...value,state:decode(value.state)}
     return value
   }
@@ -192,11 +198,14 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       })()
     })
     if(!failed)send({type:'init',isNative,hostAvailable,appVersion,hint,timeZone,locale})
-    startPending=ready.then(()=>rpc.call('getState')).then(decode).catch(error=>{crash(error);throw error})
+    // Keep only readiness here. Each actual caller gets its own detached copy.
+    startPending=ready.then(()=>rpc.call('getState')).then(requirePublished).catch(error=>{crash(error);throw error})
     void startPending.catch(()=>{})
     return startPending
   }
   const call=async(method,...args)=>{
+    if((method==='readCalendarWindow'||method==='readSavedCalendarWindow') && args[0]?.publishOnly && !listeners.size)
+      args=[{...args[0],publishOnly:false}]
     if(failed){
       if(['refresh','retryConnection'].includes(method)){worker?.terminate();startPending=undefined;await start()}
       else if(method==='resumeSync')return snapshot()
@@ -210,8 +219,8 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       const picked=await call('chooseDeckAttachment',input)
       return picked.cancelled?picked:call('finishDeckAttachment',input)
     },
-    getState:async()=>{if(failed&&snapshot())return snapshot();await start();return snapshot()},
-    subscribe(listener,onFreshness){listeners.set(listener,{onFreshness});return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
+    getState:async()=>{if(!failed || !states.peek()&&!fallback)await start();return snapshot()},
+    subscribe(listener,onFreshness,{readonlyRows=false}={}){listeners.set(listener,{onFreshness,readonlyRows});return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
     startDiagnostics(){++diagnosticIntent;recordingOrigin=timeOrigin()+now();const result=diagnostics.start();armDuration(0);checkpoint?.save();diagnosticControl();diagnosticChange();return result},
     stopDiagnostics:()=>stopDiagnostics(),clearDiagnostics,getDiagnostics:()=>diagnostics.summary(),readDiagnostics:()=>diagnostics.read(),getDiagnosticHistory:()=>diagnostics.recentFailures(),recordDiagnostic,
     saveDiagnostics:async()=>saveDiagnostics?saveDiagnostics(diagnostics.read()):{saved:false},copyDiagnostics:async()=>copyDiagnostics?copyDiagnostics(diagnostics.read()):{copied:false},

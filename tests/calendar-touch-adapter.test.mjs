@@ -2,10 +2,37 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createRequire} from 'node:module'
 import {usePlannerTouch} from '../packages/ui/src/usePlannerTouch.ts'
-import {calendarTouchEligible,panCalendarVertical} from '../packages/ui/src/calendarTouchSurface.ts'
+import {calendarTouchEligible,createCalendarScrollSync,panCalendarVertical} from '../packages/ui/src/calendarTouchSurface.ts'
 const {createRenderer,shallowRef}=createRequire(new URL('../packages/ui/package.json',import.meta.url))('vue')
 if(typeof globalThis.requestAnimationFrame!=='function')globalThis.requestAnimationFrame=()=>0
 if(typeof globalThis.cancelAnimationFrame!=='function')globalThis.cancelAnimationFrame=()=>{}
+
+test('large rebases synchronize all three viewports without reading layout after writes or echoing native scroll events',()=>{
+  const sync=createCalendarScrollSync(),accesses=[]
+  const surfaces=Array.from({length:3},()=>({
+    position:0,
+    get scrollLeft(){accesses.push('read');return this.position},
+    set scrollLeft(value){accesses.push('write');this.position=Math.min(1000,value)},
+  }))
+  const [hours,heading,allDay]=surfaces
+  for(const left of [420,840,120,540,960,240,660,90,660,240,960,540,120,840,420,0]){
+    accesses.length=0
+    sync.apply(left,surfaces)
+    assert.deepEqual(accesses,['read','read','read','write','write','write'])
+    for(const surface of surfaces)assert.equal(sync.acknowledge(surface,surface.scrollLeft),true)
+  }
+  sync.apply(800,surfaces)
+  heading.position=125 // User reverses before the browser delivers the mirrored scroll.
+  assert.equal(sync.acknowledge(heading,125),false)
+  sync.apply(125,surfaces,heading)
+  assert.deepEqual(surfaces.map(surface=>surface.position),[125,125,125])
+  assert.equal(sync.acknowledge(allDay,125),true)
+  sync.apply(1005,surfaces)
+  assert.equal(sync.acknowledge(hours,1000),false,'native clamp is delivered')
+  let verticalReads=0
+  panCalendarVertical({get scrollTop(){verticalReads++;return 50}},undefined,hours,0)
+  assert.equal(verticalReads,0,'horizontal flick does not read or write vertical scroll')
+})
 
 function fixture(t){
   t.mock.timers.enable({apis:['setTimeout','Date'],now:1000})

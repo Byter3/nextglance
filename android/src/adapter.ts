@@ -27,7 +27,7 @@ export interface MobileState extends State {
 export interface MobileWorkspaceApi extends WorkspaceApi {
   takeWidgetAction():Promise<{action:WidgetIntent;config:WidgetConfig;accountKey:string;state?:State}|null>
   isNative: boolean
-  subscribe(listener: (state: MobileState) => void, onFreshness?: (update: SourceFreshnessUpdate) => boolean): () => void
+  subscribe(listener: (state: MobileState) => void, onFreshness?: (update: SourceFreshnessUpdate) => boolean, options?: {readonlyRows?: boolean}): () => void
   dispose(): void
   getState(): Promise<MobileState>
   refresh(): Promise<MobileState>
@@ -81,6 +81,7 @@ export function createAndroidApi(): MobileWorkspaceApi {
     ...(!isNative?{'native.chooseAttachment':(args:any)=>previewAttachments!.chooseAttachment(args),'native.uploadAttachment':(args:any)=>previewAttachments!.uploadAttachment(args)}:{}),
     'network.status':()=>isNative?Network.getStatus():Promise.resolve({connected:navigator.onLine,connectionType:'unknown'}),
     'browser.open':async(url:string)=>{if(isNative)await Browser.open({url});else window.open(url,'_blank','noopener,noreferrer')},
+    'hints.navigation':(account:MobileAccountIdentity,scopeId:string)=>launchHints.navigation(account,scopeId),
     'hints.save':(key:string,theme:unknown)=>launchHints.save(key,theme),
     'hints.clear':(key?:string)=>launchHints.clear(key),
     'planner.export':(document:string)=>isNative?native.exportPlanner({document:checkedPlannerExport(document)}):savePlannerInBrowser(document),

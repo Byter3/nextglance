@@ -16,7 +16,8 @@ watch(measured,element=>{
 },{flush:'post'})
 onBeforeUnmount(()=>observer?.disconnect())
 const height=computed(()=>props.comfortable?48:38)
-const model=computed(()=>floatingTimeline(props.view,props.today,props.minute,props.focus,plotWidth.value,height.value,props.foldedParents))
+const model=computed(()=>floatingTimeline(props.view,props.today,props.focus,plotWidth.value,height.value,props.foldedParents))
+const clockPosition=computed(()=>model.value.todayIndex<0 ? undefined : (model.value.todayIndex+props.minute/1440)/model.value.days*100)
 const percent=(value:number)=>value/model.value.days*100+'%'
 </script>
 <template>
@@ -36,7 +37,7 @@ const percent=(value:number)=>value/model.value.days*100+'%'
         <div v-if="expanded && model.events.overflow.length" class="event-overflow"><button v-for="event in model.events.overflow" :key="event.record.id" @click="emit('select',event.record.id)">{{event.record.title}}</button></div>
         <div class="tracks">
           <div class="plot-overlay" aria-hidden="true">
-            <span v-if="model.now!==undefined" class="timeline-now" :style="{left:model.now+'%'}"/>
+            <span v-if="clockPosition!==undefined" class="timeline-now" :style="{left:clockPosition+'%'}"/>
             <svg v-if="model.links.length" class="arrows" width="100%" height="100%" :viewBox="'0 0 '+plotWidth+' '+model.rows.length*height" preserveAspectRatio="none">
               <defs><marker id="arrow-tip" orient="auto" markerUnits="userSpaceOnUse" markerWidth="7" markerHeight="7" refX="6" refY="3.5"><path d="M 0 0 L 7 3.5 L 0 7 z"/></marker></defs>
               <path v-for="edge in model.links" :key="JSON.stringify([edge.prerequisiteId,edge.dependentId])" class="connector" :d="edge.path" :data-from="edge.prerequisiteId" :data-to="edge.dependentId" marker-end="url(#arrow-tip)"/>

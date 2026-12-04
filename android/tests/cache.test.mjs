@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createSlotCache} from '../src/cache.mjs'
+import {cacheByteLength} from '../src/cache-byte-length.mjs'
 import {compactSourceCache, checkedSourceCache, sourceCacheValidator} from '../src/foundation.mjs'
 
 const A = 'a'.repeat(64), B = 'b'.repeat(64)
@@ -393,4 +394,9 @@ test('compact source snapshots preserve JSON values and isolate pending writes w
   value.records[0].tags.push('later'); value.records[0].remote.category='Changed'
   assert.deepEqual(result.records[0].tags,['one']); assert.equal(result.records[0].remote.category,'Work')
   for(const unsupported of [new Date(),new Map(),()=>{},1n,Symbol('x')]) assert.throws(()=>compactSourceCache({...value,extra:unsupported}),{code:'CACHE_FORMAT'})
+})
+test('bounded cache byte counting agrees with UTF-8 for multilingual and unpaired code units',()=>{
+  const encoder=new TextEncoder()
+  for(const text of ['', 'abc', 'Árvíz', '漢字', '🌙', '\ud800', '\udfff', '\ud800A', '\ud800\ud800\udc00'])
+    assert.equal(cacheByteLength(text),encoder.encode(text).length)
 })

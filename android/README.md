@@ -1,8 +1,13 @@
 # NextGlance for Android
 
-The Android client shares its planner interface, portable core and Nextcloud protocol with Windows and the Nextcloud web client. Download the signed APK from [GitHub Releases](https://github.com/Byter3/nextglance/releases). Local build and verification details are in [Releases](../docs/RELEASES.md).
+The Android client shares its planner interface, portable core and Nextcloud protocol with Windows and the Nextcloud web client. The signed 0.6.60 debug APK is a local package. GitHub hosts the 0.6.56 APK. [Package checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
-The current release is **0.6.56 / versionCode 58**. Open an item to see icons beside its Details, Schedule, Links and Attachments tabs where available. Deck cards also have a **Comments** tab, including on read-only boards. Swipe the tab row sideways on a narrow screen. **Links** shows prerequisites, follow-ups and explicit subtasks. The cloud button shows how many native edits are waiting to upload.
+The Android client is **0.6.60 / versionCode 62**. Opening or returning to NextGlance shows the saved view while enabled sources and planner files check for changes. On the tested phone, the saved Calendar first appeared in 4.17 and 5.46 seconds after a cold launch. The cloud indicator shows a check in progress or a wait for Wi-Fi. Sources set to **Manual only** wait for **Refresh sources**. [Phone measurements](../docs/NOTES-AND-PERFORMANCE-PLAN.md)
+
+The Notes page opens after List in each Space. Choose **Notes** in widget settings for a collection or a pinned note. Scheduled Notes checks run while a Notes widget exists, at the shortest enabled Calendar or Deck interval and with the same Wi-Fi setting. Setting both families to manual disables the Notes job. The launcher can open a note or start a capture in NextGlance. A confirmed note creation keeps its native file ID while outstanding Files tags retry.
+
+
+Open an item to see icons beside its Details, Schedule, Links and Attachments tabs where available. Deck cards also have a **Comments** tab, including on read-only boards. Swipe the tab row sideways on a narrow screen. **Links** shows prerequisites, follow-ups and explicit subtasks. The cloud button shows how many native edits are waiting to upload.
 
 An indexed saved view loads the visible Calendar period independently of full source restoration. More dates can be read on demand. An ordinary task can appear after the device saves its upload request while Calendar keeps loading. The default periodic check interval for Calendar, Tasks and Deck is six hours. See [Releases](../docs/RELEASES.md) for packages, signing and remaining device checks.
 
@@ -16,7 +21,7 @@ See [Android background sync](../docs/ANDROID-BACKGROUND-SYNC.md) for saved-stat
 
 On a phone or tablet, **Continue with Nextcloud Files** is the primary account flow. **Sign in using browser** provides independent Nextcloud authorization. The browser development preview uses browser sign-in through its local trusted bridge. Credentials remain in the native host or preview server, never planner metadata.
 
-Overview, Calendar, Timeline, Board, List, Spaces, source/tag groups and status mappings use the shared responsive interface. Native operations include:
+Overview, Calendar, Timeline, Board, List and Notes use the shared responsive interface across Spaces. Native operations include
 
 - Notes content, Markdown checklists, native Files tags and expanded editing.
 - Task/card creation, descriptions, dates, completion and native statuses/stacks.
@@ -29,7 +34,7 @@ The event editor opens a supported recurring event as a series and shows the mas
 
 ## Home widgets
 
-Long-press an empty area of your Android home screen, choose **Widgets → NextGlance**, and add a widget. Choose its name, page (Overview, Calendar, Timeline, Board or List), Space and sources. For example, give a Calendar widget access to calendar events and a Board widget access to Tasks and Deck. Each widget has its own date, status, tag, grouping and appearance settings. Choose a solid background for stronger contrast or adjust the transparency.
+Long-press an empty area of your Android home screen, choose **Widgets → NextGlance**, and add a widget. Choose its name, Space, sources and view (Overview, Calendar, Timeline, Board, List or Notes). For example, give a Calendar widget access to calendar events and a Board widget access to Tasks and Deck. Each widget offers filters and appearance settings for its view. Choose a solid background for stronger contrast or adjust the transparency.
 
 Tap an item to select it on the widget's configured planner page and Space. The planner keeps its own filters. **+** opens the editor with eligible widget destinations. Choose a day, week or month grid for Calendar, or pick Agenda for a list of named items. In Month, tap a date to see that day's itinerary. **Open day** opens the full Calendar. Removing a widget removes its own settings and display.
 
@@ -43,13 +48,13 @@ The app-private SQLite database holds indexed rows for the saved view, complete 
 
 The first cached display is separate from authorization and data freshness. Verified current collection permissions enable target-checked edits during a longer source refresh. Reads/parsing/cache work run in the background worker; confirmed edits are persisted before success. Incremental scans reuse exact ETags and certified inventories. Partial reads never claim a complete source or delete unseen data.
 
-On opening, Tasks/Calendar/Deck access is checked separately from content refresh. Recently synchronized cached content follows the selected interval; it does not require a full refresh just to verify permissions. Returning to the app adopts newer validated background data while preserving drafts and acknowledged edits. Cache reads prefer the newest valid generation, with corruption fallback. See the [sync investigation](../docs/ANDROID-SYNC-REVIEW.md) for measured fixture results and remaining device checks.
+On opening, the app verifies current access and starts an incremental content check for enabled sources. The six-hour default governs periodic work. Returning to the app adopts newer validated background data while preserving drafts and acknowledged edits. Cache reads prefer the newest valid generation, with corruption fallback.
 
-Background intervals and Wi-Fi preference are available in Settings. Android controls actual job timing. Native background reads use PROPFIND/GET with ETag reuse; foreground independent authorization also supports REPORT. On API 26+ with a capable JavaScriptSandbox provider, background reads update the usable private read/launch state without opening a WebView. Older or unsupported providers retain downloaded resources and report that projection is unavailable. See [SSO.md](android/SSO.md) for provider limitations.
+Background intervals and the Wi-Fi preference are available in Settings. Android controls actual job timing. On a direct connection, the foreground and background Calendar readers can use a DAV change report for a collection with a verified sync token. Files authorization uses listings and ETags. With matching collection, access and saved-state evidence, a background pass can reuse the verified display. On API 26+ with a capable JavaScriptSandbox provider, background reads can update the saved view without opening a WebView. Older or unsupported providers retain downloaded resources and report that projection is unavailable. [Files SSO](android/SSO.md) · [Android background sync](../docs/ANDROID-BACKGROUND-SYNC.md)
 
 With a direct connection and a supported Android JavaScript provider, saved planner changes such as Spaces and dependencies can upload after you close NextGlance. On API 26 and later with a compatible JavaScript provider, submitted supported native edits also have a durable queue. A locally saved edit stays available across app close and process loss. A single app-context worker uses the account and source checks for an immediate attempt and scheduled retry. Android controls the wake-up timing based on battery, connectivity and your Wi-Fi preference.
 
-The durable path covers task creation, status, descriptions and dates, ordinary calendar event creation and edits, Deck card creation, completion, descriptions, dates and moves, and note creation and content edits. Linked creation, scheduling with attendees, recurring event operations, attachments and deletes keep their existing interactive flow. An uncertain Deck or Notes creation may need review to identify the server item. Devices without the required background JavaScript features can use the interactive path. Android can defer jobs while the device is idle or offline, and Settings **Force stop** pauses them until the app is opened again.
+The durable path covers task creation, status, descriptions and dates, ordinary calendar event creation and edits, Deck card creation, completion, descriptions, dates and moves, and note creation and content edits. Eligible Deck checklist conversions use the durable queue to finish creating and linking the selected tasks. Linked bookings, scheduling with attendees, recurring event operations, attachments and deletes use the interactive flow. An uncertain Deck or Notes creation may need review to identify the server item. Devices without the required background JavaScript features can use the interactive path. Android can defer jobs while the device is idle or offline, and Settings **Force stop** pauses them until the app is opened again.
 
 ### Record a sync or editing slowdown
 
@@ -76,6 +81,8 @@ pnpm --filter @nextspace/android typecheck
 node --test android/tests/spec-vectors.test.mjs
 node --test android/tests/native-edit-services.test.mjs android/tests/source-write-policy.test.mjs android/tests/planner-export.test.mjs
 node --test android/tests/worker.test.mjs android/tests/startup-sync.test.mjs
+node --test tests/saved-calendar-pan.test.mjs android/tests/indexed-source-view.test.mjs
+node --test android/tests/controller-dav.test.mjs android/tests/headless-read-store.test.mjs android/tests/durable-edits.test.mjs
 ```
 
 The provisioned Java/Android toolchain supports targeted `:app:testDebugUnitTest --tests <class>` and `:app:compileDebugJavaWithJavac`. Full frontend/APK builds require explicit final-milestone authorization. Follow [AGENTS.md](AGENTS.md); do not run an emulator, publish or install onto a personal device during automated verification.

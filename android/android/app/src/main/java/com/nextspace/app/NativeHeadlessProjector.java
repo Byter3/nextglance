@@ -25,9 +25,11 @@ final class NativeHeadlessProjector implements AutoCloseable {
     private final java.util.concurrent.atomic.AtomicReference<AutoCloseable> runtime=new java.util.concurrent.atomic.AtomicReference<>();
     private JsonObject denial;
     private int localBodies;
+    private long localInputBytes;
+    private long sandboxMillis;
     private String mode="full";
     private String handoffReason="not-checked";
-    String projectionCounts(){return "projection="+mode+" localBodies="+localBodies+" handoff="+handoffReason;}
+    String projectionCounts(){return "projection="+mode+" localBodies="+localBodies+" localInputBytes="+localInputBytes+" sandboxMs="+sandboxMillis+" handoff="+handoffReason;}
     NativeHeadlessProjector(NativeSyncRuntime.Session session, NativeResourceCache.Guard guard, long deadline) {this.session=session;this.guard=guard;this.deadline=deadline;}
     static boolean supported() { return Build.VERSION.SDK_INT >= 26 && NativeJavascriptRuntime.supported(); }
     private long remaining() throws Exception {guard.check();long value=deadline-SystemClock.elapsedRealtime();if(value<=0)throw NativeSyncPolicy.failure("TIMEOUT","Background projection reached its time budget.");return value;}
@@ -36,7 +38,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
         if (reply.status()==304 || "REPORT".equals(method)) return;
         String etag=reply.headers().getOrDefault("etag", "");
         // Strong/weak validated bodies are already durable resource entries.
-        if ("GET".equals(method) && !url.contains("/boards?details=true") && NativeSyncPolicy.cacheEtag(url.contains("/apps/deck/")?"deck":"dav",etag)) return;
+        if ("GET".equals(method) && !url.contains("/apps/notes/api/") && !url.contains("/boards?details=true") && NativeSyncPolicy.cacheEtag(url.contains("/apps/deck/")?"deck":"dav",etag)) return;
         String body=new String(reply.body(),StandardCharsets.UTF_8);
         replyBytes+=reply.body().length;
         if(replyBytes>64*1024*1024||replies.size()>=10000)throw NativeSyncPolicy.failure("LIMIT","Background source snapshot reached its bounded limit.");
@@ -88,9 +90,16 @@ final class NativeHeadlessProjector implements AutoCloseable {
         // DAV recurrence coverage uses the UTC day. Widgets use the local day.
         return NativeLoginFlow.digest("dav-v1\n"+new TreeMap<>(revisions)+"\n"+Math.floorDiv(time,86_400_000L)+"\n"
                 +java.time.Instant.ofEpochMilli(time).atZone(java.time.ZoneId.of(zone)).toLocalDate()+"\n"+zone+"\n"
-                +input.get("locale").getAsString()+"\n"+input.get("configRevision").getAsInt()+"\n"+input.get("readDenials"));
+                +input.get("locale").getAsString()+"\n"+input.get("configRevision").getAsInt()+"\n"+input.get("readDenials")
+                +(input.has("pendingRevision")?"\n"+input.get("pendingRevision").getAsString():""));
     }
-    private boolean projectSources(String kind,NativeSyncEngine engine) throws Exception {
+    void prepareNoteDetails(NativeSyncEngine engine)throws Exception{
+        projectSources("notes",engine,true);
+    }
+    private boolean projectSources(String kind,NativeSyncEngine engine)throws Exception {
+        return projectSources(kind,engine,false);
+    }
+    private boolean projectSources(String kind,NativeSyncEngine engine,boolean planNotes) throws Exception {
         remaining();
         String key=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
         List<String> keys=cacheKeys(key);
@@ -99,13 +108,19 @@ final class NativeHeadlessProjector implements AutoCloseable {
         JsonObject input=new JsonObject();input.add("account",new Gson().toJsonTree(session.account()));input.add("readDenials",NativeSyncRuntime.readDenials(session.context(),session.account()));input.addProperty("kind",kind);input.addProperty("now",System.currentTimeMillis());input.addProperty("seed",UUID.randomUUID().toString());if(denial!=null)input.add("denial",denial);
         NativeWidgetStore widgetStore=new NativeWidgetStore(session.context());
         JsonObject widgets=widgetStore.projectionSettings(key);input.add("widgetConfigs",NativeWidgetPolicy.array(widgets,"configs"));input.addProperty("configRevision",NativeWidgetPolicy.number(widgets,"revision",0));input.addProperty("timeZone",java.time.ZoneId.systemDefault().getId());input.addProperty("locale",Locale.getDefault().toLanguageTag());
+        if(planNotes)input.addProperty("planNoteDetails",true);
+        if("notes".equals(kind)&&engine!=null)input.add("noteTagMembership",engine.noteMemberships());
         boolean dav="dav".equals(kind)&&engine!=null&&denial==null&&input.getAsJsonArray("readDenials").isEmpty();
+        boolean deck="deck".equals(kind)&&engine!=null&&engine.deckStamp()!=null&&denial==null&&input.getAsJsonArray("readDenials").isEmpty();
         NativeSyncDatabase database=NativeSyncDatabase.forContext(session.context());
+        var widgetEdits=input.getAsJsonArray("widgetConfigs").isEmpty()?null:database.widgetEdits(key);
+        if(widgetEdits!=null){input.add("pendingRows",widgetEdits.entries());input.addProperty("pendingRevision",widgetEdits.revision());}
         input.add("segmentedSlots",database.segmentedSourceSlots(key));
-        var previous=dav?database.readDavProjection(key):null;
+        String receiptKey=deck?NativeLoginFlow.digest("deck-projection-v1\0"+key):key;
+        var previous=(dav||deck)?database.readDavProjection(receiptKey):null;
         boolean sameLocal=previous!=null&&previous.localStamp().equals(localStamp(revisions,input));
-        String discovery=dav?engine.discoveryStamp():null;
-        if(sameLocal && engine.reusedAll() && previous.discoveryStamp().equals(discovery)){
+        String discovery=dav?engine.discoveryStamp():deck?engine.deckStamp():null;
+        if(sameLocal && (deck||engine.reusedAll()) && previous.discoveryStamp().equals(discovery)){
             mode="unchanged";
             NativeSyncRuntime.commitBackground(session,()->{
                 if(!NativeSyncRuntime.readDenials(session.context(),session.account()).isEmpty())throw NativeSyncPolicy.failure("CANCELLED","Source access changed during the calendar check.");
@@ -121,16 +136,33 @@ final class NativeHeadlessProjector implements AutoCloseable {
         runtime.set(active);
         try {
             String script;try(var asset=session.context().getAssets().open("headless/projector.js")){java.io.ByteArrayOutputStream buffer=new java.io.ByteArrayOutputStream();byte[] chunk=new byte[65536];int length;while((length=asset.read(chunk))!=-1){if(buffer.size()+length>8*1024*1024)throw NativeSyncPolicy.failure("LIMIT","Background runtime asset exceeds its limit.");buffer.write(chunk,0,length);}script=new String(buffer.toByteArray(),StandardCharsets.UTF_8);}
-            var bodies=dav?engine.changedBodies():null;
+            var bodies=dav||deck?engine.changedBodies():null;
             if(bodies!=null)mode="delta";
-            JsonObject selective=evaluate(active,script,input,cache,revisions,kind,bodies);
+            JsonObject selective=evaluate(active,script,input,cache,revisions,kind,key,bodies,deck?engine:null);
             // A foreground write, missing resource or broader display window can make
             // the archive request more bodies than the native token's delta.
-            boolean missingBodies=bodies!=null && !selective.get("complete").getAsBoolean()
-                    && "PROJECTION_INCOMPLETE".equals(NativeWidgetPolicy.text(selective,"code",""));
-            if(missingBodies)mode="recovery";
-            JsonObject result=missingBodies?evaluate(active,script,input,cache,revisions,kind,null):selective;
+            JsonObject result=selective;
+            if(dav && bodies!=null && !selective.get("complete").getAsBoolean() &&
+                    "PROJECTION_INCOMPLETE".equals(NativeWidgetPolicy.text(selective,"code","")) && selective.has("missingDavHrefs")){
+                var hrefs=selective.getAsJsonArray("missingDavHrefs");
+                if(hrefs.size()>50_000)throw NativeSyncPolicy.failure("LIMIT","Too many missing calendar resources.");
+                if(!hrefs.isEmpty()){
+                    Set<String> missing=new LinkedHashSet<>();
+                    for(var href:hrefs)missing.add(href.getAsString());
+                    mode="recovery";
+                    result=evaluate(active,script,input,cache,revisions,kind,key,engine.missingDavBodies(missing),null);
+                }
+            }
             if(!result.get("complete").getAsBoolean()){NativeSyncRuntime.projection(session,kind,"incomplete",null);return false;}
+            final JsonObject publication=result;
+            if(planNotes){
+                if(!key.equals(result.get("accountKey").getAsString()))throw NativeSyncPolicy.failure("SECURITY","Notes scope changed.");
+                var ids=new java.util.LinkedHashSet<String>();
+                for(var id:result.getAsJsonArray("noteDetailIds"))ids.add(id.getAsString());
+                if(ids.size()>25)throw NativeSyncPolicy.failure("LIMIT","Too many visible note requests.");
+                engine.noteDetails(ids);
+                return true;
+            }
             if(!key.equals(result.get("accountKey").getAsString()))throw NativeSyncPolicy.failure("SECURITY","Background projection changed its account.");
             List<String[]> stages=new ArrayList<>();String owner=UUID.randomUUID().toString();long epoch=session.epoch();
             try{
@@ -146,27 +178,34 @@ final class NativeHeadlessProjector implements AutoCloseable {
                     if (!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))
                         throw NativeSyncPolicy.failure("CANCELLED","Source access changed during background projection.");
                     NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
-                        database.commitReadStore(key,result.has("archiveParts")?result.getAsJsonObject("archiveParts"):null,revisions,guard::check,()->{
+                        database.commitReadStore(key,publication.has("archiveParts")?publication.getAsJsonObject("archiveParts"):null,revisions,guard::check,()->{
                             for(String[] stage:stages)cache.commit(stage[0],stage[1],epoch,owner,guard::check);
-                            if(dav)database.saveDavProjection(key,new NativeSyncDatabase.DavProjection(localStamp(revisions(cache,keys),input),discovery));
+                            if(dav||deck)database.saveDavProjection(receiptKey,new NativeSyncDatabase.DavProjection(localStamp(revisions(cache,keys),input),discovery));
                         });
-                        if(result.has("widgetCatalog"))try{new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(result,"configRevision",-1),NativeWidgetPolicy.object(result,"widgetCatalog"),NativeWidgetPolicy.array(result,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
+                        if(publication.has("widgetCatalog"))try{if(widgetEdits==null||database.currentWidgetEdits(key,widgetEdits.revision()))new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(publication,"configRevision",-1),NativeWidgetPolicy.object(publication,"widgetCatalog"),NativeWidgetPolicy.array(publication,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
                     });
-                    if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of("deck"));
+                    if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of(kind));
                 });
                 NativeSyncRuntime.projection(session,kind,denial==null?"ready":"incomplete",denial==null?System.currentTimeMillis():null);NativeWidgetProvider.refreshAll(session.context());if(!input.getAsJsonArray("readDenials").equals(NativeSyncRuntime.readDenials(session.context(),session.account())))NativeWidgetProjector.schedule(session.context());return true;
             }finally{cache.clearStages();}
         } finally {close();}
     }
-    private JsonObject evaluate(NativeJavascriptRuntime active,String script,JsonObject input,NativeCacheFile cache,Map<String,String> revisions,String kind,List<NativeSyncPolicy.Locator> bodies)throws Exception{
-        String output=NativeProjectionPayload.evaluate(session.context().getCacheDir(),input,
-                slots -> NativeProjectionCacheFiles.write(slots,cache,revisions,guard::check),
-                (writer,bytesWritten) -> writeSnapshot(writer,kind,bodies),
-                stream -> active.evaluate(script,stream,this::remaining));
-        remaining();
-        return JsonParser.parseString(output).getAsJsonObject();
+    private JsonObject evaluate(NativeJavascriptRuntime active,String script,JsonObject input,NativeCacheFile cache,Map<String,String> revisions,String kind,String key,List<NativeSyncPolicy.Locator> bodies,NativeSyncEngine verifiedDeck)throws Exception{
+        return NativeProjectionCacheFiles.evaluate(input,revisions,key,NativeLoginFlow.digest("launch\0"+key),
+                path->cache.stat(path,guard::check),selected->{
+            String output=NativeProjectionPayload.evaluate(session.context().getCacheDir(),input,
+                    slots -> localInputBytes+=NativeProjectionCacheFiles.write(slots,cache,selected,guard::check),
+                    (writer,bytesWritten) -> writeSnapshot(writer,kind,bodies,verifiedDeck),
+                    stream -> {
+                        long started=SystemClock.elapsedRealtime();
+                        try { return active.evaluate(script,stream,this::remaining); }
+                        finally { sandboxMillis+=SystemClock.elapsedRealtime()-started; }
+                    });
+            remaining();
+            return JsonParser.parseString(output).getAsJsonObject();
+        });
     }
-    private void writeSnapshot(JsonWriter writer,String kind,List<NativeSyncPolicy.Locator> bodies) throws Exception {
+    private void writeSnapshot(JsonWriter writer,String kind,List<NativeSyncPolicy.Locator> bodies,NativeSyncEngine verifiedDeck) throws Exception {
         Set<String> cached=new HashSet<>();
         Gson gson=new Gson();
         writer.name("snapshot").beginObject();
@@ -176,11 +215,12 @@ final class NativeHeadlessProjector implements AutoCloseable {
             cached.add(entry.href());
             localBodies++;
         };
-        if(denial==null){
+        if(denial==null && !"notes".equals(kind)){
             var resources=session.cacheBatch(guard);
             if(bodies==null)resources.visitSnapshot(kind,Set.of(),append);
             else for(var locator:bodies){
                 var entry=resources.get(locator);
+                if(verifiedDeck!=null)verifiedDeck.verifyDeckBody(entry);
                 if(entry!=null)append.accept(entry);
             }
         }
@@ -209,7 +249,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
         });
         var resources=session.cacheBatch(guard);
         if("AUTH".equals(code))resources.clear();
-        else {
+        else if(!"notes".equals(kind)) {
             resources.invalidateInventories(kind,collection);
             if(collection==null)resources.retain(kind,Set.of());
             else resources.prune(kind,collection,Set.of());

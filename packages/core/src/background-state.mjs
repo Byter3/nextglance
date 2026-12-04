@@ -1,13 +1,6 @@
 import {alignWorkspaceIdentities,mergeWorkspaces} from './workspace-merge.mjs'
+import {equalSnapshot as equal} from './snapshot-equality.mjs'
 const copy=value=>structuredClone(value)
-// Compare large note bodies as strings, without allocating JSON copies for
-// every record comparison in a refresh.
-const equal=(a,b)=>{
-  if(a===b)return true
-  if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false
-  const keys=Object.keys(a)
-  return keys.length===Object.keys(b).length&&keys.every(key=>Object.hasOwn(b,key)&&equal(a[key],b[key]))
-}
 const account=state=>JSON.stringify([state.connection.serverUrl,state.connection.username])
 
 function share(previous,next){
@@ -61,6 +54,7 @@ function recordMap(records,normalize,rank=(original,record)=>original.id===recor
   const result=new Map(),ranks=new Map()
   for(const original of records){
     const record=normalize(original),score=rank(original,record)
+    if(score<0)continue
     if(!result.has(record.id)||score>(ranks.get(record.id)||0)){result.set(record.id,record);ranks.set(record.id,score)}
   }
   return result
@@ -74,7 +68,19 @@ export function mergeBackgroundState(before,current,incoming,protectedIds=[],{re
   const stableIds=Object.keys(ids.aliases).length===0
   const originalProtected=new Set(protectedIds),protectedSet=new Set(protectedIds.map(ids.resolve))
   const prior=recordMap(before.records,ids.record)
-  const local=stableIds&&before.records===current.records?prior:recordMap(current.records,ids.record,(original,record)=>(originalProtected.has(original.id)?8:0)+(!equal(record,prior.get(record.id))?4:0)+(original.id===record.id?1:0))
+  // A queued creation is read-only until its host supplies the saved identity.
+  // A read started before the create can otherwise mistake the temporary row
+  // for a local edit and preserve it under the saved ID indefinitely.
+  let savedById,queuedIds
+  const local=stableIds&&before.records===current.records?prior:recordMap(current.records,ids.record,(original,record)=>{
+    if(original.id!==record.id&&original.id.startsWith('pending:')&&Object.hasOwn(incoming.recordIdAliases||{},original.id)&&!originalProtected.has(original.id)){
+      savedById??=new Map(incoming.records.map(row=>[row.id,row]))
+      queuedIds??=new Set((incoming.pendingNativeEdits||[]).map(edit=>ids.resolve(edit.recordId)))
+      const saved=savedById.get(record.id)
+      if(saved&&saved.kind===original.kind&&saved.source===original.source&&!queuedIds.has(record.id))return -1
+    }
+    return (originalProtected.has(original.id)?8:0)+(!equal(record,prior.get(record.id))?4:0)+(original.id===record.id?1:0)
+  })
   const remote=stableIds&&incoming.records===current.records?local:incoming.records===before.records?prior:recordMap(incoming.records,ids.record)
   const deniedSources=new Set(incoming.statuses.filter(status=>status.permissionDenied).map(status=>status.source)),deniedCollections=new Set(incoming.statuses.flatMap(status=>status.revokedCollectionIds||[]))
   const denied=record=>deniedSources.has(record.source)||deniedCollections.has(record.collectionId)

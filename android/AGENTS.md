@@ -4,6 +4,14 @@ Read `/AGENTS.md`, `/specs/BEHAVIOR_SPEC.md` and `/specs/FEATURE_PARITY.md` FIRS
 
 The visible product name is **NextGlance**. Preserve the existing Android application ID, native credential/account-selection keys, package imports and cloud metadata path. Renaming the label must not create a separate installed identity or reset SSO/cache data.
 
+RELEASE-60 packages the Android page performance changes at **0.6.60/versionCode62**. Keep the 0.6.59 APK as the comparison baseline and preserve its signing identity.
+
+For work on saved Calendar windows, start with the shared pan request planner, Android index adapter and native SQLite query listed in the [Android sync guide](../docs/ANDROID-BACKGROUND-SYNC.md#where-to-investigate). The [measurement log](../docs/NOTES-AND-PERFORMANCE-PLAN.md) and [parity ledger](../specs/FEATURE_PARITY.md) distinguish completed phone checks from remaining tablet and scheduler checks.
+
+RELEASE-59 packages Notes, saved schedule and background publication improvements at **0.6.59/versionCode61**. Preserve all earlier APKs and signing identity.
+
+RELEASE-58 packages SYNC-36 as a local Android APK at **0.6.58/versionCode60**. Verify the packaged foreground worker against the tested bundle and match the signer to the previous APK.
+
 RELEASE-56 targets **0.6.56/versionCode58**. Android uses the shared VIEW-26 inspector. Verify the icon, accessible name and reachability of each available tab on a narrow screen. Publish the verified signed APK with this release. Preserve the existing application and signing identities.
 
 RELEASE-54 targets **0.6.54/versionCode56** for VIEW-25 and WIDGET-13. Verify configured Calendar surfaces, actionable row disclosures and Timeline connections before packaging. Preserve all prior packages and identities.
@@ -11,6 +19,8 @@ RELEASE-54 targets **0.6.54/versionCode56** for VIEW-25 and WIDGET-13. Verify co
 RELEASE-52 targets **0.6.52/versionCode54** for SYNC-34 and WIDGET-12. Verify the packaged indexed widget projection, Timeline grouping and background sync paths against the frozen source.
 
 ## Scope and current milestone
+
+SYNC-36 updates the native entry trigger. On launch and each actual return from the background, check enabled source groups and planner files using their existing incremental readers. Keep periodic intervals, Manual only choices, Wi-Fi policy and access checks. Verify cold open, quick return and unchanged data with the Android startup and DAV tests.
 
 RELEASE-51 targets Android **0.6.51/versionCode53**. Verify existing item edit readiness while Calendar refreshes and the pending upload count on the cloud button. Retain earlier APKs and the signing and account identities.
 

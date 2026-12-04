@@ -1,5 +1,6 @@
 import {creationDay, shiftCreationDay} from './creation-dates.mjs'
 import {shiftTimelineDate} from './timeline-edit.mjs'
+import {deckDateRangeMatches} from './record-edits.mjs'
 
 const dayOnly=value=>/^\d{4}-\d{2}-\d{2}$/.test(value||'')
 const parse=value=>new Date(dayOnly(value)?`${value}T00:00:00`:value)
@@ -10,7 +11,10 @@ export function recordDateDraft(record) {
 }
 
 /** Explicit empty strings remove a bound. Deck dates are always native instants. */
-export function recordDatePayload(record,draft) {
+export function recordDatePayload(record,draft,openedCard) {
+  if(openedCard && (record.readonly || record.stackId !== openedCard.stackId || !deckDateRangeMatches(openedCard,record))){
+    throw new Error('This Deck card changed while you were editing its dates. Your draft is here. Reopen the card to review its current schedule.')
+  }
   const value=(raw,finish=false)=>{
     if(!raw)return ''
     const parsed=parse(raw)

@@ -33,7 +33,7 @@ function fixture(source, options) {
       const complete = pending.get(id)
       pending.delete(id)
       const record = {id:id*10,title:'Item ' + id}
-      complete(json(source === 'deck' ? [{id,cards:[record]}] : ocs([record]),status))
+      complete(json(source === 'deck' ? [{id,title:'Stack ' + id,cards:[record]}] : ocs([record]),status))
       await tick()
     },
     maxActive:() => maxActive,

@@ -8,7 +8,7 @@ const safeId=value=>textId(value)&&!['__proto__','prototype','constructor'].incl
 const ids=value=>Array.isArray(value)?[...new Set(value.filter(safeId))].slice(0,5000):[]
 const attentionValues=new Set(['all','overdue','today','undated','blocked'])
 const kinds=new Set(['all','tasks','calendar','deck','notes','collectives'])
-const views=['overview','calendar','timeline','board','list']
+const views=['overview','calendar','timeline','board','list','notes']
 const emptyStore=()=>({version:2,scopes:Object.create(null)})
 const presentation=value=>({calendarMode:normalizeCalendarMode(value?.calendarMode),timelineFloatingEvents:value?.timelineFloatingEvents===true,timelineListCollapsed:value?.timelineListCollapsed===true,boardGroupTasks:value?.boardGroupTasks===true})
 const pageFilters=(value={},scopeId='all')=>{

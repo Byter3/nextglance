@@ -69,7 +69,28 @@ final class NativeRequestPolicy {
             throw new NativeLoginFlow.Failure("LIMIT", "The CalDAV query exceeds the size limit.");
         if (body != null && (body.getBytes(StandardCharsets.UTF_8).length > MAX_QUERY || !List.of("PROPFIND", "REPORT").contains(method)))
             throw new NativeLoginFlow.Failure("VALIDATION", "Only bounded DAV query bodies are supported.");
-        if ("REPORT".equals(method)) checkedCalendarQuery(base, target, headers, body);
+        if ("REPORT".equals(method)) {
+            URI uri=new URI(target);
+            String root=trimTrailingSlashes(new URI(base).getPath())+"/remote.php/dav/files/"+username;
+            if(trimTrailingSlashes(uri.getPath()).equals(root)){
+                if(uri.getRawQuery()!=null || !noteTagFilter(body))throw NativeSyncPolicy.failure("VALIDATION","Invalid note tag report.");
+            } else checkedCalendarQuery(base, target, headers, body);
+        }
+    }
+
+    private static final String TAG_REPORT_PREFIX = "<?xml version=\"1.0\"?><oc:filter-files xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\" xmlns:nc=\"http://nextcloud.org/ns\"><d:prop><oc:fileid/></d:prop><oc:filter-rules><oc:systemtag>";
+    private static final String TAG_REPORT_LIMIT = "</oc:systemtag></oc:filter-rules><d:limit><d:nresults>500</d:nresults><nc:firstresult>";
+    private static final String TAG_REPORT_END = "</nc:firstresult></d:limit></oc:filter-files>";
+    private static final java.util.regex.Pattern TAG_REPORT = java.util.regex.Pattern.compile(
+        java.util.regex.Pattern.quote(TAG_REPORT_PREFIX) + "[1-9][0-9]{0,15}" + java.util.regex.Pattern.quote(TAG_REPORT_LIMIT)
+            + "[0-9]{1,5}" + java.util.regex.Pattern.quote(TAG_REPORT_END));
+
+    static String noteTagReport(String id, int offset) {
+        return TAG_REPORT_PREFIX + id + TAG_REPORT_LIMIT + offset + TAG_REPORT_END;
+    }
+
+    private static boolean noteTagFilter(String body) {
+        return body!=null && TAG_REPORT.matcher(body).matches();
     }
 
     private static Map<String, String> singleHeaders(Map<String, List<String>> headers) throws Exception {

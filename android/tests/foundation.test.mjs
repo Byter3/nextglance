@@ -3,7 +3,8 @@ import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
 import {cacheKey} from '../src/controller.mjs'
-import {checkedAccount, checkedSourceCache, mergeSourceRefresh, normalizeDeviceState, publicSnapshot, refreshDue, SOURCES, syncHealth} from '../src/foundation.mjs'
+import {checkedAccount, checkedSourceCache, createWorkerSnapshot, mergeSourceRefresh, normalizeDeviceState, projectContentPublication, publicSnapshot, refreshDue, SOURCES, syncHealth} from '../src/foundation.mjs'
+import {projectNativeIdentities} from '@nextspace/core/identity.mjs'
 import {createOperationGate} from '../src/operation-gate.mjs'
 import {NATIVE_OPERATIONS} from '../src/native-edits.mjs'
 
@@ -12,6 +13,49 @@ const statuses = () => SOURCES.map(source => ({source, state: 'connected', count
 const state = () => ({...createEmptyState(), connection: {connected: true, serverUrl: account.serverUrl, username: account.username}, storage: {syncStatus: 'synced'}, statuses: statuses()})
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done }); return {promise, resolve} }
 const tick = () => new Promise(done => setImmediate(done))
+
+test('one edited worker row reuses detached unchanged rows only within the same account and access',()=>{
+  const project=createWorkerSnapshot(), saved=state()
+  saved.nativeWriteSources=['tasks']
+  saved.collections=[{id:'tasks',source:'tasks'}]
+  saved.records=Array.from({length:10000},(_,i)=>({id:String(i),source:'tasks',collectionId:'tasks',tags:['Example'],remote:{raw:'private'}}))
+  const before=project(saved)
+  const changed={...saved,records:saved.records.with(100,{...saved.records[100],tags:['Updated']})}
+  const after=project(changed)
+  assert.equal(after.records.filter((row,i)=>row!==before.records[i]).length,1)
+  assert.notEqual(after.records[100].tags,changed.records[100].tags)
+  assert.deepEqual(before.records[100].tags,['Example'])
+  assert.equal(after.records[100].remote,undefined)
+  for(const restricted of [{nativeWriteSources:[]},{collections:[{...saved.collections[0],readonly:true}]}]){
+    const denied=project({...changed,...restricted})
+    assert.ok(denied.records.every(row=>row.readonly))
+    assert.equal(after.records[0].readonly,undefined)
+    assert.equal(project(changed).records[0].readonly,undefined)
+  }
+  const switched=project({...changed,connection:{...changed.connection,username:'other'}})
+  assert.notEqual(after.records[0],switched.records[0])
+})
+
+test('partial Deck publications retain canonical IDs through unchanged reads, remote changes and revocation',()=>{
+  const native=[1,2].map(n=>({id:'deck-'+n,source:'deck',kind:'card',title:'Card '+n,collectionId:'board',
+    identity:{source:'deck',key:'0123456789abcdef:deck:'+n,locator:'https://cloud.example.test/boards/1/cards/'+n}}))
+  const base={...state(),metadata:{ready:true},collections:[{id:'board',source:'deck'}]}
+  base.records=projectNativeIdentities(base.workspace,native).records
+  const publish=records=>projectContentPublication(base,{...base,records},['deck'])
+  assert.equal(publish(native).records,base.records)
+  const next=publish([{...native[0],title:'New title'},native[1]])
+  assert.equal(next.records[0].id,base.records[0].id)
+  assert.equal(next.records[0].title,'New title')
+  assert.equal(next.records[1],base.records[1])
+  assert.deepEqual(publish([]).records,[])
+  const denied=publish([{...native[1],readonly:true}])
+  assert.equal(denied.records.length,1)
+  assert.equal(denied.records[0].id,base.records[1].id)
+  assert.equal(denied.records[0].readonly,true)
+  const identity=base.records[0].identity
+  const remapped={...base,workspace:{...base.workspace,identities:[{...identity,id:'414c4c89-8bad-417d-9316-f2b9ee4a3814'}]}}
+  assert.equal(projectContentPublication(remapped,{...base,records:native},['deck']).records[0].id,remapped.workspace.identities[0].id)
+})
 
 test('physical cache keys preserve the provider locator and isolate canonical users and servers', () => {
   assert.equal(cacheKey(account), cacheKey({...account}))

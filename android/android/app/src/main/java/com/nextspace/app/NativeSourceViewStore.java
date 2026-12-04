@@ -8,6 +8,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,7 +58,7 @@ final class NativeSourceViewStore {
         if(operation.startsWith("archive"))
             return mutate(db -> new NativeSourceArchiveStore(db,account,guard).execute(operation,input));
         return switch (operation) {
-            case "header" -> header();
+            case "header" -> header(input);
             case "rows" -> rows(input);
             case "manifest" -> manifest(input);
             case "detail" -> detail(input);
@@ -142,54 +143,104 @@ final class NativeSourceViewStore {
         }
     }
 
-    private JsonObject header() throws Exception {
+    private JsonObject header(JsonObject input) throws Exception {
         SQLiteDatabase db = database.getReadableDatabase();
         String stamp = legacyStamp(db);
-        Header header = readHeader(db, true);
+        String cachedRevision = input.has("ifRevision") ? text(input,"ifRevision",80) : null;
+        Header header = readHeader(db, cachedRevision == null);
+        if (cachedRevision != null && header != null && !cachedRevision.equals(header.revision())) header = readHeader(db,true);
         guard.check();
         JsonObject result = new JsonObject();
         result.addProperty("stamp",stamp);
         if (header != null && stamp.equals(header.stamp())) {
             result.addProperty("revision", header.revision());
-            result.add("header", JsonParser.parseString(header.body()));
+            if (header.body() != null) result.add("header", JsonParser.parseString(header.body()));
         }
         return result;
     }
 
-    record RowQuery(String sql, String[] arguments) {}
+    record RowQuery(String sql, String[] arguments, boolean bounded) {}
+    private static final long DAY = 86_400_000L;
+    private static final int EDGE_RETRIES = 4;
+
+    record PrefetchWindow(long from,long to,int direction) {
+        static PrefetchWindow fromRequest(JsonObject input) throws Exception {
+            if (!input.has("edgeDirection")) return null;
+            int direction=(int)number(input,"edgeDirection",-1,1);
+            if (direction==0 || !input.has("maxRows") || !input.has("maxBytes") || number(input,"after",-1,MAX_POSITION)!=-1)
+                throw invalid();
+            long from=number(input,"from",-8_640_000_000_000_000L,8_640_000_000_000_000L)+DAY;
+            long to=number(input,"to",-8_640_000_000_000_000L,8_640_000_000_000_000L)-DAY;
+            if (to<=from) throw invalid();
+            return new PrefetchWindow(from,to,direction);
+        }
+
+        PrefetchWindow narrower(int retry) {
+            long span=to-from;
+            if (span<=DAY || retry>EDGE_RETRIES) return null;
+            long retained=retry==EDGE_RETRIES ? DAY : Math.max(DAY,span/2);
+            return direction>0 ? new PrefetchWindow(from,from+retained,direction) : new PrefetchWindow(to-retained,to,direction);
+        }
+    }
 
     static RowQuery rowQuery(String account,JsonObject input) throws Exception {
         long from = number(input,"from",-8_640_000_000_000_000L,8_640_000_000_000_000L);
         long to = number(input,"to",from + 1,8_640_000_000_000_000L);
         long after = number(input,"after",-1,MAX_POSITION);
         boolean includeWork = input.has("includeWork") && input.get("includeWork").getAsBoolean();
+        boolean bounded = input.has("maxRows") || input.has("maxBytes");
         // Branch the query so Calendar rows can use the overlap index and
         // unrelated source bodies never cross the bridge while reading dates.
         String match = "account=? AND source='calendar' AND starts<? AND ends>? AND position>?";
-        String columns = "SELECT position,body,id,collection,source FROM source_view_row ";
+        String payload = bounded ? "rowid AS locator" : "body";
+        String columns = "SELECT position," + payload + ",id,collection,source FROM source_view_row ";
         boolean allDates=from==-8_640_000_000_000_000L && to==8_640_000_000_000_000L;
         String select = columns + (allDates?"INDEXED BY source_view_order":"INDEXED BY source_view_dates") + " WHERE " + match;
         List<String> args = new ArrayList<>(List.of(account,Long.toString(to),Long.toString(from),Long.toString(after)));
         boolean includeResources = input.has("includeResources") && input.get("includeResources").getAsBoolean();
-        if (includeWork) {
-            String work = includeResources ? "source<>'calendar'" : "source IN ('tasks','deck')";
+        if (input.has("notesOnly") && input.get("notesOnly").getAsBoolean()) {
+            select = columns + "WHERE account=? AND source='notes' AND position>?";
+            args = new ArrayList<>(List.of(account,Long.toString(after)));
+        } else if (includeWork) {
+            String work = includeResources ? "source<>'calendar'" :
+                    input.has("includeNotes") && input.get("includeNotes").getAsBoolean() ? "source IN ('tasks','deck','notes')" : "source IN ('tasks','deck')";
             select += " UNION ALL " + columns + "WHERE account=? AND " + work + " AND position>?";
             args.add(account); args.add(Long.toString(after));
+            if(input.has("visibleWork") && input.get("visibleWork").getAsBoolean()){
+                select+=" AND ((starts<? AND ends>?)";
+                args.add(Long.toString(to));args.add(Long.toString(from));
+                select+=inClause("id",input.getAsJsonArray("workIds"),args)+")";
+            }
         }
         if (input.has("collectionIds") && !input.get("collectionIds").isJsonNull()) {
             JsonArray collections = input.getAsJsonArray("collectionIds");
             JsonArray ids = input.has("recordIds") ? input.getAsJsonArray("recordIds") : new JsonArray();
             // Older Android releases limit bound variables to 999. Broad
             // scopes use the portable candidate predicate on the same page.
-            if (collections.size()+ids.size()<=900) {
+            if (collections.size()+ids.size()+args.size()<=980) {
                 String filter = "collection IS NULL"; // old rows are backfilled on their next normal publication
                 filter += inClause("collection",collections,args);
                 filter += inClause("id",ids,args);
                 if (includeResources && input.has("linkedNotes") && input.get("linkedNotes").getAsBoolean()) filter += " OR source='notes'";
-                select = "SELECT position,body FROM (" + select + ") WHERE " + filter;
+                select = "SELECT position," + (bounded ? "locator" : "body") + " FROM (" + select + ") WHERE " + filter;
             }
         }
-        return new RowQuery(select+" ORDER BY position LIMIT "+(PAGE_ROWS+1),args.toArray(new String[0]));
+        if (bounded) {
+            long maxRows = input.has("maxRows") ? number(input,"maxRows",0,128) : 128;
+            long maxBytes = input.has("maxBytes") ? number(input,"maxBytes",0,196608) : 196608;
+            // Count at most one extra locator. SQLite's lazy CASE skips even body-length
+            // reads when the row cap fails. All checks and lookups see one snapshot.
+            select = "WITH candidates AS (" + select + " LIMIT " + (maxRows + 1) + "),"
+                    + " budget AS (SELECT count(*) AS n,CASE WHEN count(*)<=" + maxRows
+                    + " THEN COALESCE((SELECT SUM(length(CAST(body AS BLOB))) FROM source_view_row"
+                    + " WHERE rowid IN (SELECT locator FROM candidates)),0) ELSE 0 END AS bytes FROM candidates)"
+                    + " SELECT r.position AS position,r.body AS body,b.bytes AS bytes FROM budget b CROSS JOIN source_view_row r"
+                    + " WHERE b.n<=" + maxRows + " AND b.bytes<=" + maxBytes + " AND r.rowid IN (SELECT locator FROM candidates)"
+                    + " UNION ALL SELECT -1,NULL,0 FROM budget WHERE n>" + maxRows + " OR bytes>" + maxBytes + " ORDER BY position";
+        } else {
+            select += " ORDER BY position LIMIT " + (PAGE_ROWS + 1);
+        }
+        return new RowQuery(select,args.toArray(new String[0]),bounded);
     }
 
     private JsonObject rows(JsonObject input) throws Exception {
@@ -197,14 +248,45 @@ final class NativeSourceViewStore {
         SQLiteDatabase db = database.getReadableDatabase();
         Header header = readHeader(db,false);
         if (header == null || !header.revision().equals(revision)) throw changed();
+        PrefetchWindow edge=PrefetchWindow.fromRequest(input);
+        JsonObject result=readPage(db,input);
+        if (edge!=null && result.has("overBudget")) {
+            JsonObject narrowed=input.deepCopy();
+            for (int retry=1;result.has("overBudget");retry++) {
+                edge=edge.narrower(retry);
+                if (edge==null) break;
+                guard.check();
+                narrowed.addProperty("from",edge.from()-DAY);
+                narrowed.addProperty("to",edge.to()+DAY);
+                result=readPage(db,narrowed);
+                if (!result.has("overBudget")) {
+                    result.addProperty("coveredFrom",edge.from());
+                    result.addProperty("coveredTo",edge.to());
+                }
+            }
+        }
+        header=readHeader(db,false);
+        if (header==null || !header.revision().equals(revision)) throw changed();
+        guard.check();
+        return result;
+    }
+
+    private JsonObject readPage(SQLiteDatabase db,JsonObject input) throws Exception {
         RowQuery query=rowQuery(account,input);
         JsonArray values = new JsonArray();
         long last = -1;
         int bytes = 0;
         boolean more = false;
+        boolean overBudget = false;
         try (Cursor cursor = db.rawQuery(query.sql(),query.arguments())) {
             while (cursor.moveToNext()) {
                 guard.check();
+                if (query.bounded()) {
+                    if (cursor.isNull(1)) {overBudget = true; break;}
+                    bytes = cursor.getInt(2);
+                    values.add(JsonParser.parseString(cursor.getString(1)));
+                    continue;
+                }
                 String body = cursor.getString(1);
                 int size = size(body);
                 if (values.size() >= PAGE_ROWS || values.size() > 0 && bytes + size > PAGE_BYTES) {more = true; break;}
@@ -213,11 +295,11 @@ final class NativeSourceViewStore {
                 last = cursor.getLong(0);
             }
         }
-        header = readHeader(db,false);
-        if (header == null || !header.revision().equals(revision)) throw changed();
-        guard.check();
         JsonObject result = new JsonObject();
         result.add("records", values);
+        if (overBudget) result.addProperty("overBudget", true);
+        else if (query.bounded() || input.has("reportBytes") && new JsonPrimitive(true).equals(input.get("reportBytes")))
+            result.addProperty("bytes", bytes);
         if (more) result.addProperty("after", last);
         return result;
     }
@@ -360,13 +442,13 @@ final class NativeSourceViewStore {
             values.put("digest",text(change,"digest",64));
             if (change.has("detail")) {
                 JsonObject detail=change.getAsJsonObject("detail");
-                if (!Set.of("tasks","deck","calendar").contains(source) || !id.equals(text(detail,"id",2048)) || !source.equals(text(detail,"source",24))) throw invalid();
+                if (!Set.of("tasks","deck","calendar","notes").contains(source) || !id.equals(text(detail,"id",2048)) || !source.equals(text(detail,"source",24))) throw invalid();
                 String details=detail.toString();
                 if (size(details)>PAGE_BYTES) throw invalid();
                 values.put("detail",details);
             }
             values.put("body",body);
-            if ("calendar".equals(source) && change.has("starts") && change.has("ends")) {
+            if (List.of("calendar","tasks","deck").contains(source) && change.has("starts") && change.has("ends")) {
                 long starts = number(change,"starts",-8_640_000_000_000_000L,8_640_000_000_000_000L);
                 values.put("starts",starts);
                 values.put("ends",number(change,"ends",starts + 1,8_640_000_000_000_000L));
@@ -379,6 +461,7 @@ final class NativeSourceViewStore {
         Header old = readHeader(db,true);
         JsonObject reply = new JsonObject();
         if (old == null) return reply;
+        if(input.has("revision") && !old.revision().equals(text(input,"revision",80)))throw changed();
         long next;
         try (Cursor cursor = db.rawQuery("SELECT COALESCE(MAX(position),-1)+1 FROM source_view_row WHERE account=?",new String[]{account})) {
             if (!cursor.moveToFirst()) throw changed();

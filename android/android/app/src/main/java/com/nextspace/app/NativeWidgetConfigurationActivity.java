@@ -37,7 +37,7 @@ public class NativeWidgetConfigurationActivity extends Activity {
     private void load(boolean project){
         try{if(account.isEmpty())throw new Exception("Open NextGlance and connect your account before adding a widget.");NativeWidgetStore store=new NativeWidgetStore(this);catalog=NativeWidgetPolicy.object(store.state(account),"catalog");config=store.config(widgetId);boolean existing=NativeWidgetPolicy.validConfig(config)&&account.equals(NativeWidgetPolicy.text(config,"accountKey",""));if(!existing)config=NativeWidgetPolicy.object(NativeWidgetPolicy.object(catalog,"defaults"),"calendar").deepCopy();
             if(!NativeWidgetPolicy.validConfig(config)){if(project){screen();label("Preparing saved widget choices\u2026");NativeWidgetProjector.schedule(this,()->{if(!isFinishing())load(false);});return;}throw new Exception("Open NextGlance once to prepare saved widget sources, then add the widget again.");}
-            if(!existing){screen();TextView heading=label("Choose a widget page");heading.setTextSize(23);label("Each widget keeps its own sources, filters and appearance.");for(String page:new String[]{"overview","calendar","timeline","board","list"}){Button button=button(page.substring(0,1).toUpperCase()+page.substring(1));button.setOnClickListener(v->{config=NativeWidgetPolicy.object(NativeWidgetPolicy.object(catalog,"defaults"),page).deepCopy();config.addProperty("widgetId",widgetId);build();});}Button cancel=button("Cancel");cancel.setOnClickListener(v->finish());return;}config.addProperty("widgetId",widgetId);build();
+            if(!existing){screen();TextView heading=label("Choose a widget page");heading.setTextSize(23);label("Each widget keeps its own sources, filters and appearance.");for(String page:new String[]{"overview","calendar","timeline","board","list","notes"}){Button button=button(page.substring(0,1).toUpperCase()+page.substring(1));button.setOnClickListener(v->{config=NativeWidgetPolicy.object(NativeWidgetPolicy.object(catalog,"defaults"),page).deepCopy();config.addProperty("widgetId",widgetId);build();});}Button cancel=button("Cancel");cancel.setOnClickListener(v->finish());return;}config.addProperty("widgetId",widgetId);build();
         }catch(Exception failure){screen();label(failure.getMessage());Button open=button("Open NextGlance");open.setOnClickListener(v->{startActivity(new Intent(this,MainActivity.class));finish();});Button close=button("Cancel");close.setOnClickListener(v->finish());}
     }
     private void screen(){
@@ -126,6 +126,9 @@ public class NativeWidgetConfigurationActivity extends Activity {
     private CheckBox check(String key,String text,boolean value){CheckBox c=new CheckBox(themed);c.setText(text);c.setChecked(value);c.setTextColor(palette.text());c.setButtonTintList(checkColors());c.setMinHeight(dp(48));section.addView(c);checks.put(key,c);return c;}
     private boolean contains(JsonArray list,String id){for(JsonElement e:list)if(e.isJsonPrimitive()&&id.equals(e.getAsString()))return true;return false;}
     private void checklistDialog(String heading,List<String> names,boolean[] checked,boolean exclusiveAll,Runnable apply){
+        checklistDialog(heading,names,checked,exclusiveAll,apply,null);
+    }
+    private void checklistDialog(String heading,List<String> names,boolean[] checked,boolean exclusiveAll,Runnable apply,EditText typed){
         var list=new ListView(themed);
         list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
         list.setBackgroundColor(palette.surface());
@@ -150,8 +153,14 @@ public class NativeWidgetConfigurationActivity extends Activity {
         caption.setText(heading);caption.setTextSize(20);caption.setTypeface(null,Typeface.BOLD);
         caption.setTextColor(palette.text());caption.setPadding(dp(20),dp(16),dp(20),dp(10));
         ViewCompat.setAccessibilityHeading(caption,true);
+        View content=list;
+        if(typed!=null){
+            LinearLayout panel=new LinearLayout(themed);panel.setOrientation(LinearLayout.VERTICAL);
+            panel.addView(list,new LinearLayout.LayoutParams(-1,Math.min(dp(280),dp(48)*names.size())));
+            panel.addView(typed,new LinearLayout.LayoutParams(-1,-2));content=panel;
+        }
         var dialog=new AlertDialog.Builder(themed,palette.dark()?android.R.style.Theme_Material_Dialog_Alert:android.R.style.Theme_Material_Light_Dialog_Alert)
-            .setCustomTitle(caption).setView(list).setNegativeButton("Cancel",null).setPositiveButton("Apply",(d,which)->apply.run()).create();
+            .setCustomTitle(caption).setView(content).setNegativeButton("Cancel",null).setPositiveButton("Apply",(d,which)->apply.run()).create();
         dialog.show();
         dialog.getWindow().setBackgroundDrawable(surface(palette.surface()));
         int ink=NativeWidgetSettings.readable(palette.accent(),palette.surface());
@@ -178,10 +187,44 @@ public class NativeWidgetConfigurationActivity extends Activity {
             checklistDialog("Sources",names,checked,true,()->{
                 Set<String> selection=new LinkedHashSet<>();
                 for(int i=0;i<choices.size();i++)if(checked[i+1])selection.add(choices.get(i).id());
-                NativeWidgetSettings.setSources(config,checked[0],selection);update.run();
+                NativeWidgetSettings.setSources(config,checked[0],selection);update.run();noteChoices(selected("noteId"));
             });
         });
     }
+    private JsonArray noteTags,workTags;
+    private Button tagsButton;
+    private void updateTagButton(){
+        if(tagsButton==null)return;
+        boolean notes="notes".equals(selected("page"));
+        JsonArray chosen=notes?noteTags:workTags;
+        tagsButton.setText((notes?"Files tags":"Tags")+" \u00b7 "+(chosen.isEmpty()?"All":chosen.size()+" selected"));
+    }
+    private void tags(){
+        boolean startedOnNotes="notes".equals(NativeWidgetPolicy.text(config,"page",""));
+        noteTags=startedOnNotes?NativeWidgetPolicy.array(config,"tagNames").deepCopy():new JsonArray();
+        workTags=startedOnNotes?new JsonArray():NativeWidgetPolicy.array(config,"tagNames").deepCopy();
+        tagsButton=button("");updateTagButton();
+        tagsButton.setOnClickListener(v->{
+            boolean notes="notes".equals(selected("page"));
+            JsonArray saved=notes?noteTags:workTags;
+            List<String> names=NativeWidgetSettings.tagNames(catalog,saved,notes);
+            boolean[] checked=new boolean[names.size()];
+            for(int i=0;i<checked.length;i++)checked[i]=contains(saved,names.get(i));
+            EditText typed=notes?new EditText(themed):null;
+            if(typed!=null){
+                typed.setSingleLine(true);typed.setHint("Enter another Files tag");typed.setContentDescription("Another Files tag");
+                typed.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(255)});
+            }
+            checklistDialog(notes?"Files tags":"Tags",names,checked,false,()->{
+                List<String> chosen=new ArrayList<>();
+                for(int i=0;i<checked.length;i++)if(checked[i])chosen.add(names.get(i));
+                JsonArray values=NativeWidgetSettings.chosenTags(chosen,typed==null?"":typed.getText().toString());
+                if(notes)noteTags=values;else workTags=values;
+                updateTagButton();
+            },typed);
+        });
+    }
+
     private void multiple(String key,String title,String catalogKey,String valueField){
         Button b=button("");
         Runnable update=()->{int count=NativeWidgetPolicy.array(config,key).size();b.setText(title+" · "+(count==0?"All":count+" selected"));};
@@ -221,24 +264,49 @@ public class NativeWidgetConfigurationActivity extends Activity {
         JsonObject savedSnapshot=new NativeWidgetStore(this).snapshot(widgetId);
         if(!savedSnapshot.isEmpty())label(NativeWidgetProvider.fullFreshness(savedSnapshot)).setTextColor(palette.muted());
         section("Widget");title=edit("Name",NativeWidgetPolicy.text(config,"title","NextGlance"),80);
-        choose("page","Page",new String[]{"overview","calendar","timeline","board","list"},new String[]{"Overview","Calendar","Timeline","Board","List"});
+        choose("page","Page",new String[]{"overview","calendar","timeline","board","list","notes"},new String[]{"Overview","Calendar","Timeline","Board","List","Notes"});
         List<String> scopeIds=new ArrayList<>(),scopeLabels=new ArrayList<>();for(JsonElement value:NativeWidgetPolicy.array(catalog,"spaces")){JsonObject scope=value.getAsJsonObject();scopeIds.add(NativeWidgetPolicy.text(scope,"id",""));scopeLabels.add(NativeWidgetPolicy.text(scope,"title",""));}if(!scopeIds.contains("all")){scopeIds.add(0,"all");scopeLabels.add(0,"My overview");}String currentScope=NativeWidgetPolicy.text(config,"scopeId","all");if(!scopeIds.contains(currentScope)){scopeIds.add(currentScope);scopeLabels.add("Unavailable Space");}choose("scopeId","Space",scopeIds,scopeLabels,currentScope);
-        sources();section("Filters");
+        sources();
+        String pinned=NativeWidgetPolicy.text(config,"noteId","");
+        choose("noteId","Notes collection or pinned note",List.of(""),List.of("Notes collection"),"");
+        noteChoices(pinned);
+        spinners.get("scopeId").setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){
+            public void onNothingSelected(AdapterView<?> parent){}
+            public void onItemSelected(AdapterView<?> parent,View view,int position,long id){noteChoices(selected("noteId"));}
+        });
+        section("Filters");
         label("Include");JsonArray kinds=NativeWidgetPolicy.array(config,"kinds");check("event","Calendar events",contains(kinds,"event"));check("task","Tasks",contains(kinds,"task"));check("card","Deck cards",contains(kinds,"card"));
         label("Board displays Tasks and Deck cards. Select at least one supported item type.");spinners.get("page").setOnItemSelectedListener(new AdapterView.OnItemSelectedListener(){public void onNothingSelected(AdapterView<?> parent){}public void onItemSelected(AdapterView<?> parent,View view,int position,long id){CheckBox event=checks.get("event");boolean board="board".equals(selected("page"));event.setEnabled(!board);if(board)event.setChecked(false);calendarChoices();}});
-        multiple("statusIds","Unified statuses","statuses","id");savedGroupFilter();multiple("tagNames","Tags","tags","title");
+        multiple("statusIds","Unified statuses","statuses","id");savedGroupFilter();tags();
         choose("assignment","Assignment",new String[]{"all","me"},new String[]{"Everyone","Me"});check("includeUnassigned","Include unassigned",NativeWidgetPolicy.flag(config,"includeUnassigned",true));check("showCompleted","Show completed tasks",NativeWidgetPolicy.flag(config,"showCompleted",false));check("groupLinkedTasks","Group linked tasks with Deck cards",NativeWidgetPolicy.flag(config,"groupLinkedTasks",true));
         check("hideUnscheduled","Hide unscheduled work in Timeline",NativeWidgetPolicy.flag(config,"hideUnscheduled",false));
         query=edit("Search text",NativeWidgetPolicy.text(config,"query",""),2000);
         section("Display");
         choose("dateRange","Dates",new String[]{"all","today","week","month","overdue"},new String[]{"All dates","Today","Next 7 days","Next 31 days","Overdue"});grouping();choose("sort","Sort",new String[]{"date","title"},new String[]{"Date","Title"});choose("calendarLayout","Calendar layout",new String[]{"agenda","day","week","month"},new String[]{"Agenda","Day","Week","Month"});calendarChoices();choose("density","Density",new String[]{"compact","comfortable"},new String[]{"Compact","Comfortable"});choose("theme","Widget theme",new String[]{"system","light","dark"},new String[]{"System","Light","Dark"});
         TextView alpha=label("Background transparency: "+NativeWidgetPolicy.number(config,"transparency",32)+"%");transparency=new SeekBar(themed);transparency.setMax(50);transparency.setProgress(NativeWidgetPolicy.number(config,"transparency",32));transparency.setContentDescription("Background transparency");transparency.setThumbTintList(ColorStateList.valueOf(palette.accent()));transparency.setProgressTintList(ColorStateList.valueOf(palette.accent()));section.addView(transparency,new LinearLayout.LayoutParams(-1,dp(48)));transparency.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int n,boolean user){alpha.setText("Background transparency: "+n+"%");}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});
-        section("Creation destinations");for(String kind:new String[]{"event","task","card"})destination(kind);
+        section("Creation destinations");for(String kind:new String[]{"event","task","card","note"})destination(kind);
         section=body;error=label("");error.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);error.setTextColor(palette.error());error.setVisibility(View.GONE);
         Button save=button("Save widget");save.setTextColor(palette.onAccent());save.setBackground(new RippleDrawable(ColorStateList.valueOf(0x44808080),surface(palette.accent()),null));save.setOnClickListener(v->save());
         Button cancel=button("Cancel");cancel.setOnClickListener(v->finish());
     }
+    private void noteChoices(String pinned){
+        Spinner spinner=spinners.get("noteId");
+        if(spinner==null)return;
+        var choices=NativeWidgetSettings.notes(catalog,config,selected("scopeId"),pinned);
+        List<String> ids=new ArrayList<>(),labels=new ArrayList<>();
+        for(var choice:choices){ids.add(choice.id());labels.add(choice.label());}
+        spinner.setAdapter(choices(labels));
+        values.put("noteId",ids);
+        spinner.setSelection(Math.max(0,ids.indexOf(pinned)));
+    }
     private void calendarChoices(){
+        updateTagButton();
+        Spinner notes=spinners.get("noteId");
+        if(notes!=null){
+            boolean shown="notes".equals(selected("page"));ViewGroup parent=(ViewGroup)notes.getParent();
+            notes.setVisibility(shown?View.VISIBLE:View.GONE);
+            for(int i=0;i<parent.getChildCount();i++){View view=parent.getChildAt(i);if(view.getLabelFor()==notes.getId())view.setVisibility(notes.getVisibility());}
+        }
         if(checks.containsKey("hideUnscheduled"))checks.get("hideUnscheduled").setVisibility("timeline".equals(selected("page"))?View.VISIBLE:View.GONE);
         if(checks.containsKey("groupLinkedTasks"))checks.get("groupLinkedTasks").setVisibility("board".equals(selected("page"))?View.VISIBLE:View.GONE);
         Spinner spinner=spinners.get("calendarLayout");if(spinner==null)return;
@@ -247,7 +315,7 @@ public class NativeWidgetConfigurationActivity extends Activity {
         var choices=NativeWidgetPresentation.calendarChoices(selected("page"),current);List<String> ids=choices.ids(),labels=choices.labels();
         spinner.setAdapter(choices(labels));values.put("calendarLayout",ids);spinner.setSelection(Math.max(0,ids.indexOf(current)));
     }
-    private void destination(String kind){List<String> ids=new ArrayList<>(List.of("")),labels=new ArrayList<>(List.of("Choose when creating"));for(JsonElement e:NativeWidgetPolicy.array(catalog,"sources")){JsonObject s=e.getAsJsonObject();if(!kind.equals(NativeWidgetPolicy.text(s,"kind",""))||NativeWidgetPolicy.flag(s,"readonly",false))continue;String id=NativeWidgetPolicy.text(s,"id","");if("card".equals(kind)){for(JsonElement st:NativeWidgetPolicy.array(s,"stacks")){JsonObject stack=st.getAsJsonObject();ids.add(id+"\n"+NativeWidgetPolicy.text(stack,"id",""));labels.add(NativeWidgetPolicy.text(s,"title","")+" \u00b7 "+NativeWidgetPolicy.text(stack,"title",""));}}else{ids.add(id);labels.add(NativeWidgetPolicy.text(s,"title",""));}}JsonObject saved=NativeWidgetPolicy.object(NativeWidgetPolicy.object(config,"creationDefaults"),kind);String selected=NativeWidgetPolicy.text(saved,"collectionId","");if("card".equals(kind)&&!selected.isEmpty())selected+="\n"+NativeWidgetPolicy.text(saved,"stackId","");choose("create-"+kind,kind.equals("event")?"Calendar":kind.equals("task")?"Task list":"Deck board / stack",ids,labels,selected);}
+    private void destination(String kind){List<String> ids=new ArrayList<>(List.of("")),labels=new ArrayList<>(List.of("Choose when creating"));for(JsonElement e:NativeWidgetPolicy.array(catalog,"sources")){JsonObject s=e.getAsJsonObject();if(!kind.equals(NativeWidgetPolicy.text(s,"kind",""))||NativeWidgetPolicy.flag(s,"readonly",false))continue;String id=NativeWidgetPolicy.text(s,"id","");if("card".equals(kind)){for(JsonElement st:NativeWidgetPolicy.array(s,"stacks")){JsonObject stack=st.getAsJsonObject();ids.add(id+"\n"+NativeWidgetPolicy.text(stack,"id",""));labels.add(NativeWidgetPolicy.text(s,"title","")+" \u00b7 "+NativeWidgetPolicy.text(stack,"title",""));}}else{ids.add(id);labels.add(NativeWidgetPolicy.text(s,"title",""));}}JsonObject saved=NativeWidgetPolicy.object(NativeWidgetPolicy.object(config,"creationDefaults"),kind);String selected=NativeWidgetPolicy.text(saved,"collectionId","");if("card".equals(kind)&&!selected.isEmpty())selected+="\n"+NativeWidgetPolicy.text(saved,"stackId","");choose("create-"+kind,kind.equals("event")?"Calendar":kind.equals("task")?"Task list":kind.equals("note")?"Notes folder":"Deck board / stack",ids,labels,selected);}
     private void save(){
         try{
             if(!NativeWidgetProvider.owns(this,widgetId)||!account.equals(NativeWidgetStore.accountKey(this)))
@@ -263,13 +331,19 @@ public class NativeWidgetConfigurationActivity extends Activity {
 
             JsonArray kinds=new JsonArray();
             for(String kind:List.of("event","task","card"))if(checks.get(kind).isChecked())kinds.add(kind);
-            if(kinds.isEmpty())throw new IllegalArgumentException("Choose at least one supported item type.");
-            out.add("kinds",kinds);
+            if("notes".equals(selected("page"))){
+                kinds=new JsonArray();kinds.add("note");
+                if(selected("noteId").isEmpty())out.remove("noteId");
+            }else{
+                out.remove("noteId");
+                if(kinds.isEmpty())throw new IllegalArgumentException("Choose at least one supported item type.");
+            }
+            out.add("kinds",kinds);out.add("tagNames","notes".equals(selected("page"))?noteTags:workTags);
             for(String key:List.of("includeUnassigned","showCompleted","groupLinkedTasks","hideUnscheduled"))
                 out.addProperty(key,checks.get(key).isChecked());
             out.addProperty("transparency",transparency.getProgress());
             JsonObject destinations=new JsonObject();
-            for(String kind:List.of("event","task","card")){
+            for(String kind:("notes".equals(selected("page"))?List.of("note"):List.of("event","task","card"))){
                 String value=selected("create-"+kind);
                 if(value.isEmpty())continue;
                 String[] parts=value.split("\n",2);

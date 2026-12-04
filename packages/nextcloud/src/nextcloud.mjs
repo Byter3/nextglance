@@ -4,11 +4,12 @@ import ICAL from 'ical.js';
 import { normalizeColor } from '@nextspace/core/record-presentation.mjs';
 import { taskStatusProgress } from '@nextspace/core/status-mapping.mjs';
 import { taskCreationOptions } from '@nextspace/core/card-tasks.mjs';
-import { deckDescriptionMatches } from '@nextspace/core/record-edits.mjs';
+import { deckDateRangeMatches, deckDescriptionMatches } from '@nextspace/core/record-edits.mjs';
 import { normalizeCalDavTags } from '@nextspace/core/caldav-tags.mjs';
 import { DAV_SCAN_LIMITS, davDownloadReservation, roundRobinDavJobs, DavResourceCache } from './dav-scan-policy.mjs';
 import { syncDiagnostic } from './sync-diagnostics.mjs';
 import {sourceSelection, checkedResourceEntry, validResourceLocator, httpEtag, completeDeckStacks} from './resource-cache-policy.mjs';
+import {NoteContentCache} from './note-content-cache.mjs';
 import {sanitizeDiagnosticInput} from '@nextspace/core/performance-diagnostics.mjs';
 import {DAV_PROJECTION_VERSION, davProjectionWindow, checkedDavToken, checkedDavCheckpoint, davCheckpointCompatible, davInventoryCompatible, checkedDavResourceIndex, reuseTimedDavEvent, restoredDavBodies} from './dav-checkpoint-policy.mjs';
 import {calendarContentEquivalent, calendarDeletePreflight} from './calendar-representation.mjs';
@@ -84,6 +85,17 @@ function checkedNoteSnapshot(note, nativeId) {
   return note;
 }
 
+export function validateNoteTagSelection(tagIds = [], newTags = []) {
+  if (!Array.isArray(tagIds) || tagIds.length > 100 || tagIds.some(id => !nativeNumber(id)) ||
+      !Array.isArray(newTags) || newTags.length > 20 || newTags.some(name => typeof name !== 'string' || !name.trim() || /[\u0000-\u001f]/.test(name))) throw fail('Choose valid note tags.', 'VALIDATION');
+  if (newTags.some(name => byteLength(name.trim()) > 64)) throw fail('Note tag names must fit within 64 bytes in Nextcloud. Shorten this tag name.', 'VALIDATION');
+}
+
+export function validateNoteFolder(category = '') {
+  if (typeof category !== 'string' || category.length > 200 || /[\\\u0000-\u001f\u007f]/.test(category) ||
+      category && category.split('/').some(part => !part.trim() || part === '.' || part === '..')) throw fail('Choose a folder under your Notes directory.', 'VALIDATION');
+}
+
 function noteRetryPatch(desired, base, latest) {
   if (latest.readonly) throw fail('This note is now read-only on Nextcloud. Your edit has not overwritten it.', 'PERMISSION');
   const patch = {}, conflicts = [];
@@ -103,7 +115,11 @@ function reusableDeckCard(card, record) {
     ['title', 'description', 'type', 'order', 'stackId', 'lastModified', 'done'].every(key => Object.hasOwn(card, key));
 }
 
-function freshDeckDescriptionEtag(response, card) {
+function deckDates(card) {
+  return {start: card.startdate, due: card.duedate};
+}
+
+function freshDeckEtag(response, card) {
   const header = strongEtag(httpEtag(response.headers.get('ETag')));
   if (header) return header;
   // The API also returns a bare hash in JSON. Encode it as an HTTP validator.
@@ -630,6 +646,8 @@ export class NextcloudClient {
   #plannerJsonEpoch = 0;
   #deckAttachments = new Map();
   #noteTags = new Map();
+  #noteBodies = new NoteContentCache();
+  #noteDetailReads = new Map();
   #incrementalNotes;
   #notesBaseline;
   #notesEpoch = 0;
@@ -649,6 +667,8 @@ export class NextcloudClient {
   #davStaleSnapshots = new Map();
   #davEpoch = 0;
   #davAccountKey;
+  #identityAccount;
+  #identityPrefix;
   #davNoDelta = new Set();
   #davNoMultiget = new Set();
   #revokedResources = new Set();
@@ -680,7 +700,7 @@ export class NextcloudClient {
     this.#now = now;
     this.#elapsedNow = options.elapsedNow ?? (() => performance.now());
     this.#includeTheme = options.includeTheme !== false;
-    this.#incrementalNotes = options.incrementalNotes === true;
+    this.#incrementalNotes = options.incrementalNotes !== false;
     this.#davConcurrentReads = davReadMode === 'report' && options.davConcurrentReads === 2 ? 2 : 1;
     this.#concurrentCollectionReads = davReadMode === 'report' && options.concurrentCollectionReads === 2 ? 2 : 1;
     this.#runtime = runtime;
@@ -696,8 +716,12 @@ export class NextcloudClient {
   }
 
   id(source, native) {
-    const account = this.#runtime.sha256(`${this.serverUrl}\0${this.username}`).slice(0, 16);
-    return `${account}:${source}:${native}`;
+    const account = `${this.serverUrl}\0${this.username}`;
+    if (this.#identityAccount !== account) {
+      this.#identityPrefix = this.#runtime.sha256(account).slice(0, 16);
+      this.#identityAccount = account;
+    }
+    return `${this.#identityPrefix}:${source}:${native}`;
   }
 
   identity(source, native, locator, aliases = []) {
@@ -740,11 +764,11 @@ export class NextcloudClient {
   }
 
   primeFileMetadata(records) {
-    // Resume periodic refresh of already-discovered native file metadata after
-    // restarting the desktop app, without fetching tags on every unseen note.
+    // Hosts restore these private rows from the active account's saved view.
     for (const record of records || []) {
       const id = String(record.remote?.nativeId ?? '');
-      if (!nativeNumber(id)) continue;
+      if (!nativeNumber(id) || (record.identity?.key ?? record.id) !== this.id(record.source, id)) continue;
+      if (record.source === 'notes') this.#noteBodies.put(id, record.etag, record.body);
       if (record.source === 'notes' && Array.isArray(record.fileTags) && !this.#noteTags.has(id)) this.#noteTags.set(id, structuredClone(record.fileTags));
       if (record.source === 'deck' && record.attachmentFileIds?.length) this.#knownDeckAttachments.add(id);
     }
@@ -752,7 +776,7 @@ export class NextcloudClient {
 
   async request(target, options = {}) {
     const noteWrite = this.#incrementalNotes && ['POST','PUT','PATCH','DELETE'].includes(options.method) &&
-      /\/(?:index\.php\/apps\/notes\/api\/v1\/notes|remote\.php\/dav\/systemtags-relations\/files)(?:\/|$)/.test(new URL(target, this.serverUrl + '/').pathname);
+      /\/index\.php\/apps\/notes\/api\/v1\/notes(?:\/|$)/.test(new URL(target, this.serverUrl + '/').pathname);
     if (noteWrite) this.#forgetNotes();
     let response;
     try {
@@ -1207,22 +1231,23 @@ export class NextcloudClient {
   #forgetNotes(clearTags = false) {
     this.#notesBaseline = undefined;
     this.#notesEpoch++;
-    if (clearTags) { this.#notesAccessEpoch++; this.#noteTags.clear(); this.#noteTagReads.clear(); }
+    this.#noteDetailReads.clear();
+    if (clearTags) { this.#notesAccessEpoch++; this.#noteTags.clear(); this.#noteTagReads.clear(); this.#noteBodies.clear(); }
   }
 
-  async #notesPages(context, baseline) {
+  async #notesPages(context, baseline, check) {
     const rows = new Map();
     const seenCursors = new Set();
     let cursor = '', modified = null, etag = null, firstQuery = '', safeUpdates = true, cacheBytes = 0;
     for (let page = 0; page < 200; page++) {
-      const params = new URLSearchParams({chunkSize:'200'});
+      const params = new URLSearchParams({chunkSize:'200', exclude:'content'});
       if (baseline?.modified) params.set('pruneBefore', String(baseline.modified));
       if (cursor) params.set('chunkCursor', cursor);
       const query = params.toString();
       const validator = !page && baseline?.query === query && baseline.etag;
       const response = assertStatus(await this.sourceRequest(context, this.url(`index.php/apps/notes/api/v1/notes?${query}`),
         validator ? {headers:{'If-None-Match':validator},allowNotModified:true} : {}), validator ? [304] : []);
-      context?.checkActive();
+      check();
       const versionHeader = response.headers.get('X-Notes-API-Versions');
       const versions = versionHeader ? versionHeader.split(',').map(v => v.trim()) : this.capabilities.notes?.api_version;
       const pageSafe = !Array.isArray(versions) || versions.some(v => /^1\.(\d+)$/.test(v) && Number(v.split('.')[1]) >= 2);
@@ -1237,11 +1262,12 @@ export class NextcloudClient {
       const notes = jsonBody(response);
       if (!Array.isArray(notes)) throw fail('Notes returned an unexpected list format.', 'FORMAT');
       for (const note of notes) {
-        if (note?.id == null) {
+        if (!nativeNumber(note?.id)) {
           if (this.#incrementalNotes) throw fail('Notes returned a record without an identity.', 'FORMAT');
           continue;
         }
         const id = String(note.id);
+        if (rows.has(id)) throw fail('Notes returned a repeated identity during pagination. Retry the refresh.', 'FORMAT');
         if (this.#incrementalNotes && Object.keys(note).length === 1) {
           if (!baseline?.modified || !baseline.rows.has(id)) {
             if (baseline) return null;
@@ -1250,8 +1276,12 @@ export class NextcloudClient {
           rows.set(id, baseline.rows.get(id));
           safeUpdates &&= baseline.safeUpdates;
         } else if (this.#incrementalNotes) {
+          if (note.error) throw fail('A note could not be read. The previous Notes list was preserved.', 'FORMAT');
           const {id:nativeId, title, content, category, etag, modified, readonly, favorite} = note;
-          rows.set(id, {id:nativeId, title, content, category, etag, modified, readonly, favorite});
+          rows.set(id, {id:nativeId, title, category, etag, modified, readonly, favorite});
+          // Older implementations can ignore exclude. Cache such returned text
+          // by verified revision without counting it against the inventory.
+          if (noteEtag(etag)) this.#noteBodies.put(id, etag, content);
         } else rows.set(id, pageSafe ? note : {...note, readonly:true});
         if (this.#incrementalNotes && cacheBytes <= 8 * 1024 * 1024) {
           cacheBytes += 256;
@@ -1281,9 +1311,9 @@ export class NextcloudClient {
       if (epoch !== this.#notesEpoch) throw fail('A note was edited during refresh. Refresh Notes to check its latest version.', 'CONFLICT');
     };
     try {
-      let list = await this.#notesPages(context, this.#notesBaseline);
+      let list = await this.#notesPages(context, this.#notesBaseline, check);
       check();
-      if (!list) list = await this.#notesPages(context);
+      if (!list) list = await this.#notesPages(context, undefined, check);
       check();
       const records = new Map(), categories = new Map();
       for (const note of list.rows.values()) {
@@ -1291,27 +1321,20 @@ export class NextcloudClient {
         const collectionId = this.id('notes', `category:${category}`);
         categories.set(collectionId, { id: collectionId, source: 'notes', title: category || 'Uncategorized (default)', remote: { category } });
         const fileTags = this.#noteTags.get(String(note.id));
-        records.set(String(note.id), { id: this.id('notes', note.id), source: 'notes', kind: 'note', fileId: String(note.id), title: note.title || 'Untitled note', body: note.content ?? '', url: this.url(`index.php/apps/notes/#/note/${encode(note.id)}`), collectionId, collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag || !list.safeUpdates, etag: note.etag, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), identity: this.identity('notes', note.id, this.url(`index.php/apps/notes/api/v1/notes/${encode(note.id)}`)), remote: { nativeId: note.id, category } });
+        const body = note.content ?? this.#noteBodies.get(note.id, note.etag);
+        records.set(String(note.id), { id: this.id('notes', note.id), source: 'notes', kind: 'note', fileId: String(note.id), title: note.title || 'Untitled note', ...(body !== undefined ? {body} : {}), url: this.url(`index.php/apps/notes/#/note/${encode(note.id)}`), collectionId, collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag || !list.safeUpdates, etag: note.etag, favorite: note.favorite === true, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), identity: this.identity('notes', note.id, this.url(`index.php/apps/notes/api/v1/notes/${encode(note.id)}`)), remote: { nativeId: note.id, category } });
       }
-      const loaded = [...records.values()], known = loaded.filter(record => this.#noteTags.has(record.fileId));
-      let tagFailure = false;
-      // Refresh only previously opened file tags, including after a Notes list 304.
-      for (let i = 0; i < known.length; i += 4) await Promise.all(known.slice(i, i + 4).map(async record => {
-        check();
-        const tagEpoch = this.#noteTagReads.get(record.fileId) ?? 0;
-        try {
-          let tags = await this.fileTags(`systemtags-relations/files/${encode(record.fileId)}`, '1', context);
-          check();
-          if (tagEpoch === (this.#noteTagReads.get(record.fileId) ?? 0)) this.#noteTags.set(record.fileId, tags);
-          else tags = this.#noteTags.get(record.fileId) ?? tags;
-          record.fileTags = tags; record.tagDetails = tags; record.tags = [...(record.tags.includes('Favorite') ? ['Favorite'] : []), ...tags.map(tag => tag.title)];
-        } catch (error) { if (['AUTH', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error; tagFailure = true; }
-      }));
       check();
-      if (this.#incrementalNotes && read === this.#notesRead) {
-        this.#notesBaseline = (list.modified || list.etag) && list.rows.size <= 2048 && list.withinBudget ? list : undefined;
+      if (!categories.size) {
+        const id = this.id('notes', 'category:');
+        categories.set(id, {id, source:'notes', title:'Uncategorized (default)', remote:{category:''}});
       }
-      return { records: loaded, collections: [...categories.values()], ...(tagFailure ? {metadataStale: true, message: 'Notes loaded, but some file tags could not be refreshed. Open the note to retry.'} : {}) };
+      if (this.#incrementalNotes && read === this.#notesRead) {
+        this.#notesBaseline = (list.modified || list.etag) && list.withinBudget ? list : undefined;
+        this.#noteBodies.retain(list.rows);
+        for (const id of this.#noteTags.keys()) if (!records.has(id)) this.#noteTags.delete(id);
+      }
+      return {records:[...records.values()], collections:[...categories.values()]};
     } catch (error) {
       if (retryAfterEdit && error.code === 'CONFLICT' && access === this.#notesAccessEpoch && epoch !== this.#notesEpoch) return this.#readNotes(context, false);
       if (this.#incrementalNotes && ['AUTH','PERMISSION','UNAVAILABLE','IDENTITY'].includes(error.code)) this.#forgetNotes(true);
@@ -1787,6 +1810,11 @@ export class NextcloudClient {
             return;
           }
           stats.cacheMisses++;
+          // A native replay can ask for omitted local bodies together before
+          // retrying. These misses consume no network transfer reservations.
+          if (inventory.completeInventory && revision && context.deferMissingDavBody?.(locator,revision)) {
+            completed++; failed(inventory,'UNAVAILABLE'); report(); return;
+          }
           if (transferBytes < DAV_SCAN_LIMITS.fileBytes) {
             // A pending read can refund unused reservation bytes. Declare
             // exhaustion only at a new batch boundary.
@@ -2168,8 +2196,8 @@ export class NextcloudClient {
         const response = assertStatus(await this.sourceRequest(context, locator.href, {headers: {...headers, ...(saved ? {'If-None-Match': saved.etag} : {})}, allowNotModified: Boolean(saved)}), saved ? [304] : []);
         checkActive();
         const stacks = response.status === 304 ? savedStacks : jsonBody(response);
-        if (!Array.isArray(stacks)) throw fail('Deck returned an unexpected stack list.', 'FORMAT');
-        if (response.status !== 304 && completeDeckStacks(stacks) && httpEtag(response.headers.get('ETag'))) await this.saveResource(locator, response.headers.get('ETag'), response.body, context);
+        if (!completeDeckStacks(stacks)) throw fail('Deck returned an incomplete stack list.', 'FORMAT');
+        if (response.status !== 304 && httpEtag(response.headers.get('ETag'))) await this.saveResource(locator, response.headers.get('ETag'), response.body, context);
         collection.stacks = stacks.filter(s => !s.deletedAt && nativeNumber(s.id)).map(s => ({ id: String(s.id), title: String(s.title || 'Untitled stack') }));
         for (const stack of stacks.filter(s => !s.deletedAt)) for (const card of list(stack.cards).filter(c => !c.deletedAt && !c.archived)) {
           checkActive();
@@ -2606,12 +2634,67 @@ export class NextcloudClient {
     return {tags: assigned, availableTags: assigned};
   }
 
-  async setNoteTags({ tagIds, newTags = [] }, record) {
+  async listNoteTags() {
+    const epoch = this.#notesAccessEpoch;
+    const tags = await this.fileTags('systemtags/');
+    if (epoch !== this.#notesAccessEpoch) throw fail('Access to Notes changed during the tag check.', 'PERMISSION');
+    return tags;
+  }
+
+  async noteTagMemberFileIds(tagId, readableNotes, {bulkOnly = false} = {}) {
+    if (!nativeNumber(tagId) || !Array.isArray(readableNotes)) throw fail('Choose an available note tag.', 'VALIDATION');
+    const notes = new Map(readableNotes.filter(note => note.source === 'notes' && nativeNumber(note.remote?.nativeId)).map(note => [String(note.remote.nativeId), note]));
+    const selected = new Set(), epoch = this.#notesAccessEpoch;
+    const check = () => { if (epoch !== this.#notesAccessEpoch) throw fail('Access to Notes changed during the tag check.', 'PERMISSION'); };
+    if (!notes.size) return selected;
+    if (this.#fileLookupMode !== 'notes-propfind') {
+      const pageSize = 500;
+      const url = this.filesUrl('/');
+      const seen = new Set();
+      for (let offset = 0; offset < 100000; offset += pageSize) {
+        const body = `<?xml version="1.0"?><oc:filter-files xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns"><d:prop><oc:fileid/></d:prop><oc:filter-rules><oc:systemtag>${tagId}</oc:systemtag></oc:filter-rules><d:limit><d:nresults>${pageSize}</d:nresults><nc:firstresult>${offset}</nc:firstresult></d:limit></oc:filter-files>`;
+        const reply = await this.request(url, {method:'REPORT', headers:{'Content-Type':'application/xml'}, body});
+        check();
+        if ([405, 501].includes(reply.status)) break;
+        const rows = multistatus(reply, 'fileid');
+        const previousSize = seen.size;
+        for (const row of rows) {
+          const id = String(scalar(row.properties.fileid));
+          if (!row.denied && nativeNumber(id)) {
+            seen.add(id);
+            if (notes.has(id)) selected.add(id);
+          }
+        }
+        if (rows.length < pageSize || selected.size === notes.size) return selected;
+        // Some earlier servers ignore paging. Verify membership directly if
+        // another full page cannot make progress.
+        if (seen.size === previousSize) break;
+      }
+    }
+    if (bulkOnly) throw fail('This connection could not verify the widget tag filter.', 'UNAVAILABLE');
+    // Files account transports do not all support REPORT. Only the explicit
+    // tag filter needs a scan, and the number of active requests stays bounded.
+    selected.clear();
+    await readCollectionGroups([...notes.values()], 4, {checkActive:check}, async note => {
+      const {tags} = await this.readNoteTags(note);
+      if (tags.some(tag => tag.id === String(tagId))) selected.add(String(note.remote.nativeId));
+    });
+    check();
+    return selected;
+  }
+
+  setNoteTags(input, record) {
+    if (!Array.isArray(input?.tagIds)) return Promise.reject(fail('Choose valid note tags.', 'VALIDATION'));
+    return this.#writeNoteTags(input, record, false);
+  }
+
+  addNoteTags(input, record) {
+    return this.#writeNoteTags(input, record, true);
+  }
+
+  async #writeNoteTags({tagIds = [], newTags = []}, record, additive) {
     if (record?.readonly) throw fail('This note is read-only.', 'PERMISSION');
-    if (!Array.isArray(tagIds) || tagIds.length > 100 || tagIds.some(id => !nativeNumber(id)) || !Array.isArray(newTags) || newTags.length > 20 || newTags.some(name => typeof name !== 'string' || !name.trim() || /[\u0000-\u001f]/.test(name))) throw fail('Choose valid note tags.', 'VALIDATION');
-    // Nextcloud's native system-tag name column is 64 bytes. Do not let the
-    // server silently truncate a newly entered name into a different tag.
-    if (newTags.some(name => byteLength(name.trim()) > 64)) throw fail('Note tag names must fit within 64 bytes in Nextcloud. Shorten this tag name.', 'VALIDATION');
+    validateNoteTagSelection(tagIds, newTags);
     const current = await this.readNoteTags(record);
     const wanted = new Set(tagIds.map(String));
     const readAssignable = async id => {
@@ -2621,7 +2704,7 @@ export class NextcloudClient {
     };
     for (const id of wanted) if (!current.tags.some(tag => tag.id === id)) await readAssignable(id);
     // Restricted tags stay attached, even when omitted from the editable selection.
-    for (const tag of current.tags.filter(tag => !tag.assignable)) wanted.add(tag.id);
+    if (!additive) for (const tag of current.tags.filter(tag => !tag.assignable)) wanted.add(tag.id);
     let catalog;
     const existingByName = async name => {
       // DAV has no filtered system-tag listing. Only an existing-name collision
@@ -2658,9 +2741,15 @@ export class NextcloudClient {
       wanted.add(match.id);
     }
     const base = this.url(`remote.php/dav/systemtags-relations/files/${encode(record.remote.nativeId)}`);
-    for (const id of wanted) if (!current.tags.some(tag => tag.id === id)) assertStatus(await this.request(`${base}/${encode(id)}`, {method: 'PUT', body: ''}));
-    for (const tag of current.tags) if (tag.assignable && !wanted.has(tag.id)) assertStatus(await this.request(`${base}/${encode(tag.id)}`, {method: 'DELETE'}), [404]);
-    return this.readNoteTags(record);
+    const additions = [...wanted].filter(id => !current.tags.some(tag => tag.id === id));
+    if (additive && !additions.length) return current;
+    for (const id of additions) assertStatus(await this.request(`${base}/${encode(id)}`, {method: 'PUT', body: ''}));
+    if (!additive) {
+      for (const tag of current.tags) if (tag.assignable && !wanted.has(tag.id)) assertStatus(await this.request(`${base}/${encode(tag.id)}`, {method: 'DELETE'}), [404]);
+    }
+    const verified = await this.readNoteTags(record);
+    if (additive && [...wanted].some(id => !verified.tags.some(tag => tag.id === id))) throw fail('The note is saved. Nextcloud has not confirmed all requested tags.', 'CONFLICT');
+    return verified;
   }
 
   async readRelatedResources(record) {
@@ -2682,14 +2771,48 @@ export class NextcloudClient {
     return {available: true, resources};
   }
 
-  async createNote({ title, content = '', category = '' }) {
-    if (typeof title !== 'string' || !title.trim() || typeof content !== 'string' || typeof category !== 'string') throw fail('Enter a note title and text.', 'VALIDATION');
-    return jsonBody(assertStatus(await this.request(this.url('index.php/apps/notes/api/v1/notes'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ title: title.trim(), content, category }) })));
+  async createNote({title, content = '', category = '', tagIds = [], newTags = []}) {
+    if (typeof title !== 'string' || !title.trim() || title.length > 500 || typeof content !== 'string' || content.length > 500000) throw fail('Enter a valid note title and text.', 'VALIDATION');
+    validateNoteFolder(category);
+    validateNoteTagSelection(tagIds, newTags);
+    try {
+      const saved = jsonBody(assertStatus(await this.request(this.url('index.php/apps/notes/api/v1/notes'), {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({title:title.trim(), content, category})})));
+      if (!nativeNumber(saved?.id)) throw fail('Missing identity in the create response.', 'FORMAT');
+      return saved;
+    } catch (error) {
+      if (['TIMEOUT','NETWORK','FILES_TRANSPORT','FORMAT','LIMIT'].includes(error.code) || error.status >= 500 && error.status !== 507) {
+        throw fail('Nextcloud may have created this note. Check your Notes before submitting the draft again.', 'UNCERTAIN_CREATE');
+      }
+      throw error;
+    }
   }
 
   async readNote(record) {
     if (record?.source !== 'notes' || !nativeNumber(record.remote?.nativeId)) throw fail('Choose an available Nextcloud note.', 'VALIDATION');
-    return checkedNoteSnapshot(jsonBody(assertStatus(await this.request(this.url(`index.php/apps/notes/api/v1/notes/${encode(record.remote.nativeId)}`), {headers: {'Cache-Control': 'no-cache'}}))), record.remote.nativeId);
+    const id = String(record.remote.nativeId), existing = this.#noteDetailReads.get(id);
+    if (existing) return existing;
+    const read = this.#readNoteDetail(record);
+    this.#noteDetailReads.set(id, read);
+    try { return await read; }
+    finally { if (this.#noteDetailReads.get(id) === read) this.#noteDetailReads.delete(id); }
+  }
+
+  async #readNoteDetail(record) {
+    const access = this.#notesAccessEpoch, epoch = this.#notesEpoch, id = record.remote.nativeId;
+    const cached = this.#noteBodies.get(id, record.etag), validator = noteEtag(record.etag);
+    const conditional = validator && cached !== undefined && typeof record.title === 'string' && typeof record.remote.category === 'string';
+    const response = await this.request(this.url(`index.php/apps/notes/api/v1/notes/${encode(id)}`), {
+      headers:{'Cache-Control':'no-cache', ...(conditional ? {'If-None-Match':validator} : {})}, allowNotModified:Boolean(conditional),
+    });
+    if (access !== this.#notesAccessEpoch) throw fail('Access to Notes changed during the content read.', 'PERMISSION');
+    if (epoch !== this.#notesEpoch) throw fail('A note was edited during the content read. Reopen it to see the latest text.', 'CONFLICT');
+    if (conditional && response.status === 304) return {id,title:record.title,category:record.remote.category,content:cached,etag:record.etag,favorite:record.favorite===true,readonly:record.readonly===true};
+    if ([403, 404].includes(response.status)) this.#noteBodies.delete(String(id));
+    const note = jsonBody(assertStatus(response));
+    if (String(note?.id) !== String(id) || note?.error || typeof note.title !== 'string' || typeof note.content !== 'string' || typeof note.category !== 'string') throw fail('Nextcloud could not return the current note. Reopen it to retry.', 'FORMAT');
+    if (!noteEtag(note.etag)) return {...note, readonly:true};
+    this.#noteBodies.put(id, note.etag, note.content);
+    return note;
   }
 
   async updateNote({ title, content, category, etag, base }, record) {
@@ -2697,7 +2820,7 @@ export class NextcloudClient {
     if (typeof title !== 'string' || !title.trim() || title.length > 500 || typeof content !== 'string' || content.length > 500000) throw fail('Enter a valid note title and text.', 'VALIDATION');
     let revision = noteEtag(etag ?? record.etag);
     if (!revision) throw fail('Refresh this note before editing; a valid version identifier is required.', 'CONFLICT');
-    if (category !== undefined && (typeof category !== 'string' || category.length > 200 || /[\u0000-\u001f]/.test(category))) throw fail('Choose a valid note category.', 'VALIDATION');
+    validateNoteFolder(category);
     if (base !== undefined && (!base || typeof base !== 'object' || Array.isArray(base) || typeof base.title !== 'string' || base.title.length > 500 || typeof base.content !== 'string' || base.content.length > 500000 || base.category !== undefined && (typeof base.category !== 'string' || base.category.length > 200))) throw fail('The note edit reference is invalid. Reopen the note before saving.', 'VALIDATION');
     if (base === undefined && etag !== undefined && noteEtag(record.etag) !== revision) throw fail('This note changed while it was being edited. Review the current note before saving; your edit is preserved.', 'CONFLICT');
     const reference = base ?? {title: record.title, content: record.body, category: record.remote?.category};
@@ -2803,7 +2926,8 @@ export class NextcloudClient {
       if (!note || String(note.id) !== String(record.remote.nativeId) || typeof note.content !== 'string') throw fail('The saved note could not be read. Refresh before editing again.', 'UNAVAILABLE');
       const category = String(note.category ?? record.remote.category ?? '');
       const fileTags = this.#noteTags.get(String(note.id)) ?? record.fileTags;
-      return { ...record, fileId: String(note.id), title: note.title || 'Untitled note', body: note.content, collectionId: this.id('notes', `category:${category}`), collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag, etag: note.etag, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), remote: { ...record.remote, category } };
+      this.#noteBodies.put(note.id, note.etag, note.content);
+      return { ...record, fileId: String(note.id), title: note.title || 'Untitled note', body: note.content, collectionId: this.id('notes', `category:${category}`), collectionTitle: category || 'Uncategorized (default)', updatedAt: isoSeconds(note.modified), readonly: Boolean(note.readonly) || !note.etag, etag: note.etag, favorite: note.favorite === true, tags: [...(note.favorite ? ['Favorite'] : []), ...(fileTags || []).map(tag => tag.title)], ...(fileTags ? {fileTags, tagDetails: fileTags} : {}), remote: { ...record.remote, category } };
     }
     if (record.source === 'deck') {
       let card = saved;
@@ -2944,16 +3068,19 @@ export class NextcloudClient {
       // an explicit instant for a newly placed card, including its UTC offset.
       if (hasStart && input.start) editableCalendarTime(input.start, 'Deck start date and time', false);
       if (hasDue && input.due) editableCalendarTime(input.due, 'Deck due date and time', false);
-      const { card, url, etag: currentEtag } = await this.freshDeckCard(record);
-      const start = hasStart ? input.start || null : card.startdate ?? null;
-      const due = hasDue ? input.due || null : card.duedate ?? null;
+      const { card, url, etag: currentEtag } = await this.freshDeckCard(record, {checkDates: true});
+      const start = (hasStart ? input.start : card.startdate) || null;
+      const due = (hasDue ? input.due : card.duedate) || null;
       validNativeInterval(start ? editableCalendarTime(start, 'Deck start date and time', false) : null, due ? editableCalendarTime(due, 'Deck due date and time', false) : null, 'A Deck work range');
       const owner = typeof card.owner === 'string' ? card.owner : card.owner?.uid ?? card.owner?.primaryKey;
       if (typeof owner !== 'string' || !owner || typeof card.title !== 'string' || typeof card.type !== 'string' || !Number.isInteger(card.order)) throw fail('Deck returned incomplete card data. Open the card in Nextcloud.', 'FORMAT');
       const body = { title: card.title, type: card.type, owner, description: card.description || '', order: card.order, startdate: start, duedate: due, archived: Boolean(card.archived), done: card.done ?? null, color: card.color ?? null };
-      const result = jsonBody(assertStatus(await this.request(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(currentEtag && currentEtag !== '*' ? { 'If-Match': currentEtag } : {}) }, body: JSON.stringify(body) })));
-      const matches = (actual, expected) => expected == null ? actual == null || actual === '' : typeof actual === 'string' && Date.parse(actual) === Date.parse(expected);
-      if (!result || String(result.id) !== String(card.id) || !matches(result.startdate, start) || !matches(result.duedate, due)) throw fail('Deck did not confirm these dates. Refresh and check the card in Nextcloud.', 'UNAVAILABLE');
+      const result = jsonBody(assertStatus(await this.request(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', ...(currentEtag ? { 'If-Match': currentEtag } : {}) }, body: JSON.stringify(body) })));
+      if (typeof result?.title !== 'string' || String(result.id) !== String(card.id) || String(result.stackId) !== String(card.stackId) ||
+          (result.relatedBoard?.id != null && String(result.relatedBoard.id) !== String(record.remote.boardId)) ||
+          result.deletedAt || result.archived || !deckDateRangeMatches({start, due}, deckDates(result))) {
+        throw fail('Deck did not confirm these dates. Refresh and check the card in Nextcloud.', 'UNAVAILABLE');
+      }
       return result;
     }
 
@@ -3485,7 +3612,7 @@ export class NextcloudClient {
     return board;
   }
 
-  async freshDeckCard(record, {baseDescription} = {}) {
+  async freshDeckCard(record, {baseDescription, checkDates = false} = {}) {
     if (record?.readonly) throw fail('This Deck card is read-only.', 'PERMISSION');
     const url = this.deckCardUrl(record);
     const response = assertStatus(await this.request(url, {headers: {'Cache-Control': 'no-cache'}}));
@@ -3493,14 +3620,23 @@ export class NextcloudClient {
     if (!card || String(card.id) !== String(record.remote.nativeId) || String(card.stackId) !== String(record.remote.stackId) || card.deletedAt || card.archived) throw fail('This Deck card moved or changed. Refresh before editing.', 'CONFLICT');
     const board = card.relatedBoard;
     const boardMatches = String(board?.id) === String(record.remote.boardId);
-    if (baseDescription !== undefined && board?.id != null && !boardMatches) throw fail('This Deck card moved to another board. Refresh before editing.', 'CONFLICT');
-    if (boardMatches && (board?.permissions?.PERMISSION_EDIT === false || baseDescription !== undefined && (board?.archived || board?.deletedAt))) throw deniedNativeCollection('This Deck board is read-only.', 'deck', record.collectionId);
+    const fieldEdit = baseDescription !== undefined || checkDates;
+    if (fieldEdit && board?.id != null && !boardMatches) throw fail('This Deck card moved to another board. Refresh before editing.', 'CONFLICT');
+    if (boardMatches && (board?.permissions?.PERMISSION_EDIT === false || fieldEdit && (board?.archived || board?.deletedAt))) throw deniedNativeCollection('This Deck board is read-only.', 'deck', record.collectionId);
     if (card.permissions?.PERMISSION_EDIT === false || board?.permissions?.PERMISSION_EDIT === false) throw fail('This Deck card is read-only.', 'PERMISSION');
     // Deck has no documented atomic If-Match contract for card updates. Re-read
     // and compare immediately before mutation; send If-Match too where honored.
     // This prevents edits based on known stale data, not every concurrent race.
     if (baseDescription !== undefined) {
       if (!deckDescriptionMatches(baseDescription, card.description)) throw fail('This Deck description changed on Nextcloud. Review the latest text before saving; your draft is kept.', 'CONFLICT');
+    } else if (checkDates) {
+      const snapshot = record.remote.snapshot;
+      if (typeof snapshot?.title !== 'string' || String(snapshot.id) !== String(card.id) ||
+          (snapshot.stackId != null && String(snapshot.stackId) !== String(card.stackId)) ||
+          (snapshot.relatedBoard?.id != null && String(snapshot.relatedBoard.id) !== String(record.remote.boardId))) {
+        throw fail('Refresh this Deck card before editing its dates.', 'CONFLICT');
+      }
+      if (!deckDateRangeMatches(deckDates(snapshot), deckDates(card))) throw fail('This Deck card’s dates changed. Review the current dates before saving.', 'CONFLICT');
     } else {
       const snapshot = record.remote.snapshot;
       if (!snapshot) throw fail('Refresh this Deck card before editing.', 'CONFLICT');
@@ -3508,7 +3644,7 @@ export class NextcloudClient {
       if (fields.some(key => JSON.stringify(card[key] ?? null) !== JSON.stringify(snapshot[key] ?? null))) throw fail('This Deck card changed. Refresh before editing; the server copy was preserved.', 'CONFLICT');
     }
     if (card.permissions?.PERMISSION_EDIT !== true && !(boardMatches && board?.permissions?.PERMISSION_EDIT === true)) await this.freshDeckBoard(record.remote.boardId, record.collectionId);
-    const etag = baseDescription !== undefined ? freshDeckDescriptionEtag(response, card) : response.headers.get('ETag') || card.ETag || record.etag;
+    const etag = fieldEdit ? freshDeckEtag(response, card) : response.headers.get('ETag') || card.ETag || record.etag;
     return { card, url, etag };
   }
 

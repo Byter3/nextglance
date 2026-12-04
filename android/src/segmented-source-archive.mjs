@@ -1,4 +1,5 @@
 import {jsonEqual} from '@nextspace/nextcloud-client/runtime.mjs'
+import {compactSourceCache} from './foundation.mjs'
 
 // Detached JSON values use the existing v2 archive format. A record, document
 // or collection token can move within the array without rewriting its body.
@@ -62,6 +63,7 @@ export function createSourceArchiveWriter(call) {
   return {
     reset(){prior=undefined},
     restored(value,revision){prior=value?.version===2 && revision?{value,revision}:undefined},
+    compact(value){return compactSourceCache(value,prior?.value)},
     async write(active,value,{slot,generation,slots,isCurrent}) {
       const invoke=(operation,input)=>call({accountName:active.name,operation,...input})
       const {token,reusable}=await invoke('archiveBegin',{slot,slots})
@@ -101,7 +103,7 @@ export function createSourceArchiveWriter(call) {
         await flush();guard()
         const {revision}=await invoke('archiveCommit',{token,parts:ordinal})
         if(typeof revision!=='string')throw new Error('The source transaction was not committed.')
-        prior={revision,entries}
+        prior={revision,entries,value}
         return {revision,count}
       }catch(error){
         await invoke('archiveAbort',{token}).catch(()=>{})

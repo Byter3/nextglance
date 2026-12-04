@@ -66,12 +66,12 @@ function fixture({stale = false} = {}) {
   return {api, calls, values, collections, inventoryStarted, notesStarted, held, close: () => {api.dispose(); held.resolve();}};
 }
 
-for (const stale of [false, true]) test(`real Android controller and native protocol create an event ${stale ? 'while overdue source inventory is blocked' : 'without reloading recent cached source bodies'}`, {timeout: 10_000}, async t => {
+for (const stale of [false, true]) test(`real Android controller creates an event during a foreground inventory check with ${stale ? 'overdue' : 'recently verified'} cached sources`, {timeout: 10_000}, async t => {
   const f = fixture({stale}); t.after(f.close);
   await f.api.getState();
   await f.api.resumeSync('open');
   await f.notesStarted.promise;
-  if (stale) await f.inventoryStarted.promise;
+  await f.inventoryStarted.promise;
   let state;
   for (let attempt = 0; attempt < 100; attempt++) {
     state = await f.api.getState();
@@ -81,7 +81,7 @@ for (const stale of [false, true]) test(`real Android controller and native prot
   assert.ok(state.nativeWriteSources.includes('calendar'), 'Current permission discovery completes independently');
   assert.ok(state.records.some(record => record.title === 'Saved example task'));
   const lastSyncedAt = state.statuses.find(status => status.source === 'calendar').lastSyncedAt;
-  assert.equal(f.calls.filter(call => call.url === CALENDAR && call.depth === '1').length, stale ? 1 : 0);
+  assert.equal(f.calls.filter(call => call.url === CALENDAR && call.depth === '1').length, 1, 'Foreground entry shares one Files-transport inventory check between Tasks and Calendar');
   assert.equal(f.calls.filter(call => call.url.endsWith('.ics')).length, 0);
   const saved = await f.api.createEvent({collectionId: f.collections[1].id, title: 'Example focus session', start: '2026-11-22T13:00:00Z', end: '2026-11-22T14:00:00Z'});
   assert.ok(saved.records.some(record => record.title === 'Example focus session'));

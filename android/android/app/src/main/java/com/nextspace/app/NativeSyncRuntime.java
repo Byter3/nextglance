@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Selected-account scheduling and private-cache coordination, independent of Activity lifetime. */
 final class NativeSyncRuntime {
-    static final int DAV_JOB = 671201, DECK_JOB = 671202;
+    static final int DAV_JOB = 671201, DECK_JOB = 671202, NOTES_JOB = 671208;
     private static final int BACKGROUND_CONFIGURATION = 2;
     private static final NativeCacheEpoch EPOCH = new NativeCacheEpoch();
     private static final NativeCacheEpoch AUTHORIZATION = new NativeCacheEpoch();
@@ -114,7 +114,7 @@ final class NativeSyncRuntime {
     }
     static synchronized void denyRead(Session session,String kind,String code,String collection)throws Exception {
         session.check();var values=readDenials(session.context,session.account);
-        List<String> sources="AUTH".equals(code)?List.of("tasks","calendar","deck","notes","collectives"):"dav".equals(kind)?List.of("tasks","calendar"):List.of("deck");
+        List<String> sources="AUTH".equals(code)?List.of("tasks","calendar","deck","notes","collectives"):"dav".equals(kind)?List.of("tasks","calendar"):List.of(kind);
         for(String source:sources){JsonObject value=new JsonObject();value.addProperty("source",source);value.addProperty("code",code);if(collection==null)value.add("collection",com.google.gson.JsonNull.INSTANCE);else value.addProperty("collection",collection);boolean found=false;for(var old:values)if(old.equals(value))found=true;if(!found)values.add(value);}
         if(!preferences(session.context).edit().putString(key(session)+":readDenials",values.toString()).commit())throw NativeSyncPolicy.failure("CACHE_WRITE","Source access restrictions could not be saved.");
         try{new NativeWidgetStore(session.context).invalidateAccount(NativeWidgetStore.accountKey(session.context));}finally{NativeWidgetProvider.refreshAll(session.context);}
@@ -141,7 +141,7 @@ final class NativeSyncRuntime {
         var retained=new com.google.gson.JsonArray();for(var value:readDenials(session.context,session.account))if(!sources.contains(value.getAsJsonObject().get("source").getAsString()))retained.add(value);
         if(!preferences(session.context).edit().putString(key(session)+":readDenials",retained.toString()).commit())throw NativeSyncPolicy.failure("CACHE_WRITE","Source access verification could not be saved.");
     }
-    static void cancelAll(Context context) { AUTHORIZATION.invalidate(); invalidate(); JobScheduler jobs = context.getSystemService(JobScheduler.class); if (jobs != null) { jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB); } NativePlannerUploads.cancel(context); NativeDurableEdits.cancel(context); }
+    static void cancelAll(Context context) { AUTHORIZATION.invalidate(); invalidate(); JobScheduler jobs = context.getSystemService(JobScheduler.class); if (jobs != null) { jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB); jobs.cancel(NOTES_JOB); } NativePlannerUploads.cancel(context); NativeDurableEdits.cancel(context); }
     static String key(Session session) throws Exception { return NativeLoginFlow.digest(session.account.name() + "\0" + session.account.serverUrl() + "\0" + session.account.username()); }
     static JsonObject configure(Context context, String name, JsonObject input) throws Exception {
         return configure(context, name, input, () -> {});
@@ -154,13 +154,28 @@ final class NativeSyncRuntime {
         try {
             operation.check(); schedule(context, jobs, session, DAV_JOB, "dav", settings.caldavMinutes(), settings.wifiOnly());
             operation.check(); schedule(context, jobs, session, DECK_JOB, "deck", settings.deckMinutes(), settings.wifiOnly());
+            operation.check(); scheduleNotes(context,session,settings);
         } catch (Exception failure) {
             session.check();
-            jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB);
+            jobs.cancel(DAV_JOB); jobs.cancel(DECK_JOB); jobs.cancel(NOTES_JOB);
             preferences(context).edit().putString(key + ":schedulerError", "Android could not schedule background checks. Open settings and retry.").commit(); throw failure;
         }
         operation.check(); session.check(); preferences(context).edit().remove(key + ":schedulerError").commit(); NativePlannerUploads.rearm(context,false); return state(context, name);
     }
+    private static int notesMinutes(Context context, Session session, NativeSyncPolicy.Settings settings) throws Exception {
+        String account=NativeLoginFlow.digest(session.account().serverUrl()+"\0"+session.account().username()+"\0"+session.account().name());
+        var configs=NativeWidgetPolicy.array(new NativeWidgetStore(context).projectionSettings(account),"configs");
+        boolean wanted=false;
+        for(var config:configs)if("notes".equals(NativeWidgetPolicy.text(config.getAsJsonObject(),"page","")))wanted=true;
+        int cadence=settings.caldavMinutes()==0?settings.deckMinutes():settings.deckMinutes()==0?settings.caldavMinutes():Math.min(settings.caldavMinutes(),settings.deckMinutes());
+        return wanted?cadence:0;
+    }
+
+    static void scheduleNotes(Context context,Session session,NativeSyncPolicy.Settings settings)throws Exception {
+        var jobs=context.getSystemService(JobScheduler.class);
+        if(jobs!=null)schedule(context,jobs,session,NOTES_JOB,"notes",notesMinutes(context,session,settings),settings.wifiOnly());
+    }
+
     private static void schedule(Context context, JobScheduler jobs, Session session, int id, String kind, int minutes, boolean wifiOnly) throws Exception {
         session.check();
         if (minutes == 0) { jobs.cancel(id); Runnable cancel = RUNNING.get(id); if (cancel != null) cancel.run(); return; }
@@ -191,7 +206,10 @@ final class NativeSyncRuntime {
         NativeSyncPolicy.Settings settings=savedSettings(session);
         JsonObject caldav=family(context,session,prefs,jobs,settings,"dav",DAV_JOB,settings.caldavMinutes());
         JsonObject deck=family(context,session,prefs,jobs,settings,"deck",DECK_JOB,settings.deckMinutes());
-        JsonObject state=NativeBackgroundStatus.aggregate(caldav,deck);List<String> errors=new ArrayList<>();
+        int minutes=notesMinutes(context,session,settings);
+        JsonObject notes=minutes>0?family(context,session,prefs,jobs,settings,"notes",NOTES_JOB,minutes):null;
+        JsonObject state=NativeBackgroundStatus.aggregate(caldav,deck,notes);List<String> errors=new ArrayList<>();
+        if(notes!=null&&notes.has("error"))errors.add("Notes: "+notes.get("error").getAsString());
         if(caldav.has("error"))errors.add("Tasks/Calendar: "+caldav.get("error").getAsString());
         if(deck.has("error"))errors.add("Deck: "+deck.get("error").getAsString());
         String schedulerError=prefs.getString(key+":schedulerError","");if(!schedulerError.isEmpty())errors.add(schedulerError);
@@ -237,7 +255,7 @@ final class NativeSyncRuntime {
         }
         if (!edit.commit()) throw NativeSyncPolicy.failure("CACHE_WRITE", "Background check status could not be saved.");
         if (revoked) cancelAll(session.context);
-        else if (denied) { JobScheduler jobs = session.context.getSystemService(JobScheduler.class); if (jobs != null) jobs.cancel("dav".equals(kind) ? DAV_JOB : DECK_JOB); }
+        else if (denied) { JobScheduler jobs = session.context.getSystemService(JobScheduler.class); if (jobs != null) jobs.cancel("dav".equals(kind) ? DAV_JOB : "notes".equals(kind) ? NOTES_JOB : DECK_JOB); }
     }
     static void mutated(Context context, String name, String url) throws Exception {
         Session session = session(context, name); String base = session.account.serverUrl().replaceAll("/+$", "");

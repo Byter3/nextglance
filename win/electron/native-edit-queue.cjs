@@ -1,7 +1,7 @@
 const { readFile, stat } = require('node:fs/promises')
 const path = require('node:path')
 
-const QUEUED_OPERATIONS = Object.freeze(['createTask', 'updateDescription'])
+const QUEUED_OPERATIONS = Object.freeze(['createTask', 'updateDescription','createNote'])
 const VERSION = 1
 const MAX_ENTRIES = 100
 const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -18,11 +18,21 @@ function hasExactly(value, keys) {
 }
 
 function validEntry(item) {
-  if (!hasExactly(item, ['id','operation','source','collectionId','destination','title','recordId','nativeId','baseDescription','description','task','status','attempts','nextAttemptAt','code','remoteDescription']) ||
+  if (!hasExactly(item, ['id','operation','source','collectionId','destination','title','recordId','nativeId','baseDescription','description','task','note','postStarted','status','attempts','nextAttemptAt','code','remoteDescription']) ||
       !UUID.test(item.id || '') || !QUEUED_OPERATIONS.includes(item.operation) || !STATUS.includes(item.status) ||
       !bounded(item.collectionId, 2048) || !bounded(item.title, 500) || !Number.isSafeInteger(item.attempts) || item.attempts < 0 ||
       !Number.isSafeInteger(item.nextAttemptAt) || item.nextAttemptAt < 0 || item.code !== undefined && !escapedCode.test(item.code) ||
       item.remoteDescription !== undefined && !bounded(item.remoteDescription, 16000, true)) return false
+  if (item.operation === 'createNote') {
+    const note=item.note
+    return item.source==='notes' && hasExactly(note,['content','category','tagIds','newTags']) && bounded(note.content,500000,true) &&
+      bounded(note.category,200,true) && [note.tagIds,note.newTags].every(values=>Array.isArray(values) && values.length<=100) &&
+      note.tagIds.every(nativeId) && note.newTags.every(name=>bounded(name,200)) &&
+      (item.postStarted===undefined || item.postStarted===true) && (item.nativeId===undefined || item.postStarted && nativeId(item.nativeId)) &&
+      (item.recordId===undefined || item.nativeId && bounded(item.recordId,2048)) &&
+      ['destination','baseDescription','description','task','remoteDescription'].every(key=>item[key]===undefined)
+  }
+  if (item.note!==undefined || item.postStarted!==undefined) return false
   if (item.operation === 'createTask') {
     const task = item.task
     return item.source === 'tasks' && bounded(item.destination, 4096) &&
@@ -109,7 +119,15 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
       })
       if (!attempt || !current(session)) return
       let result
-      try { result = await send(attempt, session.store, () => Boolean(current(session))) }
+      const checkpoint=patch=>serialize(async()=>{
+        if (!current(session)) throw Error('The active account changed.')
+        const index=session.entries.findIndex(entry=>entry.id===attempt.id && entry.status==='sending')
+        if (index<0 || attempt.operation!=='createNote') throw Error('The pending note changed.')
+        const entries=[...session.entries]
+        entries[index]={...entries[index],...patch}
+        await persist(session,entries)
+      })
+      try { result = await send(attempt, session.store, () => Boolean(current(session)),checkpoint) }
       catch(error) {
         const code = safeErrorCode(error)
         result = {status: RETRYABLE.has(code) || error?.status >= 500 ? 'waiting' : 'review', code}
@@ -177,7 +195,7 @@ const messages = {
   CONFLICT:'The same item changed in Nextcloud. Review the current item and your draft.',
   PERMISSION:'Nextcloud denied this edit. Check your access before retrying.',
   UNAVAILABLE:'The original item or destination could not be verified. Check it before trying again.',
-  UNCERTAIN_CREATE:'The task may already exist in Nextcloud. Check the original request before retrying.',
+  UNCERTAIN_CREATE:'The item may already exist in Nextcloud. Review the saved draft and your Nextcloud items.',
   VALIDATION:'This saved change needs review before it can be sent.',
 }
 
@@ -187,7 +205,7 @@ function publicNativeEditStatus(entries, resolveRecordId) {
     ...(entry.remoteDescription!==undefined?{conflicts:[{field:'body',local:entry.description.slice(0,16000),remote:entry.remoteDescription}]}:{})}))
 }
 
-function projectNativeEdits(entries, records, collections, {canEdit, collectionAllowed, recordAllowed, resolveRecordId}) {
+function projectNativeEdits(entries, records, collections, {canEdit, collectionAllowed, recordAllowed, resolveRecordId,noteAllowed=()=>false}) {
   const pending = new Map(entries.filter(entry=>entry.operation==='updateDescription').map(entry=>[resolveRecordId(entry.recordId),entry]))
   const visibleRecords = records.map(record => {
     const edit = pending.get(record.id)
@@ -196,6 +214,13 @@ function projectNativeEdits(entries, records, collections, {canEdit, collectionA
   })
   const destinations = new Map(collections.map(collection=>[collection.id,collection]))
   for (const entry of entries) {
+    if (entry.operation==='createNote' && !entry.recordId && noteAllowed(entry.collectionId)) {
+      const {category,content,newTags}=entry.note
+      const collection=destinations.get(entry.collectionId)??{id:entry.collectionId,source:'notes',title:category||'Uncategorized (default)',readonly:true}
+      destinations.set(collection.id,collection)
+      visibleRecords.push({id:'pending:'+entry.id,source:'notes',kind:'note',title:entry.title,body:content,readonly:true,
+        collectionId:collection.id,collectionTitle:collection.title,tags:newTags})
+    }
     if (entry.operation!=='createTask' || entry.status==='review' || !collectionAllowed(entry.collectionId)) continue
     const collection = destinations.get(entry.collectionId)
     if (collection?.source!=='tasks') continue
@@ -203,7 +228,7 @@ function projectNativeEdits(entries, records, collections, {canEdit, collectionA
     visibleRecords.push({id:`pending:${entry.id}`,source:'tasks',kind:'task',collectionId:collection.id,collectionTitle:collection.title,title:entry.title,body:description,
       readonly:true,completed:Boolean(completed),status:completed?'COMPLETED':'NEEDS-ACTION',start,due,tags})
   }
-  return {records:visibleRecords, collections:collections.map(collection=>canEdit&&collection.source==='tasks'&&collectionAllowed(collection.id)?{...collection,localEdit:true}:collection),
+  return {records:visibleRecords, collections:[...destinations.values()].map(collection=>canEdit&&['tasks','notes'].includes(collection.source)&&collectionAllowed(collection.id)?{...collection,localEdit:true}:collection),
     queuedNativeOperations:canEdit ? [...QUEUED_OPERATIONS] : [],pendingNativeEdits:publicNativeEditStatus(entries,resolveRecordId)}
 }
 

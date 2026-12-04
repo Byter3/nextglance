@@ -14,12 +14,12 @@ test('actual calendar surfaces allocate visible lanes and share the accessible r
     const records=[{id:'near',kind:'event',source:'calendar',title:'Visible booking',start:'2026-11-08',end:'2026-11-11',allDay:true},...Array.from({length:50},(_,i)=>({id:`far${i}`,kind:'event',source:'calendar',title:'Distant buffered booking',start:'2026-11-25',end:'2026-11-27',allDay:true}))]
     const props={records,plans:[],collections:[],anchor:new Date(2026,10,1),scopeId:'all',colorFor:()=>'#123456',days:Array.from({length:30},(_,i)=>new Date(2026,10,i+1)),embedded:true,contextCollapsed:true,axis:{labelWidth:40,dayWidth:100,scrollLeft:700}}
     const html=await renderToString(createSSRApp({render:()=>h(Calendar,props)}))
-    assert.match(html,/--all-day-height:34px/)
+    assert.match(html,/<div(?=[^>]*class="[^"]*\bcalendar-all-day-viewport\b)[^>]*style="height:34px;/)
     assert.match(html,/Visible booking/);assert.doesNotMatch(html,/Distant buffered booking/)
     assert.match(html,/role="separator"[^>]*tabindex="0"[^>]*aria-orientation="horizontal"[^>]*aria-label="Resize all-day section"/)
     assert.match(html,/aria-valuenow="34"/);assert.match(html,/aria-label="Auto fit all-day section"/)
     const empty=await renderToString(createSSRApp({render:()=>h(Calendar,{...props,records:[]})}))
-    assert.match(empty,/--all-day-height:24px/);assert.match(empty,/grid-template-rows:18px/)
+    assert.match(empty,/<div(?=[^>]*class="[^"]*\bcalendar-all-day-viewport\b)[^>]*style="height:24px;/);assert.match(empty,/grid-template-rows:18px/)
     const scheduling=await renderToString(createSSRApp({render:()=>h(Scheduling,{records:[],collections:[],start:'2026-11-12T10:00',end:'2026-11-12T11:00',allDay:false})}))
     assert.match(scheduling,/--all-day-height:24px/);assert.match(scheduling,/aria-label="Resize all-day section"/)
     const draft=await renderToString(createSSRApp({render:()=>h(Scheduling,{records:[],collections:[],start:'2026-11-12',end:'2026-11-13',allDay:true})}))

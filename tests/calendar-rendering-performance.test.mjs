@@ -4,6 +4,7 @@ import {createRequire} from 'node:module'
 import {fileURLToPath} from 'node:url'
 import {createServer} from 'vite'
 import vue from '@vitejs/plugin-vue'
+import {createRecordPresentation} from '../packages/ui/src/record-presentation-cache.mjs'
 const require=createRequire(new URL('../packages/ui/package.json',import.meta.url))
 const {createSSRApp,createRenderer,reactive,nextTick,h,ssrContextKey}=require('vue'),{renderToString}=require('vue/server-renderer')
 const makeRecords=()=>[
@@ -12,6 +13,28 @@ const makeRecords=()=>[
 ]
 const base=()=>({records:makeRecords(),plans:[],relations:[],anchor:new Date(2026,10,12),scopeId:'all',colorFor:()=>'#123456',days:Array.from({length:7},(_,i)=>new Date(2026,10,12+i))})
 const buttons=(html,name)=>(html.match(new RegExp(`<button[^>]*class="[^"]*\\b${name}\\b`,'g'))||[]).length
+
+test('Calendar reads tags for displayed bookings and deadlines in a 10,000-record workspace',async t=>{
+  const server=await createServer({root:fileURLToPath(new URL('../packages/ui',import.meta.url)),configFile:false,plugins:[vue()],server:{middlewareMode:true,ws:false},logLevel:'error',optimizeDeps:{noDiscovery:true}})
+  try{
+    const {default:Calendar}=await server.ssrLoadModule('/src/PlannerCalendar.vue')
+    const records=Array.from({length:10000},(_,i)=>{
+      const day=i<3?'2026-11-12':'2025-01-10'
+      const kind=['event','task','card'][i%3],source={event:'calendar',task:'tasks',card:'deck'}[kind]
+      return {id:`row-${i}`,title:`Row ${i}`,kind,source,collectionId:source,tags:['Review'],
+        ...(kind==='event'?{start:`${day}T10:00:00`,end:`${day}T11:00:00`}:{due:day})}
+    })
+    const seen=new Set()
+    let queries=0
+    const presentation=createRecordPresentation({collections:()=>[],workspace:()=>undefined,fallback:()=>'#0082c9'})
+    const props={...base(),records,tagsFor(record){queries++;seen.add(record.id);return presentation.tagsFor(record)}}
+    const html=await renderToString(createSSRApp({render:()=>h(Calendar,props)}))
+    for(const id of ['row-0','row-1','row-2'])assert.ok(html.includes(`data-record-id="${id}"`),id)
+    t.diagnostic(`Real Calendar render: ${queries} tag lookups for ${seen.size} distinct records, 3 visible of 10,000.`)
+    assert.deepEqual([...seen].sort(),['row-0','row-1','row-2'])
+    assert.ok(queries<=6,'each displayed control has a marker and an accessible tooltip')
+  }finally{await server.close()}
+})
 
 test('real Calendar SSR bounds 2,000 all-day controls and buffered timed controls without shrinking geometry',async t=>{
   const server=await createServer({root:fileURLToPath(new URL('../packages/ui',import.meta.url)),configFile:false,plugins:[vue()],server:{middlewareMode:true,ws:false},logLevel:'error',optimizeDeps:{noDiscovery:true}})
@@ -66,6 +89,16 @@ test('actual Calendar reactive bindings retain focus/drag, refresh in-place tags
     bindings.focusId.value=null;await nextTick();assert.ok(!bindings.renderedAllDayItems.value.some(item=>item.id===first.id))
     const record=input.records.find(record=>record.kind==='task');assert.equal(bindings.itemTags(record)[0].title,'Example')
     record.tags.splice(0,1,'Updated');await nextTick();assert.equal(bindings.itemTags(record)[0].title,'Updated')
+    const workspace=reactive({properties:{'tag-colors':{'["tasks","Updated"]':'#112233'}}})
+    const presentation=createRecordPresentation({collections:()=>[],workspace:()=>workspace,fallback:()=>'#0082c9'})
+    input.tagsFor=presentation.tagsFor
+    assert.equal(bindings.itemTags(record)[0].color,'#112233')
+    workspace.properties['tag-colors']['["tasks","Updated"]']='#445566'
+    assert.equal(bindings.itemTags(record)[0].color,'#445566')
+    record.tags.splice(0,1,'Approved')
+    assert.match(bindings.recordTooltip(record,'Task'),/Tags: Approved$/)
+    input.tagsFor=()=>[{id:'new',title:'Replacement palette'}]
+    assert.match(bindings.recordTooltip(record,'Task'),/Tags: Replacement palette$/)
     assert.equal(bindings.dateLabels.value,initialLabels,'in-place tags do not reformat dates')
     assert.ok(initialRendered instanceof Map)
     const viewport={scrollLeft:0,scrollTop:0,getBoundingClientRect:()=>({left:0,right:900,top:0,bottom:700})}

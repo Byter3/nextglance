@@ -1,3 +1,4 @@
+export function deckDateRangeMatches(saved:{start?:unknown;due?:unknown},current:{start?:unknown;due?:unknown}):boolean
 export function recoverLocalEdit(options:{base:Record<string,unknown>;desired:Record<string,unknown>;current:Record<string,unknown>|null}):{decision:'confirmed'|'retry'|'review';fields:string[]}
 export function canRetryRecordEdit<T extends {id:string}>(baseline:T,fresh:T,patches:Partial<T>[]):boolean
 export function createRecordEdits<T extends {id:string}>(options: {

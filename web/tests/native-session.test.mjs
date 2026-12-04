@@ -17,7 +17,7 @@ const xml=rows=>new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:pa
 const json=(body,status=200,headers={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json',...headers}})
 const ocs=data=>json({ocs:{meta:{status:'ok',statuscode:100},data}})
 
-function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,cardDiscussion}={}){
+function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,cardDiscussion,withNoteTags=false}={}){
   const requests=[],unexpected=[],files=new Map();let version=1
   const workspace=createPlannerWorkspace();workspace.name='Example planning'
   const documents=splitWorkspace(workspace)
@@ -29,6 +29,7 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
   let card={id:7,stackId:3,title:'Review proposal',description:'Initial brief',type:'plain',owner:user,order:2,done:null,startdate:null,duedate:null,color:null,lastModified:10,labels:[],assignedUsers:[],dependentCards:[],permissions:{PERMISSION_EDIT:true}}
   let attachments=withAttachment?[{id:6,type:'file',cardId:7,data:'Fictional brief',extendedData:{fileid:40}}]:[]
   const board={id:2,title:'Projects',color:'0082c9',permissions:{PERMISSION_EDIT:!readonlyBoard},archived:false,deletedAt:0}
+  const assignedNoteTags=new Set(['9'])
   let token='request-token-1'
   const fetch=async(url,options={})=>{
     const parsed=new URL(url),path=parsed.pathname,method=options.method||'GET',headers=new Headers(options.headers)
@@ -81,6 +82,18 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
     }
     if(path===`${base}/ocs/v2.php/apps/collectives/api/v1.0/collectives`)return ocs([])
     if(path===`${base}/index.php/apps/notes/api/v1/notes`&&method==='GET')return json([note],200,{'X-Notes-API-Versions':'1.2'})
+    if(withNoteTags&&path.startsWith(`${base}/remote.php/dav/systemtags`)){
+      const members=`${base}/remote.php/dav/systemtags-relations/files/12`,catalog=`${base}/remote.php/dav/systemtags/`
+      const tag=id=>row(catalog+id,`<oc:id xmlns:oc="http://owncloud.org/ns">${id}</oc:id><oc:display-name xmlns:oc="http://owncloud.org/ns">${id==='9'?'Review':'Delivery'}</oc:display-name><oc:can-assign xmlns:oc="http://owncloud.org/ns">true</oc:can-assign>`)
+      if(method==='PROPFIND'&&path===members)return xml([...assignedNoteTags].map(tag).join(''))
+      if(method==='PROPFIND'&&path.startsWith(catalog))return xml(tag(path.slice(catalog.length)))
+      if(path.startsWith(members+'/')&&['PUT','DELETE'].includes(method)){
+        const id=path.slice(members.length+1)
+        if(method==='PUT')assignedNoteTags.add(id)
+        else assignedNoteTags.delete(id)
+        return new Response(null,{status:204})
+      }
+    }
     if(path===notePath){
       if(method==='GET')return json(note)
       if(method==='PUT'){
@@ -251,6 +264,44 @@ test('real Web detach reuses the verified card revision without leaking native d
   const edited=await api.updateDescription({id:card.id,description:'Changed after detach',etag:updated.etag})
   assert.equal(edited.records.find(item=>item.id===card.id).body,'Changed after detach')
   assert.deepEqual(fixture.unexpected,[])
+})
+
+test('installed view reuses immutable redacted rows for a verified one-note edit and drops write access offline',async t=>{
+  const fixture=httpFixture({withDeck:true,withNoteTags:true})
+  const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken,reuseDisplayRecords:true})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const first=await api.refresh()
+  const note=first.records.find(item=>item.kind==='note'),card=first.records.find(item=>item.kind==='card')
+  assert.deepEqual(note.remote,{category:'Projects'})
+  assert.equal(card.remote,undefined)
+  assert.deepEqual(Object.keys(card.identity).sort(),['key','source'])
+  assert.equal(Object.isFrozen(note.remote),true)
+  assert.equal(Object.isFrozen(card),true)
+  assert.throws(()=>{note.remote.category='Tampered'},TypeError)
+  const edited=await api.updateNote({id:note.id,title:'Updated brief',content:'Reviewed',etag:note.etag})
+  const fresh=edited.records.find(item=>item.id===note.id)
+  assert.equal(fresh.body,'Reviewed')
+  assert.notEqual(fresh,note)
+  assert.equal(edited.records.find(item=>item.id===card.id),card,'editing an existing Note preserves independent Deck rows')
+  const readTags=await api.readNoteTags({id:note.id})
+  assert.equal(readTags.tags[0].title,'Review')
+  readTags.tags[0].title='Caller edited the reply'
+  assert.equal((await api.getState()).records.find(item=>item.id===note.id).tagDetails[0].title,'Review')
+  const setTags=await api.setNoteTags({id:note.id,tagIds:['10'],newTags:[]})
+  assert.equal(setTags.tags[0].title,'Delivery')
+  setTags.availableTags[0].title='Caller edited the other reply'
+  const withTags=await api.updateNote({id:note.id,title:'Updated brief',content:'Revised again',etag:fresh.etag})
+  const revised=withTags.records.find(item=>item.id===note.id)
+  assert.equal(revised.tagDetails[0].title,'Delivery','the file tag held by the native cache remains isolated')
+  assert.ok(Object.isFrozen(revised.tagDetails[0]))
+  edited.records.length=0
+  assert.equal((await api.getState()).records.length,2,'each caller owns its record list')
+  await api.setOnline(false)
+  const offline=await api.getState()
+  assert.ok(offline.records.every(item=>item.readonly))
+  assert.notEqual(offline.records.find(item=>item.id===card.id),card)
+  assert.deepEqual(offline.nativeWriteSources,[])
 })
 
 test('real session clients read folder/native data, save a conditional note and persist custom metadata',async t=>{

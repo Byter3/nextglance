@@ -4,7 +4,11 @@ NextGlance is an app in Nextcloud's own navigation, using the account already si
 
 The illustrated guide covers Spaces, source groups, pages and platform differences. [Getting started](../docs/GETTING-STARTED.md)
 
-Download the Nextcloud app archive from the 0.6.56 release and follow the installation guide for a first install or an update. Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending on both versions. [Release downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Installation, update and rollback](DEPLOYMENT.md)
+The 0.6.60 installable package is local at `web/release/NextGlance-0.6.60-Nextcloud.tar.gz`. The GitHub release with a downloadable server package is 0.6.56. Nextcloud 34.x and 35.x are the targets. Installation and live-session checks are pending on both versions. [Installation, update and rollback](DEPLOYMENT.md) · [Package checksums](../docs/RELEASES.md) · [0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+
+In 0.6.60 the Board renders long columns in windows as you scroll. Saving an existing note reuses the other displayed items. Browser fixture results and the remaining live-server checks are recorded in the [parity ledger](../specs/FEATURE_PARITY.md).
+
+Open **Notes** after **List**. Use **Quick note** to save directly to Nextcloud Notes. Enter a folder such as `Projects/Reviews` to file it in a nested category. You can apply Nextcloud Files tags during creation and filter the page by folder, favorite or tag. Opening a note loads its current text. If assigning tags fails after a note was created, retry the tags on the saved note.
 
 ## Architecture
 
@@ -15,7 +19,7 @@ Download the Nextcloud app archive from the 0.6.56 release and follow the instal
 
 Browser memory can speed repeated reads while the page is open. Losing connection disables writes; session expiry hides private state. Reloading requires the server. Cookies belong to the existing Nextcloud session, not an offline database.
 
-You can add incoming and outgoing dependencies when creating a Task or Deck card. Choose candidates from the current Space. The new item opens in its inspector. In 0.6.40 the Task and Calendar creation forms accept tags and suggest names already loaded from your sources. Tasks created from a Deck card start with the card's tag names, and you can edit the selection before saving.
+You can add incoming and outgoing dependencies when creating a Task or Deck card. Choose candidates from the current Space. The new item opens in its inspector. The Task and Calendar creation forms accept tags and suggest names already loaded from your sources. Tasks created from a Deck card start with the card's tag names, and you can edit the selection before saving.
 
 Calendar supports Busy and Free availability and daily, weekly, monthly and yearly repeat presets. An editable series opens with its original start and end dates, even when you select a later occurrence.
 
@@ -63,4 +67,4 @@ Do not run full asset builds during iterations; the [deployment guide](DEPLOYMEN
 
 Project-owned code is [AGPL-3.0-or-later](../LICENSE); dependencies retain their own [license obligations](../NOTICE.md). The manual package includes matching source and a **Source code** settings link. Source and server app are intended to be free of charge; store clients may be paid.
 
-GitHub provides the unsigned server archive for manual installation. A Nextcloud App Store listing would require separate signing, compatibility testing and submission. [Nextcloud publishing requirements](https://docs.nextcloud.com/server/stable/developer_manual/app_publishing_maintenance/publishing.html)
+The server package is unsigned and supports manual installation. A Nextcloud App Store listing would require signing, compatibility testing and submission. [Nextcloud publishing requirements](https://docs.nextcloud.com/server/stable/developer_manual/app_publishing_maintenance/publishing.html)

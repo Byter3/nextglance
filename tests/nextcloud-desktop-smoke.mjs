@@ -14,6 +14,7 @@ import {assembleWorkspace} from '@nextspace/nextcloud-node/planner-folder.mjs'
 const require = createRequire(import.meta.url)
 const cwd = path.resolve(import.meta.dirname, '..')
 const deckDescriptionOnly = process.argv.includes('--deck-description')
+const deckDatesOnly = process.argv.includes('--deck-dates')
 const runtimeRoot = path.resolve(cwd, '.runtime')
 const dataDir = path.resolve(runtimeRoot, `planner-connected-smoke-${randomUUID()}`)
 assert.ok(dataDir.startsWith(`${runtimeRoot}${path.sep}`))
@@ -234,9 +235,9 @@ const server = createServer(async (req, res) => {
     if (cardMatch) {
       const card = cards.get(Number(cardMatch[2])); if (!card) return send(res, '', 404)
       const action = cardMatch[3]
-      const detailEtag = deckDescriptionOnly ? `"detail-${card.id}-${card.lastModified}"` : card.ETag
+      const detailEtag = deckDescriptionOnly || deckDatesOnly ? `"detail-${card.id}-${card.lastModified}"` : card.ETag
       if (req.method === 'GET' && !action) return send(res, card, 200, {ETag: detailEtag})
-      if ((req.headers['if-match'] || deckDescriptionOnly && req.method === 'PUT' && !action) && req.headers['if-match'] !== detailEtag) return send(res, '', 412)
+      if ((req.headers['if-match'] || (deckDescriptionOnly || deckDatesOnly) && req.method === 'PUT' && !action) && req.headers['if-match'] !== detailEtag) return send(res, '', 412)
       if (req.method === 'PUT' && !action) Object.assign(card, JSON.parse(input))
       else if (req.method === 'PUT' && action === '/reorder') {
         const update = JSON.parse(input), destination = Number(cardMatch[1])
@@ -363,6 +364,40 @@ async function pauseRendererBackground() {
     return true
   })
 }
+async function verifyDeckDates(state) {
+  const record = state.records.find(item => item.kind === 'card' && item.title === 'Fixture card 7')
+  const card = cards.get(7)
+  const due = day(4)+'T22:59:00Z'
+  card.order = 17
+  bumpCard(card)
+  const scheduled = await invoke('updateRecordDates',{id:record.id,etag:record.etag,due})
+  const saved = scheduled.records.find(item => item.id === record.id)
+  assert.equal(card.order,17)
+  assert.equal(saved.due,due)
+  card.startdate = day(1)+'T09:00:00Z'
+  bumpCard(card)
+  const writes = nativePutCount()
+  const conflict = input => page.evaluate(async proposal => {
+    try { await window.workspaceApi.updateRecordDates(proposal); return null }
+    catch (error) { return {code:error.code,message:error.message} }
+  },input)
+  const draft = {id:saved.id,due:day(6)+'T22:59:00Z',etag:saved.etag}
+  const overlap = await conflict(draft)
+  assert.equal(overlap?.code,'CONFLICT','A changed start must protect the draft through Electron IPC and contextBridge')
+  assert.doesNotMatch(overlap.message,/invoking remote method/)
+  const before = requests.length
+  const reviewed = await invoke('refreshRecordForEdit',{id:record.id})
+  const latest = reviewed.records.find(item => item.id === record.id)
+  assert.equal(latest.start,card.startdate)
+  assert.equal(latest.due,due)
+  assert.deepEqual(requests.slice(before).map(item=>[item.method,item.path]),[
+    ['GET','/index.php/apps/deck/api/v1.0/boards/2'],
+    ['GET','/index.php/apps/deck/api/v1.0/boards/2/stacks/3/cards/7'],
+  ])
+  assert.equal((await conflict(draft))?.code,'CONFLICT','A stale local version returns the same typed conflict')
+  assert.equal(nativePutCount(),writes,'Reviewing an overlapping draft never submits it')
+}
+
 async function verifyDeckDescription(state) {
   const draft = state.records.find(item => item.kind === 'card' && item.title === 'Fixture card 7')
   assert.ok(draft, 'Deck is available for testing')
@@ -831,7 +866,12 @@ try {
   await assertRenderedTheme()
   await page.waitForFunction(() => document.querySelector('[aria-label="Refresh Nextcloud sources"]')?.disabled === false)
   await pauseRendererBackground()
-  if (deckDescriptionOnly) {
+  if (deckDatesOnly) {
+    await verifyDeckDates(state)
+    assert.deepEqual(serverFailures, []); assert.deepEqual(rendererErrors, [])
+    passed = true
+    console.log('PASS Windows Deck scheduling, typed conflicts and targeted review through the isolated Electron bridge.')
+  } else if (deckDescriptionOnly) {
     await verifyDeckDescription(state)
     assert.deepEqual(serverFailures, []); assert.deepEqual(rendererErrors, [])
     passed = true

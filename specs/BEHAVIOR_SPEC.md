@@ -6,6 +6,68 @@ Status: authoritative shared behavior baseline, established 2026-11-11 from the 
 
 The owner-selected product name is **NextGlance**, with that exact capitalization. Use it in visible application names, headings, window titles and current product documentation. This is a display-name change, not a storage/account/protocol migration. Existing `@nextspace/*` package names, native application IDs, credential namespaces, local account-profile location, `/Workspace/Nextspace/`, serialized `nextspace-*` format markers and historical artifact names remain technical identifiers until a separately specified migration. Never silently create a new account profile or cloud metadata directory because the display name changed. Do not bump product/schema/protocol versions or publish as part of naming.
 
+### NOTES-01. Notes page, capture and stickies
+
+Offer Notes immediately after List in My overview and each Space on every client. Apply existing account, scope, access and source filtering. Allow searching notes, choosing a native folder, filtering by native favourite and file tag, opening an existing note and quickly capturing text in the root, an existing folder or a new nested category. Native Notes categories are paths under the account's configured Notes root. File tags are independent and additive on creation. A native favourite is distinct from a file tag named Favorite. Preserve existing synchronized preferences when earlier clients cannot represent a Notes page. Keep Notes navigation device-local where necessary.
+
+Create one native note, retain its confirmed identity and retry outstanding tag assignments independently. Preserve concurrent tags and drafts. Never retry an uncertain create on title matching alone. A local save acknowledgement requires durable recovery of the draft and outstanding steps. The installed web client uses its online session. Use one account-scoped Notes inventory and fetch full bodies as needed. Respect conditional list responses, complete pagination, deletion and denied access. A pinned note follows confirmed identity through rename or folder move.
+
+Offer a collection of notes and a single note sticky on Windows and Android, with readable excerpts and quick capture. Windows allows editing a single sticky in place. Android opens its editor from the launcher. Closing a sticky preserves the note. Restore Windows windows for their owning account, and clear inaccessible private content promptly.
+
+On Windows, a popped-out note uses one subtly tinted writing surface with compact window controls. A Notes collection or category uses one neutral, theme-aware list of titles and excerpts with restrained accents. Each entry opens its own editable sticky. Both presentations use the same frosted glass as the other floating windows when transparency is active, with readable solid surfaces when it is off or unavailable. They follow the light or dark appearance selected for the window.
+
+### DESKTOP-04. Typed pop-outs and selective refresh
+
+Present tasks with completion and due information, events with calendar colour, schedule and location, and Deck cards with the Board's stack, labels and all readable explicit subtasks in Board order. Preserve pending checklist conversions, distinguish checklist entries and independent dependencies, and reuse existing permission and draft guards. Reserve paper-style stickies for notes. Updates that cannot change an open window’s visible content should do no content projection for it. Send changes to freshness independently of contents.
+
+### SYNC-37 / PERF-25. Background publication, pending dates and saved views
+
+Android handles a valid complete Deck stack read when empty stacks omit cards or the server supplies no reusable validator. In DAV background reads, compare validators for the same representation, recover a genuine race within bounded retries, and publish only verified results. Preserve collection checkpoints, revocations and existing foreground, periodic and network policies. Show verified source publication independently of job execution. Scheduled reads should keep eligible Notes widgets fresh.
+
+Saved Calendar and widgets show locally accepted task dates and creates before network completion, including after process restart. Match pending changes to account-scoped display identities independently of native write authority. Preserve the existing unscheduled tray, permission fences, acknowledged edits and conflicts. Opening a saved Calendar should prioritize visible dates and relevant work, older dates and details on demand, while preserving section and row order. During horizontal Calendar panning, limit all-day placement and chip measurements to affected content, retain visible multiday titles, manual height, scroll position and existing edit semantics.
+
+On Android, browsing a date range already covered by the current saved view can complete without publishing the workspace again. A change to visible data, access, or source status still reaches the view. Refresh and browsing preserve active local edits.
+
+While the user pans a saved Calendar, request nearby dates from the device index as they approach the viewport, including during momentum. Keep these reads bounded and combine overlapping requests. The current dates and contents stay usable during a read. Settling the viewport still determines which dates to verify with the server. Cached source freshness alone does not establish that the displayed records cover a particular date range.
+
+The initial saved view takes priority. Once it is visible, Calendar may prepare nearby weeks from the same account and Space. Limit speculative reads by both row count and size. At high density, prioritize the visible dates and never treat a truncated range as complete.
+
+As the user crosses each viewport, check that its dates have been read even if an earlier request included those dates as optional lookahead. When an optional range exceeds its budget, nearby days that fit may be read first. Keep only the latest pending viewport during motion in either direction.
+
+A touch that travels beyond the pan threshold before release scrolls the view even when a busy renderer receives no intervening move event. A stationary tap on an empty time slot continues to open the creation form.
+
+Opt-in diagnostics may measure visible-date and speculative date reads separately using duration, row count and byte count. Reaching a speculative limit is a successful bounded read. Exclude dates, collection names, item identifiers and contents from these events.
+
+### PERF-26. Page navigation and item confirmation
+
+When a host confirms a locally queued creation and resolves its temporary ID, every view and the inspector use the confirmed item's fields and current permissions. A date-range read that began before creation or a repeated host notification must preserve that confirmation. A pending creation stays read-only until confirmed. Existing draft protection and permission revocation still apply.
+
+Across Overview, Calendar, Timeline, Board, List and Notes, switching pages or scrolling can reuse record membership and relationships for the current account and dataset. Changes to source access, item membership, links, tags or Space rules must be reflected on the affected pages. Preserve the existing saved filters, row order, grouping, selection and editing behavior.
+
+Creation dialogs close when the host confirms a native create or durably accepts a supported local create. A confirmed task or event deletion closes its confirmation dialog as soon as the host acknowledges deletion. Redrawing the workspace and finishing additional links or tag assignments can follow dismissal. Keep failures visible, preserve unsaved input, and keep the existing confirmation, permission and version checks. A partial success identifies the item that already exists and allows retrying only the unfinished work.
+
+### RELEASE-58. Android foreground sync
+
+Package the verified SYNC-36 changes as a local Android APK at 0.6.58 (versionCode 60). Preserve the application ID, signing certificate and earlier versioned APKs.
+
+### SYNC-36. Check for changes when Android opens
+
+Opening the native Android app or returning from the background shows the saved view immediately and starts an asynchronous incremental check of each automatically enabled source family. This applies even when the previous successful check was seconds ago. Fetch and apply remote edits and deletions through the existing source refresh and its verified checkpoints. The six-hour default and other positive intervals govern periodic checks. A family's explicit Manual only choice and the automatic Wi-Fi policy still apply. If the permitted network returns while the app is open, complete the deferred check.
+
+Each actual foreground entry requests one check. Include the planner folder's existing incremental metadata check so Space and dependency changes made while away also reach the saved view. Duplicate activity, browser and connectivity notifications in the same foreground session join or reuse that check. A compatible source read already checking for changes in this entry can satisfy it. Preserve recovery of interrupted manual work and check enabled sources whose most recent verification preceded the return. Report checking while the foreground check is pending or running, and publish its result through the existing cloud status. Cached viewing, eligible edits and queued uploads remain available throughout. This native entry rule supersedes the earlier age-based content and short-resume gates in SYNC-03, SYNC-14 and SYNC-20. Keep periodic, permission, planner conflict and account isolation rules in effect.
+
+When Wi-Fi-only blocks the entry check on a connected mobile network, the cloud indicator shows that it is waiting for Wi-Fi. Treat this as a deferred check. The transient device sync flag `waitingForWifi` is cleared once allowed work resumes or the foreground session ends.
+
+### RELEASE-57. Windows Deck scheduling fix
+
+Package the verified EDIT-30 changes as a local Windows portable at 0.6.57 (file version 0.6.57.59), preserve earlier versioned packages and refresh the stable Windows shortcut target.
+
+### EDIT-30. Scheduling a Deck card
+
+For a native Deck date edit, use the saved card's original start and due as the comparison range. An undated boundary is the same whether Deck omits it or returns null or an empty string. Compare populated boundaries as explicit instants. A change to either boundary requires review, including when the draft changes only one end. An unrelated edit such as a title, description or ordering change can coexist with the date edit. Verify the current card, board, stack and edit permission, assemble the update from the freshly read card, preserve the unedited boundary, and use the fresh detail validator when available. Check the returned card and dates before acknowledging the save. A failed conditional write keeps the draft.
+
+On Windows, Retry edit after a date conflict reads the affected work item again. For a Deck date draft, retry requires the original range and stack to still match. When the schedule has changed, show the current item for review and keep the draft available.
+
 ### EDIT-29. Resize Calendar items on Windows
 
 On the Windows planner Calendar, dragging the beginning or end of an editable interval changes that boundary and keeps the opposite boundary fixed. The body still moves the whole item. Day and Week use top and bottom edges for timed blocks and left and right edges for all-day ranges. Month uses date-sized steps and preserves the local time of a timed boundary. Overview's embedded Calendar follows the same rules. Offer handles only on the actual visible endpoints, for native events, ranged tasks and Deck cards, and editable planned sessions. A deadline or single-date marker retains its point semantics. Snap timed changes to 15-minute steps, keep a positive timed booking duration, preserve exclusive all-day event ends and inclusive work deadlines, and reject crossed bounds. Preview before release. Escape, cancellation, an invalid drop and a gesture with no snapped change leave the saved dates intact. Reuse the current Calendar permission, conditional version, conflict and save paths. Existing date editors remain available.
@@ -1259,7 +1321,7 @@ Evidence: packages/core/src/identity.mjs; packages/core/src/workspace-merge.mjs;
 - Calendar source projection covers the preceding 14 days and following 90 days. Recurrence expansion has a 20,000 occurrence limit.
 - Deck-mirror task UIDs starting with deck-card- or deck-stack- are excluded from task projection.
 - Notes paginate with chunkSize 200 and at most 200 pages. Repeating cursors fail explicitly instead of looping or claiming completeness.
-- Re-fetch known Notes file tags in batches of four; do not issue a tag request for every unseen note on every refresh.
+- Revalidate Notes file tags when a note is opened or tags are explicitly requested. Use bounded batches for a requested tag filter. Ordinary unchanged source checks reuse known memberships without a per-note tag read.
 - Opening a note reads its assigned tags only. It does not enumerate the instance-wide tag catalog for picker suggestions.
 - Deck attachment metadata and known Notes tag metadata can be stale independently of the main source. Set metadataStale/message without unnecessarily disabling otherwise successful source editing.
 - A late optional-metadata read must not overwrite a newer attachment or tag snapshot; read epochs guard these races.
@@ -3128,7 +3190,7 @@ index.php/apps/deck/api/v1.0/boards/{boardId}/stacks/{stackId}/cards/{cardId}
 Require matching card and stack identity, a nonarchived/nondeleted card, and no current permission denial.
 Compare the current card to the saved snapshot for `title`, `description`, `type`, `order`, `duedate`, `startdate`, `done`, `color`, and `lastModified`.
 Treat missing/null equivalently for this comparison.
-A changed snapshot is a conflict for general mutations. EDIT-27 permits a Deck description-only request with a frozen original description to use the current snapshot when that description matches.
+A changed snapshot is a conflict for general mutations. EDIT-27 permits a Deck description-only request with a frozen original description to use the current snapshot when that description matches. EDIT-30 uses both original schedule boundaries for a date edit.
 Deck does not provide a documented universally atomic card-update If-Match guarantee in this implementation.
 The freshness check plus an ETag where available reduces known stale writes; it does not guarantee freedom from every race between GET and PUT.
 

@@ -12,7 +12,7 @@ test('scrolling pins labels with cached item geometry and one frame, without res
   t.mock.method(globalThis,'requestAnimationFrame',callback=>{frames.set(++next,callback);return next})
   t.mock.method(globalThis,'cancelAnimationFrame',id=>frames.delete(id))
   const viewport={scrollLeft:0,clientWidth:200,getBoundingClientRect:()=>({left:0}),querySelectorAll:()=>{queries++;return [element]}}
-  const element={clientLeft:3,matches:()=>false,style:{setProperty:(name,value)=>styles.set(name,value)},getBoundingClientRect:()=>{reads++;return {left:50-viewport.scrollLeft,right:350-viewport.scrollLeft}}}
+  const element={dataset:{pinGeometry:'initial'},clientLeft:3,matches:()=>false,style:{setProperty:(name,value)=>styles.set(name,value)},getBoundingClientRect:()=>{reads++;return {left:50-viewport.scrollLeft,right:350-viewport.scrollLeft}}}
   const renderer=createRenderer({insert(){},remove(){},patchProp(){},createElement:()=>({}),createText:()=>({}),createComment:()=>({}),setText(){},setElementText(){},parentNode:()=>null,nextSibling:()=>null})
   const app=renderer.createApp({setup(){hook=usePinnedItemLabels(()=>[{viewport,selector:'.item',gutter:40}]);return()=>null}})
   app.mount({});t.after(()=>app.unmount())
@@ -29,5 +29,7 @@ test('scrolling pins labels with cached item geometry and one frame, without res
   hook.update();flush();assert.equal(geometryChecks,afterHorizontal)
   viewport.clientWidth=220;hook.update();flush();assert.equal(reads,2,'Changing viewport width refreshes cached geometry')
   hook.invalidate();flush();assert.equal(reads,3);assert.equal(queries,3)
+  hook.itemsChanged(viewport);flush();assert.equal(reads,3,'A remounted neighbor does not invalidate this item')
+  element.dataset.pinGeometry='moved';hook.itemsChanged(viewport);flush();assert.equal(reads,4)
   viewport.scrollLeft=400;hook.update();flush();assert.equal(styles.get('--label-width'),'0px')
 })

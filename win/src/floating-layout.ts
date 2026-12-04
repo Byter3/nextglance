@@ -48,7 +48,7 @@ function sourceRecord(row:WidgetRow):WorkspaceRecord {
     start:row.start,end:row.end,due:row.due,allDay:row.allDay}
 }
 
-export function floatingTimeline(view:WidgetSnapshot,today:string,minute:number,focus:boolean,plotWidth:number,rowHeight:number,foldedParents:ReadonlySet<string>) {
+export function floatingTimeline(view:WidgetSnapshot,today:string,focus:boolean,plotWidth:number,rowHeight:number,foldedParents:ReadonlySet<string>) {
   const axis=view.timelineAxis!
   const allTicks=axis.ticks.slice(0,-1)
   const todayIndex=Math.round((Date.parse(today)-Date.parse(axis.start))/86400000)
@@ -104,8 +104,7 @@ export function floatingTimeline(view:WidgetSnapshot,today:string,minute:number,
   const eventRows=view.rows.filter(row=>row.kind==='event' && (!overview||overview.has(row.recordId!)))
   const events=timelineEvents(eventRows.map(sourceRecord),anchor,days,plotWidth)
   const colors=new Map(eventRows.map(row=>[row.recordId,row.color]))
-  const now=current?((focused?0:todayIndex)+minute/1440)/days*100:undefined
-  return {rows,geometry,links,rowAnchors:[...rowAnchors.values()],counts,childCounts,events,colors,days,ticks,label:focused?ticks[0]!.label:axis.label,now,todayIndex:current?todayIndex-index:-1}
+  return {rows,geometry,links,rowAnchors:[...rowAnchors.values()],counts,childCounts,events,colors,days,ticks,label:focused?ticks[0]!.label:axis.label,todayIndex:current?todayIndex-index:-1}
 }
 
 export function dependencyCountLabel(count:{prerequisites:number;dependents:number}) {

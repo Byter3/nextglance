@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed,defineAsyncComponent,nextTick,ref,watch } from 'vue'
 import { CalendarDays,Plus,X } from 'lucide-vue-next'
-import type { Collection,EventParticipantInput,Relation,WorkspaceRecord } from '@nextspace/contracts'
+import type { Collection,EventParticipantInput,FileTag,RecordTag,Relation,WorkspaceRecord } from '@nextspace/contracts'
 import type { CreateItemKind, CreateItemRange, CreateItemRequest } from './create-item'
 import {relationPickerIntent} from '@nextspace/core/relation-picker.mjs'
 import type {CreationDependency,RelationPickerIntent} from '@nextspace/core/relation-picker.mjs'
@@ -11,6 +11,7 @@ import {newEventDetails,normalizeEventDetails} from '@nextspace/core/event-detai
 import EventCalendarOptions from './EventCalendarOptions.vue'
 import EventReminders from './EventReminders.vue'
 import EventAttendees from './EventAttendees.vue'
+import NoteTagsEditor from './NoteTagsEditor.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import CreationTagsField from './CreationTagsField.vue'
 import {validateEventInvitees} from '@nextspace/core/event-scheduling.mjs'
@@ -19,6 +20,10 @@ const props=withDefaults(defineProps<{
   collections:Collection[]
   initialType?:CreateItemKind
   initialRange?:CreateItemRange
+  initialFolder?:string
+  quickNote?:boolean
+  restrictFolder?:boolean
+  listNoteTags?:()=>Promise<FileTag[]>
   initialStackId?:string
   destinations?:Partial<Record<CreateItemKind,string>>
   availableTypes?:CreateItemKind[]
@@ -39,6 +44,8 @@ const labels:Record<CreateItemKind,string>={task:'Task',card:'Deck card',event:'
 const destinationLabels:Record<CreateItemKind,string>={task:'Task list',card:'Deck board',event:'Calendar',note:'Folder'}
 const type=ref<CreateItemKind>(props.availableTypes.includes(props.initialType)?props.initialType:props.availableTypes[0]||'task')
 const title=ref(''),content=ref(''),validation=ref(''),assignToMe=ref(true)
+const folderInput=ref(props.initialFolder)
+const pickedFileTags=ref<RecordTag[]>([]),availableFileTags=ref<FileTag[]>([]),fileTagEditor=ref<InstanceType<typeof NoteTagsEditor>>()
 const tags=ref({task:[] as string[],event:[] as string[]})
 const eventDetails=ref(newEventDetails()),attendees=ref<EventParticipantInput[]>([]),attendeePending=ref(false)
 const eventCalendar=computed(()=>props.collections.find(c=>c.id===destinations.value.event&&c.source==='calendar'))
@@ -50,6 +57,11 @@ const dates=computed(()=>dateDrafts.value[type.value])
 const chosenDestinations=ref<Partial<Record<CreateItemKind,string>>>({})
 const collectionId=computed({get:()=>destinations.value[type.value],set:value=>{chosenDestinations.value[type.value]=value;destinations.value[type.value]=value}})
 const collections=computed(()=>props.collections.filter(c=>c.source===sourceFor[type.value]&&!c.readonly))
+const folderName=(collection:Collection)=>typeof collection.remote?.category==='string'?collection.remote.category:collection.title==='Uncategorized (default)'?'':collection.title
+const folder=computed({get:()=>folderInput.value??(collections.value.find(c=>c.id===collectionId.value)?folderName(collections.value.find(c=>c.id===collectionId.value)!):''),set:(value:string)=>{folderInput.value=value;collectionId.value=collections.value.find(c=>folderName(c)===value)?.id||''}})
+watch(type,async(kind,_,cleanup)=>{let current=true;cleanup(()=>{current=false});if(kind==='note'&&props.listNoteTags)try{const result=await props.listNoteTags();if(current)availableFileTags.value=result}catch{/* New tag names can still be entered. */}},{immediate:true})
+if(type.value==='note'&&props.initialFolder!==undefined&&!props.restrictFolder)folder.value=props.initialFolder
+const captureTitle=computed(()=>title.value.trim()||(type.value==='note'?content.value.trim().split(/\r?\n/,1)[0]?.slice(0,200)||'':''))
 const board=computed(()=>props.collections.find(c=>c.id===destinations.value.card&&c.source==='deck'))
 const stackId=ref(board.value?.stacks?.some(stack=>stack.id===props.initialStackId)?props.initialStackId!:board.value?.stacks?.[0]?.id||'')
 const chosenStack=ref('')
@@ -81,7 +93,7 @@ function stageDependency(intent:RelationPickerIntent){
 }
 const hasDestination=computed(()=>type.value==='note'&&!collectionId.value||collections.value.some(c=>c.id===collectionId.value))
 const destinationReady=computed(()=>!props.canSubmit||props.canSubmit(type.value,collectionId.value,stackId.value,Boolean(links.value.length||type.value==='event'&&(attendees.value.length||eventDetails.value.repeat!=='none'))))
-const signature=()=>JSON.stringify({type:type.value,title:title.value,content:content.value,destinations:chosenDestinations.value,dates:dateDrafts.value,stack:chosenStack.value,assignToMe:assignToMe.value,eventDetails:eventDetails.value,attendees:attendees.value,attendeePending:attendeePending.value,dependencies:dependencies.value,pickerDirty:pickerDirty.value,tags:tags.value})
+const signature=()=>JSON.stringify({type:type.value,title:title.value,content:content.value,destinations:chosenDestinations.value,dates:dateDrafts.value,stack:chosenStack.value,assignToMe:assignToMe.value,eventDetails:eventDetails.value,attendees:attendees.value,attendeePending:attendeePending.value,dependencies:dependencies.value,pickerDirty:pickerDirty.value,tags:tags.value,folder:folderInput.value,fileTags:pickedFileTags.value})
 const baseline=signature()
 watch(signature,value=>emit('dirty',value!==baseline),{immediate:true})
 let currentRange=props.initialRange
@@ -95,18 +107,19 @@ function toggleAllDay(event:Event){
   if(target&&!current.allDay)rememberedTimed[type.value]=current
   dateDrafts.value[type.value]=convertCreationDateMode(current,target,type.value,rememberedTimed[type.value])
 }
-function submit(){
+async function submit(){
   if(props.busy||pickerOpen.value||!destinationReady.value)return
   validation.value=''
   if(type.value==='event'&&attendeePending.value){validation.value='Add or clear the pending attendee before saving.';return}
   if(content.value.length>(type.value==='event'?500000:100000)){validation.value='This description is too long.';return}
-  if(!title.value.trim()){validation.value='Enter a title.';return}
+  if(type.value==='note'&&fileTagEditor.value&&!await fileTagEditor.value.flush())return
+  if(!captureTitle.value){validation.value='Enter a title.';return}
   if(!hasDestination.value){validation.value=`Choose a writable ${destinationLabels[type.value].toLowerCase()}.`;return}
   if(type.value==='card'&&!board.value?.stacks?.some(s=>s.id===stackId.value)){validation.value='Choose a Deck stack.';return}
   try{
     const details=type.value==='event'?normalizeEventDetails({...eventDetails.value,title:title.value,description:content.value},{requireTitle:true}):{}
     const names=type.value==='task'||type.value==='event'?tags.value[type.value]:[]
-    emit('submit',{type:type.value,title:title.value.trim(),collectionId:collectionId.value,content:content.value,...creationDatePayload(type.value,dates.value),...(type.value==='event'?{location:details.location,reminders:details.reminders,busy:details.busy,repeat:details.repeat,attendees:validateEventInvitees(attendees.value,eventCalendar.value?.calendarScheduling)}:{}),...(type.value==='card'?{stackId:stackId.value,assignToMe:assignToMe.value}:{}),...(links.value.length?{dependencies:links.value.map(link=>({...link}))}:{}),...(names.length?{tags:[...names]}:{})})
+    emit('submit',{type:type.value,title:captureTitle.value,collectionId:collectionId.value,content:content.value,...(type.value==='note'?{category:folder.value,tagIds:pickedFileTags.value.filter(t=>!t.id.startsWith('new:')).map(t=>t.id),newTags:pickedFileTags.value.filter(t=>t.id.startsWith('new:')).map(t=>t.title)}:{}),...creationDatePayload(type.value,dates.value),...(type.value==='event'?{location:details.location,reminders:details.reminders,busy:details.busy,repeat:details.repeat,attendees:validateEventInvitees(attendees.value,eventCalendar.value?.calendarScheduling)}:{}),...(type.value==='card'?{stackId:stackId.value,assignToMe:assignToMe.value}:{}),...(links.value.length?{dependencies:links.value.map(link=>({...link}))}:{}),...(names.length?{tags:[...names]}:{})})
   }catch(error){validation.value=error instanceof Error?error.message:'Check the selected dates.'}
 }
 </script>
@@ -115,14 +128,17 @@ function submit(){
   <div class="create-item-form">
     <RelationPicker v-if="pickerOpen" :record="draftRecord" :records="pickerRecords" :relations="pickerRelations" mode="dependency" :busy="busy" :deck-available="deckDependencies" @add="stageDependency" @cancel="closePicker" @dirty="pickerDirty=$event"/>
     <div v-show="!pickerOpen">
-    <span class="eyebrow">NEW IN NEXTCLOUD</span><h2>Create an item</h2>
+    <h2>{{quickNote?'Quick note':'Create an item'}}</h2>
     <p v-if="contextLabel" class="creation-context">Creating in <strong>{{contextLabel}}</strong></p>
     <p v-if="initialRange" class="selected-range-hint"><CalendarDays :size="16"/><span>{{type==='note'?'Notes have no scheduled dates. The selected range will not be saved.':'Your selected range is filled in below. Adjust it before creating.'}}</span></p>
     <form @submit.prevent="submit">
       <fieldset :disabled="busy">
-        <label>Item type<select v-model="type" aria-label="Item type"><option v-for="kind in availableTypes" :key="kind" :value="kind">{{labels[kind]}}</option></select></label>
-        <label>Title<input id="capture-title" v-model="title" required :maxlength="type==='card'?255:500" placeholder="What needs your attention?"/></label>
-        <label>{{destinationLabels[type]}}<select v-model="collectionId" :aria-label="destinationLabels[type]" :required="type!=='note'"><option value="" :disabled="type!=='note'">{{type==='note'?'Default folder':'Choose a destination'}}</option><option v-for="collection in collections" :key="collection.id" :value="collection.id">{{collection.title}}</option></select></label>
+        <label v-if="!quickNote">Item type<select v-model="type" aria-label="Item type"><option v-for="kind in availableTypes" :key="kind" :value="kind">{{labels[kind]}}</option></select></label>
+        <label v-if="!quickNote">Title<input id="capture-title" v-model="title" :required="type!=='note'" :maxlength="type==='card'?255:500" placeholder="What needs your attention?"/></label>
+        <label v-if="quickNote">Note<textarea v-model="content" autofocus required rows="6" maxlength="100000" placeholder="Write a note…"></textarea></label>
+        <template v-if="type==='note'&&!restrictFolder"><label>Folder<input v-model="folder" list="note-capture-folders" placeholder="Notes root" aria-label="Folder"/></label><datalist id="note-capture-folders"><option v-for="entry in collections" :key="entry.id" :value="folderName(entry)"/></datalist></template>
+        <label v-else>{{destinationLabels[type]}}<select v-model="collectionId" :aria-label="destinationLabels[type]" :required="type!=='note'"><option value="" :disabled="type!=='note'">{{type==='note'?'Default folder':'Choose a destination'}}</option><option v-for="collection in collections" :key="collection.id" :value="collection.id">{{collection.title}}</option></select></label>
+        <NoteTagsEditor v-if="type==='note'" ref="fileTagEditor" :tags="pickedFileTags" :options="availableFileTags" :save-changes="async tags=>{pickedFileTags=tags;return true}"/>
         <CreationTagsField v-if="type==='task'||type==='event'" :key="type" v-model="tags[type]" :records="tagRecords" :collections="tagCollections||props.collections" :disabled="busy"/>
         <template v-if="type==='card'">
           <label>Deck stack<select v-model="stackChoice" aria-label="Deck stack" required><option value="" disabled>Choose a stack</option><option v-for="stack in board?.stacks||[]" :key="stack.id" :value="stack.id">{{stack.title}}</option></select></label>
@@ -139,7 +155,7 @@ function submit(){
           <p v-if="type==='task'&&dates.allDay&&!dates.start&&dates.end" class="field-hint">A one-day task uses a deadline. Add a start for a longer range.</p>
         </template>
         <section v-show="type==='event'" class="creation-event-details"><label>Location<input v-model="eventDetails.location" maxlength="2000"/></label><EventCalendarOptions v-model:busy="eventDetails.busy" v-model:repeat="eventDetails.repeat" :disable-repeat="attendeePending||attendees.length>0" :all-day="dates.allDay"/><EventReminders v-model="eventDetails.reminders" :disabled="busy"/><EventAttendees v-model="attendees" @pending="attendeePending=$event" :disabled="busy||eventDetails.repeat!=='none'||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="eventDetails.repeat!=='none'?'Add attendees to a recurring event in Nextcloud Calendar.':eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/></section>
-<label v-if="type==='event'">Description <small>optional</small><textarea v-model="content" autocapitalize="off" rows="3" maxlength="500000" placeholder="Add context"></textarea></label><MarkdownEditor v-else v-model="content" :label="type==='note'?'Note':'Description'" :disabled="busy" :rows="6" @link="emit('link',$event)"/>
+<label v-if="type==='event'">Description <small>optional</small><textarea v-model="content" autocapitalize="off" rows="3" maxlength="500000" placeholder="Add context"></textarea></label><MarkdownEditor v-else-if="!quickNote" v-model="content" :label="type==='note'?'Note':'Description'" :disabled="busy" :rows="6" @link="emit('link',$event)"/>
         <section v-if="isWork&&dependencyRecords" class="creation-dependencies" aria-label="Dependencies">
           <header><strong>Dependencies</strong><button ref="addDependencyButton" type="button" class="text-button" @click="pickerOpen=true"><Plus :size="15"/>Add</button></header>
           <ul v-if="links.length"><li v-for="(link,index) in links" :key="link.targetId+link.direction"><span><small>{{link.direction==='incoming'?'Waits for':'Needed by'}}</small>{{dependencyTitles.get(link.targetId)||'Unavailable item'}}</span><button type="button" class="icon-button" :aria-label="'Remove dependency on '+(dependencyTitles.get(link.targetId)||'item')" @click="links.splice(index,1)"><X :size="16"/></button></li></ul>
@@ -147,7 +163,7 @@ function submit(){
       </fieldset>
       <p v-if="!destinationReady" class="field-hint" role="status">{{unavailableHint?.(type,collectionId)||'You can prepare the draft now. Creation needs a writable Nextcloud destination.'}}</p>
       <p v-if="validation||error" role="alert" class="inline-error">{{validation||error}}</p>
-      <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||!destinationReady||type==='event'&&attendeePending||!title.trim()||!hasDestination||type==='card'&&!stackId">{{busy?'Creating…':`Create ${type==='card'?'card':type}`}}</button></div>
+      <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||!destinationReady||type==='event'&&attendeePending||!captureTitle||!hasDestination||type==='card'&&!stackId">{{busy?'Creating…':`Create ${type==='card'?'card':type}`}}</button></div>
     </form>
     </div>
   </div>

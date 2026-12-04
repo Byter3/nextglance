@@ -2,6 +2,10 @@
 
 ## Current authorization — WEB-01 (2026-11-14)
 
+RELEASE-60 packages page and Board performance improvements for the session client at **0.6.60**. The GitHub handoff covers source and documentation. The versioned 0.6.60 and 0.6.59 server archives are local. For the package hash and verification status see [the release record](../docs/RELEASES.md).
+
+RELEASE-59 packages Notes, tagged creation and shared calendar performance improvements for the session client at **0.6.59** after focused checks and source freeze. Keep the archive local.
+
 RELEASE-56 packages the shared labeled inspector icons for the session client at **0.6.56**. Publish the release archive and matching source on GitHub after verification. Installation on a Nextcloud server remains a separate action.
 
 RELEASE-54 packages the shared List date groups in the session client at **0.6.54** after checks and source freeze.
@@ -42,7 +46,7 @@ RELEASE-26 adds HISTORY-02 native identity isolation and VIEW-18 quieter weekend
 
 RELEASE-25 authorizes final local 0.6.25 assets/archive after HISTORY-01 fast checks and orchestrator source freeze/GO. The Web host initially reads the recent Calendar period, then fetches bounded Calendar-only windows as the displayed dates change. Retain the recent projection and at most one additional range in session memory; no private browser persistence. Preserve native edit, denial and session fences and independently load Tasks/Deck. Board completion age and weekend-day appearance are local presentation preferences, not synchronized filters. Preserve the approved BRAND-01 icon, app identity and prior artifacts; no deployment/publication. Native Deck moves use the target stack locator and verified readback; shared dependency and floating Board drag behavior applies to the embedded planner as well. RELEASE-23 at0.6.23 is historical evidence.
 
-The owner has resumed Web implementation; this section supersedes every earlier hold/scaffolding prohibition below. App ID is `nextglance`, visible NextGlance, namespace `OCA\Nextglance`. Target Server 34.x and 35.x; verify each before claiming compatibility. Project-owned code is AGPL-3.0-or-later by explicit owner decision; preserve dependency licenses. No publication/deployment is authorized.
+The Web host is enabled under WEB-01. App ID is `nextglance`, display name NextGlance, namespace `OCA\Nextglance`. Target Server 34.x and 35.x and verify each before claiming compatibility. Project-owned code is AGPL-3.0-or-later. Preserve dependency licenses.
 
 Read WEB-01 in the behavior spec first. Use the current Nextcloud session, same-origin installation-qualified requests and request-token protections. No standalone login, credential vault or generic authenticated proxy. Online-only: no service worker, offline launch, persistent private browser cache or write outbox. In-memory incremental acceleration is allowed. Expiry/account changes fence requests and hide private state. Scope shared UI/styles to the app content region; preserve Nextcloud navigation/theme. Include a concise manual deployment/update/rollback guide. Full builds during coding remain forbidden; use targeted unit, type and PHP syntax checks.
 
@@ -54,7 +58,7 @@ NEVER run `npm run build`, `pnpm build`, Vite/production builds or packaging dur
 
 State machines, parsing, validation and business rules live in pure framework-independent modules with zero UI dependencies. Views render state and forward intent. Inject effects; reuse shared core. A fast local test must load `specs/TEST_VECTORS.json` and run the exact expectations against production pure logic.
 
-Use locked local no-emit checks, `node --test web/tests/<target>.test.mjs`, shared vectors and PHP syntax/targeted tests. Do not silently download a test framework just to imitate an example command. Browser fixture success does not establish actual Nextcloud installation/session acceptance.
+The online session is coordinated by [session-controller.mjs](src/session-controller.mjs). Exercise session fencing, source reads and changes with `node --test web/tests/session-controller.test.mjs web/tests/native-session.test.mjs` from the repository root. Use the locked local no-emit checks, shared vectors and PHP syntax/targeted tests for the relevant changes. Record browser fixtures and actual Nextcloud installation/session checks separately.
 
 Scope implementation to `/web`; shared changes require orchestrator ownership and spec-first updates. Use authenticated Nextcloud identity and native permission checks; never ask an already signed-in user for another password. Keep all user data isolated and native permissions enforced server-side.
 

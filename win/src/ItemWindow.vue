@@ -1,10 +1,56 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref,shallowRef} from 'vue'
-import {BookOpen,CalendarDays,Check,CheckCheck,ChevronRight,Circle,ExternalLink,FileText,FolderKanban,Pin,PinOff,X} from 'lucide-vue-next'
-import type {ItemData} from './item-window-types'
+import {computed,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
+import {BookOpen,CalendarDays,Check,CheckCheck,ChevronRight,Circle,Clock,ExternalLink,FileText,Folder,FolderKanban,MapPin,Pin,PinOff,X} from 'lucide-vue-next'
+import type {ItemData,StickyNote} from './item-window-types'
+import type {RecordTag} from '@nextspace/contracts'
 
 const port=window.itemWindow!
 const data=shallowRef<ItemData>(), error=ref(''), item=computed(()=>data.value?.record)
+const base=shallowRef<StickyNote>(), title=ref(''), content=ref(''),category=ref(''),working=ref(false)
+const dirty=computed(()=>Boolean(base.value && (title.value!==base.value.title || content.value!==base.value.content || category.value!==base.value.category)))
+const assignedTags=shallowRef<RecordTag[]>()
+let request=0
+let autoSave:ReturnType<typeof setTimeout>|undefined
+async function loadNote(id:string) {
+  const seq=++request
+  void port.readNoteTags(id).then(tags=>{if(seq===request && item.value?.id===id) assignedTags.value=tags}).catch(()=>{})
+  try {
+    const note=await port.readNote(id)
+    if(seq!==request || item.value?.id!==id || dirty.value) return
+    title.value=note.title;content.value=note.content;category.value=note.category;base.value=note;error.value=''
+  } catch {
+    if(seq===request) error.value='The latest note could not be opened for editing.'
+  }
+}
+watch(()=>[item.value?.id,item.value?.etag],([id],[oldId])=>{
+  if(id!==oldId){request++;base.value=undefined;assignedTags.value=undefined;title.value=content.value=category.value='';error.value=''}
+  if(id && item.value?.kind==='note' && !id.startsWith('pending:') && !dirty.value)void loadNote(id)
+})
+function scheduleSave() {
+  clearTimeout(autoSave)
+  if(dirty.value && item.value?.editable && !working.value && !error.value && title.value.trim()) autoSave=setTimeout(()=>void save(),900)
+}
+watch([title,content,category],scheduleSave)
+async function save() {
+  if (!base.value || !item.value || working.value || !dirty.value) return
+  working.value=true
+  try {
+    const draft={id:item.value.id,title:title.value,content:content.value,category:category.value,etag:base.value.etag,base:base.value}
+    const saved=await port.saveNote(draft)
+    if(item.value?.id!==draft.id)return
+    if (title.value===draft.title) title.value=saved.title
+    if (content.value===draft.content) content.value=saved.content
+    if (category.value===draft.category) category.value=saved.category
+    base.value=saved;error.value=''
+  } catch(reason){error.value=reason instanceof Error?reason.message:'The note could not be saved.'}
+  finally{working.value=false;scheduleSave()}
+}
+function beforeClose(event:BeforeUnloadEvent){if(dirty.value){event.preventDefault();event.returnValue=''}}
+async function close(){
+  if(working.value)return
+  if(dirty.value)await save()
+  if(!dirty.value || window.confirm('Close this note and discard your unsaved changes?')){base.value=undefined;void act(()=>port.close())}
+}
 const kinds={task:['Task',CheckCheck],card:['Deck card',FolderKanban],note:['Note',FileText],page:['Collective page',BookOpen],event:['Calendar event',CalendarDays]} as const
 const system=matchMedia('(prefers-color-scheme: dark)'),systemDark=ref(system.matches)
 const night=computed(()=>data.value?.appearance.mode==='dark'||(data.value?.appearance.mode!=='light'&&systemDark.value))
@@ -23,46 +69,70 @@ async function act(job:()=>Promise<void>){try{await job();error.value=''}catch(r
 function open(id:string){void act(()=>port.openInPlanner(id))}
 function themeChanged(){systemDark.value=system.matches}
 function receive(value:ItemData){data.value=value;document.title=(value.record?.title||'Item unavailable')+' — NextGlance'}
-let unsubscribe:(()=>void)|undefined
+let unsubscribe:(()=>void)|undefined, stopClose:(()=>void)|undefined
 onMounted(async()=>{
   system.addEventListener('change',themeChanged)
+  window.addEventListener('beforeunload',beforeClose)
+  stopClose=port.onCloseRequested(()=>void close())
   let published=false
   unsubscribe=port.subscribe(value=>{published=true;receive(value)})
   try {const value=await port.read(); if(!published)receive(value)} catch {error.value='The saved item could not be opened.'}
 })
-onBeforeUnmount(()=>{unsubscribe?.();system.removeEventListener('change',themeChanged)})
+onBeforeUnmount(()=>{request++;clearTimeout(autoSave);unsubscribe?.();stopClose?.();window.removeEventListener('beforeunload',beforeClose);system.removeEventListener('change',themeChanged)})
 </script>
 <template>
-  <main class="float" :class="{night,glass:data?.glass}" :style="theme">
+  <main class="float" :class="[{night,glass:data?.glass},item?.kind]" :style="theme">
     <header>
-      <template v-if="item"><component :is="kinds[item.kind][1]" :style="{color:item.color}"/><span class="identity">{{kinds[item.kind][0]}}</span></template>
+      <template v-if="item"><component :is="kinds[item.kind][1]" :style="{color:item.kind==='note'?'var(--note-accent)':item.color}"/><span class="identity">{{kinds[item.kind][0]}}</span></template>
       <span v-else class="identity">NextGlance</span>
       <nav aria-label="Item window">
         <button :title="data?.pinned?'Unpin window':'Pin window on top'" :aria-label="data?.pinned?'Unpin window':'Pin window on top'" :aria-pressed="data?.pinned" @click="act(()=>port.setPinned(!data?.pinned))"><component :is="data?.pinned?Pin:PinOff"/></button>
         <button v-if="item" title="Open in NextGlance" aria-label="Open in NextGlance" @click="open(item.id)"><ExternalLink/></button>
-        <button title="Close item window" aria-label="Close item window" @click="act(()=>port.close())"><X/></button>
+        <button title="Close item window" aria-label="Close item window" @click="close"><X/></button>
       </nav>
     </header>
-    <article v-if="item">
+    <article v-if="item?.kind==='note'" class="sticky">
+      <template v-if="base && !base.readonly && item.editable">
+        <input v-model="title" class="note-title" aria-label="Note title" maxlength="500">
+        <textarea v-model="content" class="note-text" aria-label="Note text" maxlength="500000" @keydown.ctrl.enter.prevent="save"/>
+      </template>
+      <template v-else><h1>{{item.title}}</h1><p class="body">{{base?.content??item.body}}</p></template>
+      <div v-if="(assignedTags??item.tags).length" class="chips"><span v-for="tag in assignedTags??item.tags" :key="tag.id">{{tag.title}}</span></div>
+      <footer v-if="base && !base.readonly && item.editable">
+        <label title="Note folder"><Folder aria-hidden="true"/><input v-model="category" aria-label="Note folder" maxlength="200" placeholder="Notes root"></label>
+        <button :disabled="working||!dirty||!title.trim()" @click="save"><Check v-if="!working&&!dirty" aria-hidden="true"/>{{working?'Saving…':dirty?'Save':'Saved'}}</button>
+      </footer>
+    </article>
+    <article v-else-if="item" :class="'detail-'+item.kind">
       <p v-if="item.sourceTitle" class="source"><i/>{{item.sourceTitle}}</p>
-      <h1>{{item.title}}</h1>
+      <div class="headline"><button v-if="item.kind==='task'" class="completion" :aria-pressed="item.completed" :aria-label="item.completed?'Mark incomplete':'Mark complete'" :disabled="!item.editable||!item.etag"
+        @click="act(()=>port.completeTask({id:item!.id,etag:item!.etag,completed:!item!.completed}))"><component :is="item.completed?Check:Circle"/></button><h1>{{item.title}}</h1></div>
       <div v-if="item.status||item.tags.length" class="chips">
         <span v-if="item.status" class="status">{{item.status}}</span>
         <span v-for="tag in item.tags" :key="tag.id"><i :style="{backgroundColor:tag.color||item.color}"/>{{tag.title}}</span>
       </div>
       <dl v-if="item.start||item.end||item.due||item.location">
-        <template v-if="item.start"><dt>Start</dt><dd>{{formatDate(item.start)}}</dd></template>
+        <template v-if="item.start"><dt><Clock v-if="item.kind==='event'"/>{{item.allDay?'All day':'Start'}}</dt><dd>{{formatDate(item.start)}}</dd></template>
         <template v-if="item.end"><dt>{{item.allDay?'Ends before':'End'}}</dt><dd>{{formatDate(item.end)}}</dd></template>
         <template v-if="item.due"><dt>Due</dt><dd>{{formatDate(item.due)}}</dd></template>
-        <template v-if="item.location"><dt>Location</dt><dd>{{item.location}}</dd></template>
+        <template v-if="item.location"><dt><MapPin/>Location</dt><dd>{{item.location}}</dd></template>
       </dl>
-      <p v-if="item.body" class="body">{{item.body}}</p>
-      <section v-if="item.kind==='card' && item.subtasks.length" aria-label="Subtasks">
-        <h2>Subtasks <small>{{item.subtasks.length}}</small></h2>
+      <details v-if="item.kind==='card' && item.body"><summary>Description</summary><p class="body">{{item.body}}</p></details>
+      <p v-else-if="item.body" class="body">{{item.body}}</p>
+      <section v-if="item.kind==='card' && (item.subtasks.length||item.pending?.length)" aria-label="Subtasks">
+        <h2>Subtasks <small>{{item.subtasks.length+(item.pending?.length||0)}}</small></h2>
         <button v-for="task in item.subtasks" :key="task.id" class="task" @click="open(task.id)">
           <component :is="task.completed?Check:Circle"/><span :class="{done:task.completed}">{{task.title}}</span><ChevronRight/>
         </button>
+        <div v-for="row in item.pending" :key="row.key" class="task"><Clock/><span>{{row.title}}</span><small>{{row.review?'Review':'Pending'}}</small></div>
       </section>
+      <details v-if="item.checklist?.length"><summary>Checklist · {{item.checklist.filter(row=>row.checked).length}} / {{item.checklist.length}}</summary>
+        <label v-for="row in item.checklist" :key="row.offset" class="task"><input type="checkbox" :checked="row.checked" :disabled="!item.editable"
+          @click.prevent="act(()=>port.saveChecklist({id:item!.id,body:item!.body||'',offset:row.offset}))"><span>{{row.label}}</span></label>
+      </details>
+      <details v-if="item.dependencies?.length"><summary>Dependencies · {{item.dependencies.length}}</summary>
+        <button v-for="row in item.dependencies" :key="row.id+row.incoming" class="task" @click="open(row.id)"><small>{{row.incoming?'Waits for':'Needed by'}}</small><span>{{row.title}}</span><ChevronRight/></button>
+      </details>
     </article>
     <p v-else class="notice" role="status">{{data?'This item is unavailable.':'Opening item…'}}</p>
     <p v-if="error" class="notice problem" role="alert">{{error}}</p>
@@ -83,4 +153,40 @@ dt,small{color:var(--muted)}dd{margin:0}
 section{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
 h2{font-size:14px;margin-bottom:6px}.task{width:100%;padding:7px 4px;border:0;border-bottom:1px solid var(--line);background:transparent;text-align:left}
 .task:hover{background:var(--panel)}.task span{flex:1;overflow-wrap:anywhere}.task svg{color:var(--muted)}.done{text-decoration:line-through;color:var(--muted)}
+</style>
+<style scoped>
+.headline,dt,footer{display:flex;align-items:center;gap:8px}.headline h1{white-space:normal}.completion{background:transparent;color:var(--item);border:0}.completion svg{width:24px;height:24px}
+.detail-card,.detail-event{margin:12px;padding:14px;border:1px solid var(--line);border-radius:8px;border-inline-start:4px solid var(--item);background:color-mix(in srgb,var(--item) 10%,var(--surface))}
+.detail-event dl{padding-block:14px;border-block:1px solid var(--line)}dt svg,.task svg{width:16px;height:16px;flex-shrink:0}details{margin-top:12px}summary{cursor:pointer;font-weight:600}.task span{min-width:0;overflow-wrap:anywhere}
+.float.note {
+  --note-accent:color-mix(in srgb,#9a702c 75%,var(--muted));
+  --writing-surface:color-mix(in srgb,var(--surface) 88%,#f0cb78);
+  background:var(--writing-surface);
+  box-shadow:none;
+}
+.float.note.night {
+  --note-accent:color-mix(in srgb,#dfbc7d 75%,var(--muted));
+  --writing-surface:color-mix(in srgb,var(--surface) 92%,#e4be72);
+}
+.float.note.glass {background:color-mix(in srgb,var(--writing-surface) var(--coverage),transparent)}
+@media(forced-colors:active),(prefers-reduced-transparency:reduce){.float.note.glass{background:var(--writing-surface)}}
+.note header {gap:7px;min-height:35px;padding:3px 4px 3px 14px;border:0;border-top:2px solid var(--note-accent);background:color-mix(in srgb,var(--note-accent) 7%,transparent);color:var(--muted)}
+.note header .identity {font-size:12px;font-weight:550}
+.note header nav button {width:30px;height:28px}
+.note header nav [aria-pressed=true] {color:var(--note-accent);background:transparent}
+.sticky {display:flex;flex-direction:column;gap:12px;min-height:0;padding:10px 19px 12px;color:var(--text)}
+.sticky :is(input,textarea) {font:inherit;color:inherit;background:transparent;border:0;padding:0;box-sizing:border-box}
+.sticky :is(.note-title,h1) {width:100%;margin:0;font-size:20px;font-weight:650;line-height:1.35;letter-spacing:-.02em}
+.sticky :is(.note-text,.body) {flex:1;min-height:45px;margin:0;font-size:14px;line-height:1.6}
+.sticky .note-text {resize:none}
+.sticky .chips {gap:7px;flex-wrap:wrap;margin:0}
+.sticky .chips span {padding:2px 6px;border:0;border-radius:4px;color:var(--muted);background:color-mix(in srgb,var(--text) 6%,transparent);font-size:11px}
+.sticky footer {flex-wrap:wrap;gap:6px;justify-content:space-between;margin-top:auto;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}
+.sticky footer label {flex:1;display:flex;align-items:center;gap:6px;min-width:80px}
+.sticky footer input {width:100%;min-width:0;padding:4px 2px}
+.sticky footer button {display:inline-flex;align-items:center;gap:4px;min-height:26px;padding:2px 5px;color:var(--accent);background:transparent;border:0;border-radius:4px}
+.sticky footer button:disabled {color:var(--muted);cursor:default}
+.sticky footer svg {width:14px;height:14px}
+.note :is(input,textarea,button):focus-visible {outline:2px solid var(--accent);outline-offset:1px;border-radius:3px}
+.note header button:focus-visible {outline-offset:-2px}
 </style>

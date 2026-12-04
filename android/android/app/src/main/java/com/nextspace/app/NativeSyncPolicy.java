@@ -83,7 +83,10 @@ final class NativeSyncPolicy {
         for (var element : value.getAsJsonArray()) {
             if (!element.isJsonObject()) return false; JsonObject stack = element.getAsJsonObject();
             String stackId = nativeId(stack.get("id"));
-            if (stackId == null || !stacks.add(stackId) || !stringField(stack, "title") || !stack.has("cards") || !stack.get("cards").isJsonArray()) return false;
+            if (stackId == null || !stacks.add(stackId) || !stringField(stack, "title")) return false;
+            // Deck's complete stacks endpoint omits cards on an empty stack.
+            if (!stack.has("cards")) continue;
+            if (!stack.get("cards").isJsonArray()) return false;
             for (var item : stack.getAsJsonArray("cards")) {
                 if (!item.isJsonObject()) return false; JsonObject card = item.getAsJsonObject(); String cardId = nativeId(card.get("id"));
                 if (cardId == null || !cards.add(cardId) || !stringField(card, "title")) return false;

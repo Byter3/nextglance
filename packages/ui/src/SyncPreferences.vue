@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type {DeviceSync,DeviceSyncSettings} from '@nextspace/contracts'
-defineProps<{sync:DeviceSync;busy:boolean;error:string}>()
+defineProps<{sync:DeviceSync;nativeForeground?:boolean;busy:boolean;error:string}>()
 const emit=defineEmits<{change:[settings:DeviceSyncSettings]}>()
 const intervals=[{value:0,label:'Manual only'},{value:15,label:'Every 15 minutes'},{value:30,label:'Every 30 minutes'},{value:60,label:'Every hour'},{value:240,label:'Every 4 hours'},{value:360,label:'Every 6 hours'}] as const
 function timestamp(value?:string){return value&&Number.isFinite(Date.parse(value))?new Date(value).toLocaleString():'Not yet recorded'}
@@ -13,7 +13,9 @@ function timestamp(value?:string){return value&&Number.isFinite(Date.parse(value
       <label>Deck<select :value="sync.settings.deckMinutes" :disabled="busy||sync.restoring" @change="emit('change',{...sync.settings,deckMinutes:Number(($event.target as HTMLSelectElement).value) as DeviceSyncSettings['deckMinutes']})"><option v-for="choice in intervals" :key="choice.value" :value="choice.value">{{choice.label}}</option></select></label>
     </div>
     <label class="sync-wifi"><input type="checkbox" :checked="sync.settings.wifiOnly" :disabled="busy||sync.restoring" @change="emit('change',{...sync.settings,wifiOnly:($event.target as HTMLInputElement).checked})"/>Automatic sync on Wi-Fi only</label>
-    <p class="field-hint">Saved items open first. Automatic checks download changed files. Refresh sources checks immediately, including on mobile data.</p>
+    <p v-if="sync.waitingForWifi" class="field-hint" role="status">Waiting for Wi-Fi to check for changes.</p>
+    <p v-if="nativeForeground" class="field-hint">Saved items open immediately. Each time you open or return to NextGlance, it checks for changes on the allowed network. Sources set to Manual only wait for Refresh sources.</p>
+    <p v-else class="field-hint">Saved items open first. Automatic checks download changed files. Refresh sources checks immediately, including on mobile data.</p>
     <p v-if="sync.background?.supported" class="field-hint">{{sync.background.scheduled?'Background checks are scheduled.':'Background checks are not scheduled.'}} Android chooses the exact run time and may defer checks to save battery. Force-stopping the app pauses them until you reopen it.</p>
     <p v-else class="field-hint">This preview checks while it is open. Background checks require the Android app.</p>
     <p class="field-hint">Planner files check when you open or return to the app, or when an allowed connection returns after an offline opening. Local changes upload automatically. Notes and Collectives check while the app is active.</p>

@@ -29,20 +29,35 @@ function sourceAccess(state) {
   const explicit = Array.isArray(state.nativeWriteSources)
   return {explicit, verified: new Set(explicit ? state.nativeWriteSources : state.statuses.filter(status => status.state === 'connected' && status.cached !== true).map(status => status.source))}
 }
-function projectRecords(records, collections, {explicit, verified}) {
+function projectRecord({remote, identity, ...record}, forceReadOnly) {
+  const publicIdentity = publicTaskIdentity({source:record.source, identity})
+  if (publicIdentity) record.identity = publicIdentity
+  if (record.source === 'notes' && typeof remote?.category === 'string') record.remote = {category:remote.category}
+  if (forceReadOnly) record.readonly = true
+  return record
+}
+function projectRecords(records, collections, {explicit, verified}, workerCache) {
   const collectionsById = explicit ? new Map(collections.map(collection => [collection.id, collection])) : null
-  // Source documents can be much larger than the visible records. Project them
-  // out BEFORE copying, while still isolating every public snapshot from callers.
-  return records.map(({remote, identity, ...record}) => {
-    const publicIdentity = publicTaskIdentity({source:record.source, identity})
-    if (publicIdentity) record.identity = publicIdentity
-    const category = record.source === 'notes' && typeof remote?.category === 'string' ? remote.category : undefined
-    if (category !== undefined) record.remote = {category}
+  const pending = [], positions = []
+  const visible = records.map((record,index) => {
     const collection = collectionsById?.get(record.collectionId)
-    const permitted = !explicit || collection?.source === record.source && !collection.readonly
-    if (!verified.has(record.source) || !permitted) record.readonly = true
-    return record
+    const forceReadOnly = !verified.has(record.source) || explicit && (collection?.source !== record.source || Boolean(collection?.readonly))
+    if (!workerCache) return projectRecord(record,forceReadOnly)
+    const cached = workerCache.get(record)
+    if (cached?.forceReadOnly === forceReadOnly) return cached.visible
+    // Drop private fields before crossing the clone boundary. Batch the new rows
+    // so first paint still takes a single copy even with thousands of records.
+    positions.push([index,forceReadOnly])
+    pending.push(projectRecord(record,forceReadOnly))
   })
+  if (pending.length) {
+    const detached = clone(pending)
+    positions.forEach(([index,forceReadOnly],i) => {
+      visible[index] = detached[i]
+      workerCache.set(records[index],{forceReadOnly,visible:detached[i]})
+    })
+  }
+  return visible
 }
 function projectCollections(collections, {verified}) {
   return collections.map(({remote, ...collection}) => {
@@ -67,19 +82,20 @@ export function publicSnapshot(state) {
  * The detached projections stay in the worker until postMessage copies them.
  */
 export function createWorkerSnapshot() {
-  let previous
+  let previous, rowCache
   return state => {
     const access = sourceAccess(state), serverUrl = state.connection?.serverUrl, username = state.connection?.username
     const sameAccess = previous && previous.serverUrl === serverUrl && previous.username === username && previous.access.explicit === access.explicit &&
       previous.access.verified.size === access.verified.size && [...access.verified].every(source => previous.access.verified.has(source))
     const sameCollections = sameAccess && previous.privateCollections === state.collections
     const sameRecords = sameCollections && previous.privateRecords === state.records
-    const records = sameRecords ? previous.records : clone(projectRecords(state.records, state.collections, access))
+    const sameAccount=previous && previous.serverUrl===serverUrl && previous.username===username
+    if (!sameAccount) rowCache = new WeakMap()
+    const records = sameRecords ? previous.records : projectRecords(state.records, state.collections, access, rowCache)
     const collections = sameCollections ? previous.collections : clone(projectCollections(state.collections, access))
     // Both maps are immutable controller publications. A status tick should
     // not clone the full account identity registry before sending its delta.
     const {workspace,recordIdAliases,...rest}=snapshotFields(state)
-    const sameAccount=previous && previous.serverUrl===serverUrl && previous.username===username
     const detachedWorkspace=sameAccount && previous.workspace===workspace ? previous.detachedWorkspace : clone(workspace)
     const detachedAliases=sameAccount && previous.recordIdAliases===recordIdAliases ? previous.detachedAliases : clone(recordIdAliases)
     previous = {access, serverUrl, username, privateRecords:state.records, privateCollections:state.collections, records, collections,
@@ -189,15 +205,44 @@ function projectIndependentRows(state, source, records) {
   } catch {return undefined}
 }
 
-// Keep the planner IDs of Notes and Collective pages while other sources are
-// still loading. Edits, deletions and permission changes use the merged data.
+// A verified read often returns the same native row under its connector ID.
+// In that case, keep the already displayed version with its canonical ID.
+// Any change outside those two identity fields requires normal projection.
+function sameNativeContent(saved,incoming) {
+  if(saved===incoming)return true
+  const identity=incoming.identity, prior=saved?.identity
+  if(!identity?.key||identity.source!==incoming.source||prior?.source!==identity.source||
+    prior.key!==identity.key||prior.locator!==identity.locator||
+    saved.id!==incoming.id&&!prior.aliases?.includes(incoming.id)||
+    identity.aliases?.some(alias=>!prior.aliases?.includes(alias))||
+    prior.aliases?.some(alias=>alias!==incoming.id&&!identity.aliases?.includes(alias)))return false
+  const fields=Object.keys(incoming).filter(k=>k!=='id'&&k!=='identity'&&incoming[k]!==undefined)
+  return fields.length===Object.keys(saved).filter(k=>k!=='id'&&k!=='identity'&&saved[k]!==undefined).length&&
+    fields.every(key=>Object.hasOwn(saved,key)&&diskEqual(incoming[key],saved[key]))
+}
+
+// Keep canonical IDs during a partial source publication while the rest of the
+// workspace is loading. Relationships that need other families wait for the full
+// reconciliation. The incoming rows always own content, deletions and access.
 export function projectContentPublication(previous, merged, selected) {
-  if (!selected.every(source=>source==='notes'||source==='collectives')) return merged
   const rows=new Map()
   for (const source of selected) {
     const incoming=merged.records.filter(row=>row.source===source)
+    const saved=previous.records.filter(row=>row.source===source)
+    const registry=new Map((previous.workspace?.identities??[]).filter(entry=>entry.source===source).map(entry=>[entry.key,entry.id]))
+    if(previous.metadata?.ready&&incoming.length===saved.length&&incoming.every((row,i)=>
+      (registry.size?registry.get(row.identity?.key)===saved[i].id:/^native-[a-f0-9]{64}$/.test(saved[i].id))&&sameNativeContent(saved[i],row))){
+      incoming.forEach((row,i)=>rows.set(row,saved[i]))
+      continue
+    }
     const projected=projectIndependentRows(previous,source,incoming)
-    if (projected?.length===incoming.length) incoming.forEach((row,index)=>rows.set(row,projected[index]))
+    if (projected?.length===incoming.length) {
+      const byId=new Map(saved.map(row=>[row.id,row]))
+      incoming.forEach((row,index)=>{
+        const next=projected[index],old=byId.get(next.id)
+        rows.set(row,diskEqual(old,next)?old:next)
+      })
+    }
   }
   const records=merged.records.map(row=>rows.get(row)??row)
   return {...merged,records:diskEqual(previous.records,records)?previous.records:records,
@@ -296,24 +341,58 @@ export const compactCopy = (value, depth = 0) => {
   return value
 }
 
-/** Disk-only deduplication; reconstruct the exact native edit bases on restore. */
-export function compactSourceCache(value) {
-  const rawDocuments = [], known = new Map()
-  const records = value.records.map(record => {
-    if (!['tasks', 'calendar'].includes(record.source) || typeof record.remote?.raw !== 'string' || typeof record.remote?.href !== 'string') return record
-    const key = `${record.source}\0${record.remote.href}`
-    let references = known.get(key)
-    if (!references) {references = []; known.set(key, references)}
-    let reference = references.find(index => rawDocuments[index].raw === record.remote.raw)
-    if (reference === undefined) {
-      reference = rawDocuments.length
-      rawDocuments.push({source: record.source, href: record.remote.href, raw: record.remote.raw, bytes: new TextEncoder().encode(record.remote.raw).length})
-      references.push(reference)
+/** Preserve verified document ordinals across insertions. Only current edit bases
+ * enter the new generation, including distinct versions of the same resource. */
+export function compactSourceCache(value, previous) {
+  const priorByHref = new Map(), currentByHref = new Map(), wanted = []
+  if (previous?.version === 2 && previous.accountKey === value.accountKey) {
+    previous.rawDocuments.forEach((doc,index) => {
+      const key = doc.source + '\0' + doc.href
+      if (!priorByHref.has(key)) priorByHref.set(key,[])
+      priorByHref.get(key).push({doc,index})
+    })
+  }
+  const encoder = new TextEncoder()
+  const references = value.records.map(record => {
+    const raw = record.remote?.raw, href = record.remote?.href
+    if (!['tasks','calendar'].includes(record.source) || typeof raw !== 'string' || typeof href !== 'string') return
+    const key = record.source + '\0' + href
+    if (!currentByHref.has(key)) currentByHref.set(key,[])
+    const versions = currentByHref.get(key)
+    let ref = versions.find(item => item.doc.raw === raw)
+    if (!ref) {
+      const prior = priorByHref.get(key)?.find(item => item.doc.raw === raw)
+      ref = {key, index:prior?.index, doc:prior?.doc ?? {source:record.source,href,raw,bytes:encoder.encode(raw).length}}
+      wanted.push(ref)
+      versions.push(ref)
     }
-    const {raw, ...remote} = record.remote
-    return {...record, remote: {...remote, rawRef: reference}}
+    return ref
   })
-  return compactCopy({...value, version: 2, records, rawDocuments})
+
+  const rawDocuments = new Array(wanted.length)
+  for (const ref of wanted) {
+    if (ref.index < rawDocuments.length) rawDocuments[ref.index] = ref.doc
+    else ref.index = undefined
+  }
+  // When an edit replaces the old body, the same href can normally keep its slot.
+  for (const ref of wanted) {
+    if (ref.index !== undefined) continue
+    const old = priorByHref.get(ref.key)?.find(({index}) => index < rawDocuments.length && !rawDocuments[index])
+    if (old) {ref.index = old.index; rawDocuments[ref.index] = ref.doc}
+  }
+  let free = 0
+  for (const ref of wanted) {
+    if (ref.index !== undefined) continue
+    while (rawDocuments[free]) free++
+    ref.index = free
+    rawDocuments[free++] = ref.doc
+  }
+  const records = value.records.map((record,i) => {
+    if (!references[i]) return record
+    const {raw,...remote} = record.remote
+    return {...record,remote:{...remote,rawRef:references[i].index}}
+  })
+  return compactCopy({...value,version:2,records,rawDocuments})
 }
 
 /** Corrupt view preferences must never make valid shared metadata unreadable. */

@@ -1,4 +1,5 @@
 import {restoreSourceStatuses,sourceReadLabel,syncPresentationState} from '@nextspace/core/cached-sources.mjs'
+import {mergeBackgroundState} from '@nextspace/core/background-state.mjs'
 import {calendarViewportDays,visibleAllDayLayout,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
 import {normalizeWidgetConfig,projectWidget,projectFloatingWindows,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
 import {completeCardTaskReceipt,normalizeTaskLabel,pendingCardTaskPreviews,pendingManualCardTaskEntries,taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
@@ -28,7 +29,7 @@ import {dependencyCandidates,planCreationDependencies} from '@nextspace/core/rel
 import {inheritedCalDavTags,taskCategoryOptions} from '@nextspace/core/known-tags.mjs'
 import {normalizeCalDavTags} from '@nextspace/core/caldav-tags.mjs'
 import {creationAccess} from '@nextspace/core/creation-access.mjs'
-import {canRetryRecordEdit,deckDescriptionMatches,matchesDeckDescriptionDraft,recoverLocalEdit} from '@nextspace/core/record-edits.mjs'
+import {canRetryRecordEdit,deckDateRangeMatches,deckDescriptionMatches,matchesDeckDescriptionDraft,recoverLocalEdit} from '@nextspace/core/record-edits.mjs'
 import {calendarContentEquivalent,calendarDeletePreflight} from '@nextspace/nextcloud-client/calendar-representation.mjs'
 import {normalizeEventDetails,normalizeEventReminders,linkedEventDescription,newEventDetails} from '@nextspace/core/event-details.mjs'
 import {normalizeEventAttendees,normalizeEventParticipation,eventSchedulingAccess} from '@nextspace/core/event-scheduling.mjs'
@@ -68,9 +69,20 @@ import {restoreUnscheduledPresentation,changeUnscheduledPresentation,unscheduled
 import {createRelationPickerIndex} from '@nextspace/core/relation-picker.mjs'
 import {mergeDavDelta} from '@nextspace/nextcloud-client/dav-delta-policy.mjs'
 import {isWeekendDateKey,normalizeWeekendMask,setWeekendDay} from '@nextspace/core/weekend-days.mjs'
-import {workCompletionVisible,normalizeCompletedDays,normalizeCalendarHistoryDays,normalizeCalendarWindow} from '@nextspace/core/history.mjs'
+import {workCompletionVisible,normalizeCompletedDays,normalizeCalendarHistoryDays,normalizeCalendarWindow,savedCalendarPanWindow} from '@nextspace/core/history.mjs'
 const output = value => ({output: value})
 const operations = new Map([
+  ['calendar.savedPanWindow',{fields:['first','last'],run:(_,input)=>{
+    const range=savedCalendarPanWindow(+new Date(input.first+'T00:00:00'),+new Date(input.last+'T00:00:00'))
+    return output(range?[localDay(new Date(range.from)),localDay(new Date(range.to))]:null)
+  }}],
+  ['presentation.repeatHostPublication',{fields:['incoming'],run:(state,input)=>{
+    const snapshot=fields=>({...createEmptyState(),connection:state.connection,...fields})
+    const incoming=snapshot(input.incoming)
+    const first=mergeBackgroundState(snapshot(state.before),snapshot(state.current),incoming,[],{reuseUnchanged:true}).state
+    const second=mergeBackgroundState(incoming,first,incoming,[],{reuseUnchanged:true}).state
+    return output([first.records,second.records])
+  }}],
   ['calendar.resize',{fields:['edge','days','minutes'],run:(record,input)=>output(calendarMoveEdit(record,input.days,input.minutes,input.edge))}],
   ['list.dueGroups',{fields:[],run:state=>{
     const date=calendarDateContext({now:state.today+'T12:00:00Z',timeZone:state.timeZone})
@@ -98,6 +110,7 @@ const operations = new Map([
     return output({matchesTarget:next.records[0].nativeDependencies[0]===target.id,registered:next.workspace.identities.length})
   }}],
   ['caldav.normalizeTags',{fields:[],run:state=>output(normalizeCalDavTags(state.tags)??null)}],
+  ['deck.dateRangeMatches',{fields:[],run:state=>output(deckDateRangeMatches(state.saved,state.current))}],
   ['deck.descriptionMatches',{fields:[],run:state=>output(deckDescriptionMatches(state.baseDescription,state.current.description))}],
   ['deck.descriptionDraftMatches',{fields:[],run:state=>output(matchesDeckDescriptionDraft(state.baseline,state.current,state.scope))}],
   ['creation.inheritedCalDavTags',{fields:[],run:state=>output(inheritedCalDavTags(state.record))}],
@@ -206,7 +219,7 @@ const operations = new Map([
   ['sync.presentation', {fields:[], run:state=>output(syncPresentationState(state))}],
   ['sync.settings', {fields: [], run: state => output(normalizeSyncSettings(state))}],
   ['sync.validateSettings', {fields: [], run: state => output(validateSyncSettings(state))}],
-  ['sync.due', {fields: ['now','includeOthers'], optionalFields: ['independentAccessSources'], run: (state,input) => output(dueSyncSources(state.settings,state.statuses,state.lastAttempts,input.now,{includeOthers:input.includeOthers,independentAccessSources:input.independentAccessSources}))}],
+  ['sync.due', {fields: ['now','includeOthers'], optionalFields: ['independentAccessSources','foregroundEntry'], run: (state,input) => output(dueSyncSources(state.settings,state.statuses,state.lastAttempts,input.now,{includeOthers:input.includeOthers,independentAccessSources:input.independentAccessSources,foregroundEntry:input.foregroundEntry}))}],
   ['sync.stale', {fields: ['now'], run: (state,input) => output(sourceSyncStale(state.statuses,state.settings,input.now))}],
   ['sources.select', {fields: [], run: state => output(sourceSelection(state))}],
   ['sources.cachedResource', {fields: ['locator','serverUrl'], run: (state,input) => output(checkedResourceEntry(state,input.locator,input.serverUrl))}],

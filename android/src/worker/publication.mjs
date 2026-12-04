@@ -22,7 +22,7 @@ function sameSourceAccess(before,after){
   })
 }
 export const sameSyncControls=(before,after)=>equalExcept(before,after,['activity','continuingSources'])
-const noRows=patch=>patch?.upserts?.length===0&&patch.removed?.length===0&&!Object.hasOwn(patch,'order')
+const noRows=patch=>patch?.upserts?.length===0&&patch.removed?.length===0&&!Object.hasOwn(patch,'order')&&!Object.hasOwn(patch,'appended')
 function healthyProgress(before,after){
   return Number.isSafeInteger(after.revision)&&before.revision===after.revision&&
     after.connection?.connected===true&&Boolean(after.connection.serverUrl&&after.connection.username)&&
@@ -54,9 +54,16 @@ function difference(previous,next){
     }
     if(index===next.length)return {upserts,removed:[]}
   }
-  const old=new Map(),order=next.map(item=>item.id),current=new Set(order),removed=[]
+  const old=new Map(),current=new Set(next.map(item=>item.id)),removed=[]
   for(const item of previous){old.set(item.id,item);if(!current.has(item.id))removed.push(item.id)}
-  return {upserts:next.filter(item=>!jsonEqual(old.get(item.id),item)),removed,order}
+  const upserts=next.filter(item=>!jsonEqual(old.get(item.id),item))
+  // Creations append their pending row. Deletions preserve the order of every
+  // remaining row. Only send the full order when the surviving rows moved.
+  let position=0
+  for(const item of previous){
+    if(current.has(item.id)&&next[position++]?.id!==item.id)return {upserts,removed,order:next.map(row=>row.id)}
+  }
+  return position===next.length?{upserts,removed}:{upserts,removed,appended:next.slice(position).map(row=>row.id)}
 }
 export function createPublisher(){
   let previous,epoch=0,seq=0
@@ -83,7 +90,8 @@ export function createPublicState(){
   }
   function arrayPatch(previous,patch){
     if(!patch||!Array.isArray(patch.upserts)||!Array.isArray(patch.removed))throw fail('Invalid background state patch.','FORMAT')
-    if(!patch.order&&!patch.removed.length){
+    if(patch.appended!==undefined&&(!Array.isArray(patch.appended)||patch.order))throw fail('Invalid background record order.','FORMAT')
+    if(!patch.order&&!patch.removed.length&&!patch.appended){
       const index=positionsFor(previous)
       if(index.size===previous.length){
         if(!patch.upserts.length)return previous
@@ -98,7 +106,7 @@ export function createPublicState(){
       }
     }
     const values=new Map();for(const item of previous)values.set(item.id,item);for(const id of patch.removed)values.delete(id);for(const item of patch.upserts)values.set(item.id,item)
-    const order=patch.order||previous.map(item=>item.id).filter(id=>values.has(id))
+    const order=patch.order||[...previous.map(item=>item.id).filter(id=>values.has(id)),...(patch.appended||[])]
     if(new Set(order).size!==order.length||order.length!==values.size||order.some(id=>!values.has(id)))throw fail('Incomplete background record order.','FORMAT')
     return order.map(id=>values.get(id))
   }

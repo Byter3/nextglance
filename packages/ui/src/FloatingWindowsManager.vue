@@ -14,17 +14,31 @@ const options=shallowRef<FloatingWindowOptions>({})
 const editing=ref(''), pending=ref(false), error=ref('')
 const tabs=['Sources','Filters','Layout','Creation'] as const
 const tab=ref<typeof tabs[number]>('Sources')
-const pageNames:Record<PlannerView,string>={overview:'Overview',calendar:'Calendar',timeline:'Timeline',board:'Board',list:'List'}
-const kinds=['event','task','card'] as const
+const pageNames:Record<PlannerView,string>={overview:'Overview',calendar:'Calendar',timeline:'Timeline',board:'Board',list:'List',notes:'Notes'}
+const kinds=['event','task','card','note'] as const
+const availableKinds=computed(()=>kinds.filter(kind=>page.value==='notes'?kind==='note':kind!=='note'&&(page.value!=='board'||kind!=='event')))
 type Kind=typeof kinds[number]
-const kindNames={event:'Calendar events',task:'Tasks',card:'Deck cards'}
-const destinationNames={event:'Calendar',task:'Task list',card:'Deck board and stack'}
+const kindNames={event:'Calendar events',task:'Tasks',card:'Deck cards',note:'Notes'}
+const destinationNames={event:'Calendar',task:'Task list',card:'Deck board and stack',note:'Notes folder'}
 function scopeName(id:string) {return catalog.value?.spaces.find(space=>space.id===id)?.title||(id==='all'?'My overview':'Unavailable Space')}
 const suggestedTitle=computed(()=>scopeName(scope.value)+' · '+pageNames[page.value])
 const input=computed(()=>({title:title.value.trim()||suggestedTitle.value,page:page.value,scopeId:scope.value,...(Object.keys(options.value).length?{options:options.value}:{})}))
 const draft=computed(()=>normalizeFloatingWindowDraft(input.value))
 const config=computed(()=>floatingWindowConfig(input.value,'settings'))
-const choices=computed(()=>catalog.value?floatingEditorChoices(catalog.value,config.value):undefined)
+const noteTags=shallowRef<FloatingWindowCatalog['tags']>()
+watch([page,tab],async([view,section],_,cleanup)=>{
+  let active=true;cleanup(()=>{active=false})
+  if(view!=='notes'||section!=='Filters'||!props.api.listNoteTags)return
+  try{
+    const tags=await props.api.listNoteTags()
+    if(active)noteTags.value=tags.map(({title,color})=>({title,color}))
+  }catch{/* Saved selection stays available offline. */}
+},{immediate:true})
+const choices=computed(()=>{
+  const current=catalog.value
+  if(!current)return undefined
+  return floatingEditorChoices(page.value==='notes'?{...current,tags:noteTags.value??current.noteTags??[]}:current,config.value)
+})
 const signature=computed(()=>JSON.stringify([title.value,page.value,scope.value,options.value]))
 const baseline=ref(signature.value)
 const dirty=computed(()=>signature.value!==baseline.value)
@@ -33,6 +47,13 @@ let alive=true
 onBeforeUnmount(()=>{alive=false})
 function setOption<K extends keyof FloatingWindowOptions>(key:K,value:FloatingWindowOptions[K]){
   options.value={...options.value,[key]:value}
+}
+function changePage(next:PlannerView){
+  if(page.value==='notes'||next==='notes'){
+    const {noteId,kinds,statusIds,assignment,dateRange,groupBy,creationDefaults,...shared}=options.value
+    options.value=shared
+  }
+  page.value=next
 }
 function selectValue(event:Event){return (event.target as HTMLSelectElement).value}
 function checked(event:Event){return (event.target as HTMLInputElement).checked}
@@ -118,11 +139,11 @@ function savedAction(id:string,remove=false){
       <label>Name<input v-model="title" maxlength="80" :placeholder="suggestedTitle"/></label>
       <div class="form-two">
         <label>Space<select v-model="scope"><option v-if="!catalog.spaces.some(space=>space.id===scope)" :value="scope">Unavailable Space</option><option v-for="space in catalog.spaces" :key="space.id" :value="space.id">{{space.title}}</option></select></label>
-        <label>Page<select v-model="page"><option v-for="view in floatingWindowPages" :key="view" :value="view">{{pageNames[view]}}</option></select></label>
+        <label>Page<select :value="page" @change="changePage(selectValue($event) as PlannerView)"><option v-for="view in floatingWindowPages" :key="view" :value="view">{{pageNames[view]}}</option></select></label>
       </div>
       <nav class="window-sections" aria-label="Window options"><button v-for="name in tabs" :key="name" type="button" :aria-pressed="tab===name" @click="tab=name">{{name}}</button></nav>
       <section v-if="tab==='Sources'" class="window-options" aria-label="Source settings">
-        <fieldset><legend>Item types</legend><div class="inline-choices"><label v-for="kind in kinds.filter(item=>page!=='board'||item!=='event')" :key="kind" class="option"><input type="checkbox" :checked="config.kinds.includes(kind)" @change="toggleKind(kind,$event)"/>{{kindNames[kind]}}</label></div></fieldset>
+        <fieldset v-if="page!=='notes'"><legend>Item types</legend><div class="inline-choices"><label v-for="kind in availableKinds" :key="kind" class="option"><input type="checkbox" :checked="config.kinds.includes(kind)" @change="toggleKind(kind,$event)"/>{{kindNames[kind]}}</label></div></fieldset>
         <fieldset><legend>Sources in this Space</legend><div class="inline-choices"><label class="option"><input type="radio" name="windowSources" :checked="config.sourceMode==='all'" @change="setSourceMode(false)"/>All sources</label><label class="option"><input type="radio" name="windowSources" :checked="config.sourceMode==='selected'" @change="setSourceMode(true)"/>Selected sources</label></div>
           <div v-if="config.sourceMode==='selected'" class="choice-list">
             <label v-for="source in choices.sources" :key="source.id" class="option"><input type="checkbox" :checked="config.collectionIds.includes(source.id)" @change="toggleId('collectionIds',source.id,$event)"/><i v-if="source.color" :style="{background:source.color}"/><span>{{source.title}} <small>{{source.detail}}</small></span></label>
@@ -132,16 +153,16 @@ function savedAction(id:string,remove=false){
       </section>
       <section v-else-if="tab==='Filters'" class="window-options" aria-label="Filter settings">
         <label>Search text<input type="search" maxlength="2000" :value="options.query??''" @input="setOption('query',selectValue($event))"/></label>
-        <div class="form-two"><label>Assignment<select :value="config.assignment" @change="setOption('assignment',selectValue($event) as 'all'|'me')"><option value="all">Everyone</option><option value="me">Me</option></select></label>
+        <div v-if="page!=='notes'" class="form-two"><label>Assignment<select :value="config.assignment" @change="setOption('assignment',selectValue($event) as 'all'|'me')"><option value="all">Everyone</option><option value="me">Me</option></select></label>
           <label>Dates<select :value="config.dateRange" @change="setOption('dateRange',selectValue($event) as typeof config.dateRange)"><option value="all">All dates</option><option value="today">Today</option><option value="week">Next 7 days</option><option value="month">Next 31 days</option><option value="overdue">Overdue</option></select></label></div>
-        <div class="inline-choices"><label class="option"><input type="checkbox" :checked="config.includeUnassigned" @change="setOption('includeUnassigned',checked($event))"/>Include unassigned</label><label class="option"><input type="checkbox" :checked="config.showCompleted" @change="setOption('showCompleted',checked($event))"/>Show completed work</label></div>
-        <details><summary>Unified statuses <small>{{config.statusIds.length||'All'}}</small></summary><div class="choice-list"><label v-for="status in choices.statuses" :key="status.id" class="option"><input type="checkbox" :checked="config.statusIds.includes(status.id)" @change="toggleId('statusIds',status.id,$event)"/><i v-if="status.color" :style="{background:status.color}"/>{{status.title}}</label><small v-if="!choices.statuses.length">No statuses available.</small></div></details>
+        <div v-if="page!=='notes'" class="inline-choices"><label class="option"><input type="checkbox" :checked="config.includeUnassigned" @change="setOption('includeUnassigned',checked($event))"/>Include unassigned</label><label class="option"><input type="checkbox" :checked="config.showCompleted" @change="setOption('showCompleted',checked($event))"/>Show completed work</label></div>
+        <details v-if="page!=='notes'"><summary>Unified statuses <small>{{config.statusIds.length||'All'}}</small></summary><div class="choice-list"><label v-for="status in choices.statuses" :key="status.id" class="option"><input type="checkbox" :checked="config.statusIds.includes(status.id)" @change="toggleId('statusIds',status.id,$event)"/><i v-if="status.color" :style="{background:status.color}"/>{{status.title}}</label><small v-if="!choices.statuses.length">No statuses available.</small></div></details>
         <details><summary>Tags <small>{{config.tagNames.length||'All'}}</small></summary><div class="choice-list"><label v-for="tag in choices.tags" :key="tag.id" class="option"><input type="checkbox" :checked="config.tagNames.includes(tag.id)" @change="toggleId('tagNames',tag.id,$event)"/><i v-if="tag.color" :style="{background:tag.color}"/>{{tag.title}}</label><small v-if="!choices.tags.length">No tags available.</small></div></details>
         <div v-if="choices.savedGroups.length" class="inline-choices">Saved group filter · {{choices.savedGroups.join(', ')}} <button class="text-button" type="button" @click="setOption('projectIds',[])">Clear group filter</button></div>
       </section>
       <section v-else-if="tab==='Layout'" class="window-options" aria-label="Display settings">
         <label v-if="page==='calendar'||page==='overview'">Calendar layout<select :value="page==='overview'&&config.calendarLayout!=='day'?'week':config.calendarLayout" @change="setOption('calendarLayout',selectValue($event) as typeof config.calendarLayout)"><option v-if="page==='calendar'" value="agenda">Agenda</option><option value="day">Today</option><option value="week">Week</option><option v-if="page==='calendar'" value="month">Month</option></select></label>
-        <div class="form-two"><label>Group by<select :value="config.groupBy" @change="setOption('groupBy',selectValue($event) as typeof config.groupBy)"><option value="planner">App hierarchy</option><option value="date">Date</option><option value="source">Source</option><option value="status">Status</option><option value="none">None</option><option v-if="config.groupBy==='project'" value="project">Saved grouping</option></select></label>
+        <div v-if="page!=='notes'" class="form-two"><label>Group by<select :value="config.groupBy" @change="setOption('groupBy',selectValue($event) as typeof config.groupBy)"><option value="planner">App hierarchy</option><option value="date">Date</option><option value="source">Source</option><option value="status">Status</option><option value="none">None</option><option v-if="config.groupBy==='project'" value="project">Saved grouping</option></select></label>
           <label>Sort<select :value="config.sort" @change="setOption('sort',selectValue($event) as typeof config.sort)"><option value="date">Date</option><option value="title">Title</option></select></label></div>
         <label v-if="page==='board'&&config.groupBy==='status'">Board statuses<select :value="config.boardMode" @change="setOption('boardMode',selectValue($event) as typeof config.boardMode)"><option value="auto">Follow the main Board</option><option value="native">Deck stacks and task statuses</option><option value="unified">Unified statuses</option></select></label>
         <label v-if="page==='board'" class="option"><input type="checkbox" :checked="config.groupLinkedTasks" @change="setOption('groupLinkedTasks',checked($event))"/>Group linked tasks with Deck cards</label>
@@ -151,7 +172,7 @@ function savedAction(id:string,remove=false){
         <label>Background transparency <output>{{config.transparency}}%</output><input type="range" min="0" max="50" aria-label="Background transparency" :value="config.transparency" @input="setOption('transparency',Number(selectValue($event)))"/></label>
       </section>
       <section v-else class="window-options" aria-label="Creation destinations">
-        <label v-for="kind in kinds" :key="kind">{{destinationNames[kind]}}<select :value="destinationIndex(kind)" @change="changeDestination(kind,$event)"><option :value="-1">Choose when creating</option><option v-for="(row,index) in choices.destinations[kind]" :key="index" :value="index">{{row.title}}</option></select></label>
+        <label v-for="kind in availableKinds" :key="kind">{{destinationNames[kind]}}<select :value="destinationIndex(kind)" @change="changeDestination(kind,$event)"><option :value="-1">Choose when creating</option><option v-for="(row,index) in choices.destinations[kind]" :key="index" :value="index">{{row.title}}</option></select></label>
       </section>
       <div class="form-actions"><button v-if="editing" class="button" type="button" :disabled="pending" @click="switchDraft()">Cancel</button><button type="submit" class="button primary" :disabled="pending||!draft"><Check v-if="editing" :size="16"/><Plus v-else :size="16"/>{{editing?'Save changes':'Create window'}}</button></div>
     </form>

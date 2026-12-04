@@ -54,6 +54,19 @@ try {
   },fixture)
   await page.goto(origin)
   const view = page.locator('.calendar-view')
+  await page.setViewportSize({width:411,height:860})
+  const narrow = await view.evaluate(el=>{
+    const pane = selector=>el.querySelector(selector).getBoundingClientRect().width
+    const timed = el.querySelector('.calendar-times-scroll')
+    return {visible:pane('.calendar-main'),timed:pane('.calendar-times-scroll'),
+      allDay:pane('.calendar-all-day-viewport'),heading:pane('.calendar-heading-viewport'),
+      canvas:timed.scrollWidth}
+  })
+  assert.ok(narrow.visible<=411 && narrow.visible>0)
+  assert.ok(Math.abs(narrow.timed-narrow.visible)<1)
+  assert.ok(narrow.heading<=narrow.timed+1 && Math.abs(narrow.allDay-narrow.heading)<1)
+  assert.ok(narrow.canvas>narrow.timed,'Dates outside the phone viewport remain reachable by panning')
+  await page.setViewportSize({width:1700,height:1200})
   const item = (id,kind='.calendar-event') => view.locator(kind+'[data-record-id="'+id+'"]')
   const grip = (id,edge,kind) => item(id,kind).locator('.calendar-grip.'+edge)
   const width = () => view.locator('.calendar-day-track').first().evaluate(el => el.getBoundingClientRect().width)

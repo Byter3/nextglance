@@ -65,6 +65,8 @@ function fixture({sourceBlocked, authBlocked, saveBlocked, reconcileBlocked, rec
 const timelineRange = {from:Date.parse('2026-11-12T00:00:00Z'),to:Date.parse('2026-11-19T00:00:00Z'),collectionIds:['calendar']}
 const olderRange = {from:Date.parse('2026-09-01T00:00:00Z'),to:Date.parse('2026-09-08T00:00:00Z'),collectionIds:['calendar']}
 const quietSettings = {caldavMinutes:0,deckMinutes:0,wifiOnly:false,calendarHistoryDays:14}
+const alwaysEnabled = ['notes', 'collectives']
+const calendarAndOther = ['tasks', 'calendar', ...alwaysEnabled]
 const fixtureCalendar = {id:'calendar',source:'calendar',title:'Calendar'}
 const fixtureEvent = (id, title, date) => ({id,source:'calendar',kind:'event',title,collectionId:'calendar',start:`${date}T08:00:00Z`,end:`${date}T09:00:00Z`})
 const calendarResult = records => ({records,collections:[fixtureCalendar],statuses:[{source:'calendar',state:'connected',count:records.length}]})
@@ -171,7 +173,7 @@ test('direct manual refresh resumes unfinished families after widget setup and j
   await f.api.setAppActive(true)
   const resume=f.api.resumeSync('resume');await resumed.promise
   const tap=f.api.refresh();await flush()
-  assert.deepEqual(f.counts().nativeReads,[SOURCES,SOURCES.filter(source=>source!=='notes')])
+  assert.deepEqual(f.counts().nativeReads,[SOURCES,SOURCES], 'The new foreground session checks Notes again and joins the unfinished manual request')
   hold.resolve()
   const [,complete]=await Promise.all([resume,tap])
   assert.ok(complete.statuses.every(status=>status.state==='connected'))
@@ -265,6 +267,52 @@ test('a changed family stays pending until the local source commit even when the
   assert.ok(!(await f.api.getState()).statuses.find(row=>row.source==='notes').cached)
 })
 
+for (const first of ['open', 'manual']) test(`manual Refresh and opening Android share one five-source pass when ${first} starts first`, {timeout: 5000}, async t => {
+  const entered = deferred(), release = deferred()
+  const f = fixture({authorizationMethod: 'direct', sourceRead: async () => {
+    entered.resolve()
+    await release.promise
+    return clone(f.data)
+  }})
+  t.after(() => {release.resolve(); f.api.dispose()})
+  await f.api.getState(); await flush()
+  const initial = first === 'open' ? f.api.resumeSync('open') : f.api.refresh()
+  await entered.promise
+  const joining = first === 'open' ? f.api.refresh() : f.api.resumeSync('open')
+  await flush()
+  assert.deepEqual(f.counts().nativeReads, [SOURCES])
+  assert.ok((await f.api.getState()).deviceSync.activity)
+  release.resolve()
+  await Promise.all([initial, joining]); await flush()
+  assert.deepEqual(f.counts().nativeReads, [SOURCES])
+  assert.ok((await f.api.getState()).statuses.every(status => status.state === 'connected' && !status.cached))
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining, [])
+})
+
+test('a late manual Refresh joins the foreground commit while Android confirms its source receipt', {timeout: 5000}, async t => {
+  const confirming = deferred(), release = deferred(), f = fixture({authorizationMethod: 'direct'})
+  t.after(() => {release.resolve(); f.api.dispose()})
+  const receipts = []
+  f.native.confirmSourceReads = async ({sources}) => {
+    receipts.push(sources)
+    confirming.resolve()
+    await release.promise
+  }
+  await f.api.getState(); await flush()
+  f.data.records.find(row => row.source === 'calendar').title = 'Revised before opening'
+  await f.api.resumeSync('open'); await confirming.promise
+  const saved = checkedSourceCache(f.values.get(cacheKey(A)),cacheKey(A))
+  assert.ok(saved.records.some(row => row.title === 'Revised before opening'))
+  const joining = f.api.refresh()
+  await flush()
+  assert.deepEqual(f.counts().nativeReads, [SOURCES])
+  release.resolve(); await joining; await flush()
+  assert.deepEqual(receipts, [SOURCES])
+  assert.deepEqual(f.counts().nativeReads, [SOURCES])
+  assert.ok((await f.api.getState()).statuses.every(status => status.state === 'connected' && !status.cached))
+  assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining, [])
+})
+
 test('a fresh direct controller resumes a durable interrupted request and checks Wi-Fi first',async t=>{
   let wifi=false
   const f=fixture({settings:{...quietSettings,wifiOnly:true},authorizationMethod:'direct',networkStatus:async()=>({connected:true,connectionType:wifi?'wifi':'cellular'})})
@@ -274,7 +322,7 @@ test('a fresh direct controller resumes a durable interrupted request and checks
   await f.api.getState();await flush()
   await f.api.resumeSync('open');await flush();assert.deepEqual(f.counts().nativeReads,[])
   wifi=true;await f.api.resumeSync('online');await flush()
-  assert.deepEqual(f.counts().nativeReads,[remaining])
+  assert.deepEqual(f.counts().nativeReads,[SOURCES], 'The enabled Notes family is also verified for this foreground session')
   assert.deepEqual(f.values.get(manualRefreshKey(A)).remaining,[])
 })
 
@@ -300,12 +348,34 @@ test('date navigation reads an older Calendar range on demand without broad sour
   }}})
   t.after(()=>f.api.dispose())
   await f.api.getState(); await f.api.resumeSync('open'); await flush()
-  await f.api.readCalendarWindow(timelineRange)
-  const result = await f.api.readCalendarWindow(oldWindow)
+  const readsOnOpen = f.counts().nativeReads.length
+  assert.equal(await f.api.readCalendarWindow({...timelineRange,changesOnly:true}),null)
+  assert.ok((await f.api.readCalendarWindow(timelineRange)).records.length)
+  const result = await f.api.readCalendarWindow({...oldWindow,changesOnly:true})
   assert.ok(result.records.some(row=>row.title==='Old event'))
-  await f.api.readCalendarWindow(oldWindow)
+  assert.equal(await f.api.readCalendarWindow({...oldWindow,changesOnly:true}),null)
+  assert.ok((await f.api.readCalendarWindow(oldWindow)).records.some(row=>row.title==='Old event'))
   assert.deepEqual(requests,[{scope:{...oldWindow,collectionIds:['calendar']},sources:['calendar']}])
-  assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal(f.counts().nativeReads.length, readsOnOpen)
+})
+
+test('joined Calendar readers independently receive their requested result when a scan returns no sources',async t=>{
+  const started=deferred(), finish=deferred()
+  let requests=0
+  const f=fixture({settings:quietSettings,nativeClient:{readTimeline:async()=>{
+    requests++;started.resolve();return finish.promise
+  }}})
+  t.after(()=>{finish.resolve({records:[],collections:[],statuses:[]});f.api.dispose()})
+  await f.api.getState();await f.api.resumeSync('open');await flush()
+  const changes=f.api.readCalendarWindow({...olderRange,changesOnly:true})
+  await started.promise
+  const normal=f.api.readCalendarWindow(olderRange)
+  await flush()
+  finish.resolve({records:[],collections:[],statuses:[]})
+  assert.equal(await changes,null)
+  assert.ok((await normal).records.length)
+  assert.equal(requests,1)
+  await assert.rejects(f.api.readCalendarWindow({from:2,to:1,changesOnly:true}),{code:'VALIDATION'})
 })
 
 test('a planner sync tied to a saved checklist reservation rejects another account before any read', async t => {
@@ -425,11 +495,11 @@ test('verified ordinary Calendar creation succeeds while planner data and the so
   sourceBlocked.resolve();plannerLoadBlocked.resolve();await flush()
   const ready=await f.api.getState()
   assert.equal(ready.deviceSync.restoring,false)
-  assert.deepEqual(new Set(ready.nativeWriteSources),new Set(['tasks','calendar','deck']))
+  assert.deepEqual(new Set(ready.nativeWriteSources),new Set(SOURCES))
   assert.equal(ready.records.find(item=>item.id==='tasks').body,'Description from the durable source archive')
   assert.equal(ready.collections.find(item=>item.id==='calendar').title,'Verified calendar')
   assert.equal(ready.records.filter(item=>item.id===event.id).length,1)
-  assert.deepEqual(f.counts().nativeReads,[])
+  assert.deepEqual(f.counts().nativeReads,[alwaysEnabled])
   assert.equal(checks.length,1)
 })
 
@@ -511,7 +581,7 @@ test('cold saved launch and durable restore preserve historical status and count
   assert.ok(restored.records.every(record=>record.readonly));assert.equal(restored.connection.connected,false)
   assert.deepEqual(restored.nativeWriteSources,[]);assert.deepEqual(restored.nativeOperations,[])
   await f.api.resumeSync('open');await flush()
-  assert.deepEqual(f.counts().nativeReads,[],'Recent saved Notes and Collectives also avoid redundant content scans')
+  assert.deepEqual(f.counts().nativeReads,[SOURCES], 'Recent successful status is historical until each enabled source is checked on open')
   assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1)
 })
 
@@ -526,7 +596,7 @@ test('offline startup schedules saved job preferences before stalled archive res
   assert.deepEqual(current.nativeWriteSources,[])
 })
 
-for (const policy of ['offline','wifi']) for (const minutes of [0,60]) test(`${policy} entry resumes access and planner checks without scanning ${minutes}-minute fresh sources`,async t=>{
+for (const policy of ['offline','wifi']) for (const minutes of [0,60]) test(`${policy} entry resumes enabled sources once with ${minutes}-minute settings`,async t=>{
   let network=policy==='offline'?{connected:false,connectionType:'none'}:{connected:true,connectionType:'cellular'},accesses=0
   const auth=deferred(),f=fixture({authBlocked:auth,settings:{caldavMinutes:minutes,deckMinutes:minutes,wifiOnly:policy==='wifi'},networkStatus:async()=>network,nativeClient:{
     readSourceAccess:async({onCollections})=>{accesses++;onCollections({sources:['tasks','calendar','deck'],collections:f.data.collections.filter(value=>['tasks','calendar','deck'].includes(value.source))});return {errors:[]}},
@@ -535,16 +605,18 @@ for (const policy of ['offline','wifi']) for (const minutes of [0,60]) test(`${p
   await f.api.getState();await f.api.resumeSync('open');await flush()
   const saved=await f.api.getState()
   assert.equal(f.counts().authReads,0);assert.equal(f.counts().plannerReads,0);assert.equal(accesses,0)
+  assert.equal(Boolean(saved.deviceSync.waitingForWifi),policy==='wifi')
   assert.deepEqual(saved.nativeWriteSources,[]);assert.deepEqual(saved.nativeOperations,[])
   assert.equal(saved.deviceSync.foregroundError,undefined);assert.equal(saved.deviceSync.background.error,undefined)
   network={connected:true,connectionType:'wifi'}
   await Promise.all([f.api.resumeSync('online'),f.api.resumeSync('online')]);await flush()
   assert.equal(f.counts().authReads,1);assert.deepEqual((await f.api.getState()).nativeWriteSources,[])
   auth.resolve();await flush()
-  assert.equal(f.counts().plannerReads,1);assert.equal(accesses,1);assert.deepEqual(f.counts().nativeReads,[])
-  assert.deepEqual((await f.api.getState()).nativeWriteSources,['tasks','calendar','deck'])
+  assert.equal(f.counts().plannerReads,1);assert.equal(accesses, minutes ? 0 : 1);assert.deepEqual(f.counts().nativeReads,[minutes ? SOURCES : alwaysEnabled])
+  assert.ok(!(await f.api.getState()).deviceSync.waitingForWifi)
+  assert.deepEqual(new Set((await f.api.getState()).nativeWriteSources),new Set(SOURCES))
   await f.api.resumeSync('online');await f.api.resumeSync('timer');await flush()
-  assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1);assert.equal(accesses,1)
+  assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1);assert.equal(accesses, minutes ? 0 : 1)
 })
 
 test('online callbacks queued during a stale disconnected response trigger one foreground recovery',async t=>{
@@ -555,7 +627,7 @@ test('online callbacks queued during a stale disconnected response trigger one f
   await Promise.all([f.api.resumeSync('online'),f.api.resumeSync('online'),f.api.resumeSync('online')])
   assert.equal(checks,1);first.resolve({connected:false});await flush()
   assert.equal(checks,2);assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1);assert.equal(accesses,1)
-  assert.deepEqual(f.counts().nativeReads,[])
+  assert.deepEqual(f.counts().nativeReads,[alwaysEnabled])
 })
 
 for (const wifiOnly of [false,true]) test(`deferred entry honors the latest ${wifiOnly?'Wi-Fi-only':'unrestricted'} policy`,async t=>{
@@ -566,7 +638,7 @@ for (const wifiOnly of [false,true]) test(`deferred entry honors the latest ${wi
   network={connected:true,connectionType:'cellular'};await f.api.resumeSync('online');await flush()
   assert.equal(f.counts().authReads,wifiOnly?0:1);assert.equal(accesses,wifiOnly?0:1)
   if(wifiOnly){network={connected:true,connectionType:'wifi'};await f.api.resumeSync('online');await flush()}
-  assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1);assert.equal(accesses,1);assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1);assert.equal(accesses,1);assert.deepEqual(f.counts().nativeReads,[alwaysEnabled])
 })
 
 test('foreground check error survives background status publication and clears after recovery',async t=>{
@@ -581,7 +653,7 @@ test('foreground check error survives background status publication and clears a
   assert.match(failed.deviceSync.foregroundError,/timed out/)
   fail=false;await f.api.resumeSync('online');await flush()
   assert.equal((await f.api.getState()).deviceSync.foregroundError,undefined)
-  assert.equal(f.counts().plannerReads,1);assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal(f.counts().plannerReads,1);assert.deepEqual(f.counts().nativeReads,[alwaysEnabled])
 })
 
 test('successful manual authorization clears an earlier foreground check error',async t=>{
@@ -635,16 +707,20 @@ test('fresh source reads replace cached provenance without advancing untouched s
   assert.deepEqual(refreshed.statuses.map(status=>status.lastSyncedAt),saved.statuses.map(status=>status.lastSyncedAt))
 })
 
-for (const minutes of [0,15]) test(`independent access enables preflighted creation with fresh cached content and ${minutes}-minute automatic reads`,async t=>{
+for (const minutes of [0,15]) test(`destination discovery enables preflighted creation during ${minutes}-minute foreground content checks`,async t=>{
   const pendingOther=deferred();let accesses=0,attempts=0
-  const f=fixture({settings:{caldavMinutes:minutes,deckMinutes:minutes,wifiOnly:false},sourceRead:async()=>pendingOther.promise,nativeClient:{
+  const f=fixture({settings:{caldavMinutes:minutes,deckMinutes:minutes,wifiOnly:false},sourceRead:async input=>{
+    const sources = ['tasks','calendar','deck'].filter(source => input.sources.includes(source))
+    if (sources.length) input.onCollections({sources,collections:f.data.collections.filter(value => sources.includes(value.source))})
+    return pendingOther.promise
+  },nativeClient:{
     readSourceAccess:async({onCollections})=>{accesses++;const collections=f.data.collections.filter(value=>['tasks','calendar','deck'].includes(value.source));onCollections({sources:['tasks','calendar','deck'],collections});return {collections,verifiedSources:['tasks','calendar','deck'],errors:[]}},
     createEvent:async()=>{attempts++;throw Object.assign(new Error('Fixture target preflight'),{code:'FIXTURE_PREFLIGHT'})},
   }})
   t.after(()=>{pendingOther.resolve({records:[],collections:[],statuses:[]});f.api.dispose()})
   await f.api.getState();await f.api.resumeSync('open');await flush()
-  assert.equal(accesses,1)
-  assert.deepEqual(f.counts().nativeReads,[],'Recent saved sources do not need a full scan solely to verify access')
+  assert.equal(accesses,minutes ? 0 : 1, 'A verified content listing already supplies access evidence')
+  assert.deepEqual(f.counts().nativeReads,[minutes ? SOURCES : alwaysEnabled])
   const state=await f.api.getState();assert.deepEqual(state.nativeWriteSources,['tasks','calendar','deck'])
   assert.equal(state.statuses.find(value=>value.source==='calendar').lastSyncedAt,new Date(start).toISOString())
   assert.equal(state.statuses.find(value=>value.source==='calendar').state,'connected')
@@ -1131,15 +1207,15 @@ test('open/resume signals coalesce planner pulls and due refresh retains all uns
   await f.api.getState(); await flush(); const before = await f.api.getState()
   await Promise.all([f.api.resumeSync('open'), f.api.resumeSync('resume'), f.api.resumeSync('online')]); await flush()
   assert.equal(f.counts().plannerReads, 1)
-  assert.deepEqual(f.counts().nativeReads, [['tasks', 'calendar']])
+  assert.deepEqual(f.counts().nativeReads, [calendarAndOther])
   const after = await f.api.getState()
   assert.deepEqual(after.records.filter(record => record.source === 'deck'), before.records.filter(record => record.source === 'deck'))
   assert.deepEqual(after.statuses.find(status => status.source === 'deck'), before.statuses.find(status => status.source === 'deck'))
   await f.api.resumeSync('timer'); await flush(); assert.equal(f.counts().plannerReads, 1)
-  f.advance(31_000); await f.api.resumeSync('resume'); await flush(); assert.equal(f.counts().plannerReads, 2)
+  f.advance(31_000); await f.api.resumeSync('resume'); await flush(); assert.equal(f.counts().plannerReads, 1)
 })
 
-test('warm native resume keeps verified checks recent while still checking durable background evidence',async t=>{
+test('native re-entry checks enabled sources and background evidence even after five seconds, once per entry',async t=>{
   const checked = [], durableReads = [], network = []
   const f = fixture({
     settings: {caldavMinutes:0,deckMinutes:0,wifiOnly:false},
@@ -1153,23 +1229,43 @@ test('warm native resume keeps verified checks recent while still checking durab
   f.advance(5_000)
   await f.api.setAppActive(false);await f.api.setAppActive(true);await f.api.resumeSync('resume');await flush()
   assert.deepEqual(durableReads,[cacheKey(A)])
-  assert.equal(f.counts().plannerReads,1);assert.equal(f.counts().authReads,1);assert.equal(checked.length,1);assert.equal(network.length,1)
+  assert.equal(f.counts().plannerReads,2);assert.equal(f.counts().authReads,2);assert.equal(checked.length,2);assert.equal(network.length,2)
   const warm = JSON.parse(f.api.readDiagnostics()).events.filter(event=>event.stage==='lifecycle-resume').at(-1)
-  assert.equal(warm.completed,0);assert.deepEqual(f.counts().nativeReads,[])
+  assert.equal(warm.completed,1);assert.deepEqual(f.counts().nativeReads,[alwaysEnabled,alwaysEnabled])
   f.advance(26_000);await f.api.resumeSync('resume');await flush()
   assert.equal(f.counts().plannerReads,2);assert.equal(f.counts().authReads,2);assert.equal(checked.length,2)
+  assert.deepEqual(f.counts().nativeReads,[alwaysEnabled,alwaysEnabled])
 })
 
-test('returning during an interrupted bulk source scan keeps a completed foreground access check',async t=>{
-  const sourceBlocked=deferred(),access=[]
-  const f=fixture({savedLaunch:false,settings:{caldavMinutes:15,deckMinutes:0,wifiOnly:false},sourceRead:()=>sourceBlocked.promise,nativeClient:{readSourceAccess:async ({sources})=>{access.push(sources);return {errors:[]}}}})
-  t.after(()=>{sourceBlocked.resolve({records:[],collections:[],statuses:[]});f.api.dispose()})
-  const archive=f.values.get(cacheKey(A))
-  for(const status of archive.statuses.filter(status=>['tasks','calendar'].includes(status.source)))status.lastSyncedAt=new Date(start-20*60_000).toISOString()
-  await f.api.getState();await flush();await f.api.resumeSync('open');await flush()
-  assert.deepEqual(f.counts().nativeReads,[['tasks','calendar']]);assert.deepEqual(access,[['deck']]);assert.equal(f.counts().plannerReads,1)
-  f.advance(2_000);await f.api.setAppActive(false);await f.api.setAppActive(true);await f.api.resumeSync('resume');await flush()
-  assert.deepEqual(f.counts().nativeReads,[['tasks','calendar']]);assert.deepEqual(access,[['deck']]);assert.equal(f.counts().authReads,1);assert.equal(f.counts().plannerReads,1)
+test('returning while the previous foreground source commit is pending still picks up the later edit', {timeout: 5000}, async t => {
+  const writing = deferred(), release = deferred(), sourceKey = cacheKey(A)
+  let holdNextWrite = true
+  const f = fixture({cacheFactory: values => ({
+    load: async key => clone(values.get(key) ?? null),
+    remove: async key => values.delete(key),
+    save: async (key, value, options = {}) => {
+      if (key === sourceKey && holdNextWrite) {
+        holdNextWrite = false
+        writing.resolve()
+        await release.promise
+      }
+      if (!options.isCurrent || options.isCurrent()) values.set(key, clone(value))
+    },
+  })})
+  t.after(() => {release.resolve(); f.api.dispose()})
+  await f.api.getState(); await flush()
+  const event = f.data.records.find(row => row.source === 'calendar')
+  event.title = 'Before switching apps'
+  await f.api.resumeSync('open')
+  await writing.promise
+  await f.api.setAppActive(false)
+  event.title = 'Edited while away'
+  await f.api.setAppActive(true)
+  await Promise.all([f.api.resumeSync('resume'), f.api.resumeSync('resume')])
+  release.resolve(); await flush()
+  assert.deepEqual(f.counts().nativeReads, [SOURCES,SOURCES])
+  assert.equal((await f.api.getState()).records.find(row => row.source === 'calendar').title, 'Edited while away')
+  assert.equal(checkedSourceCache(f.values.get(sourceKey),sourceKey).records.find(row => row.source === 'calendar').title, 'Edited while away')
 })
 
 test('due content owns its discovery and a pending lightweight check coalesces repeated focus', async t => {
@@ -1181,7 +1277,7 @@ test('due content owns its discovery and a pending lightweight check coalesces r
   for (const status of saved.statuses.filter(status => ['tasks', 'calendar'].includes(status.source))) status.lastSyncedAt = new Date(start - 20 * 60_000).toISOString()
   await f.api.getState(); await flush()
   await f.api.resumeSync('open'); await flush()
-  assert.deepEqual(f.counts().nativeReads, [['tasks', 'calendar']])
+  assert.deepEqual(f.counts().nativeReads, [calendarAndOther])
   assert.deepEqual(checked, [['deck']], 'manual-only Deck still gets a fresh permission check')
   f.advance(31_000)
   await Promise.all([f.api.resumeSync('resume'), f.api.resumeSync('online')]); await flush()
@@ -1189,14 +1285,14 @@ test('due content owns its discovery and a pending lightweight check coalesces r
   assert.equal(f.counts().plannerReads, 1)
 })
 
-test('Calendar history catch-up still verifies Tasks access without refreshing its content', async t => {
+test('Calendar history catch-up checks enabled families with a separate access check for manual-only Deck', async t => {
   const checked = []
   const settings = {caldavMinutes: 60, deckMinutes: 0, wifiOnly: false, calendarHistoryDays: 90}
   const f = fixture({settings, nativeClient: {readSourceAccess: async input => {checked.push(input.sources); return {errors: []}}}})
   t.after(() => f.api.dispose())
   await f.api.getState(); await flush(); await f.api.resumeSync('open'); await flush()
-  assert.deepEqual(f.counts().nativeReads, [['calendar']])
-  assert.deepEqual(checked, [['tasks', 'deck']])
+  assert.deepEqual(f.counts().nativeReads, [calendarAndOther])
+  assert.deepEqual(checked, [['deck']])
 })
 
 test('leaving before the planner debounce retains the edit and uploads once on return', async t => {
@@ -1486,8 +1582,9 @@ test('planner sync starts while an unrelated local source transfer is in progres
   assert.equal(f.counts().authReads,1)
   assert.equal(f.counts().plannerReads,1)
   assert.deepEqual(f.counts().nativeReads,[])
-  assert.equal((await f.api.getState()).deviceSync.activity,undefined)
+  assert.ok((await f.api.getState()).deviceSync.activity)
   blocked.resolve();await flush()
+  assert.deepEqual(f.counts().nativeReads,[alwaysEnabled])
   assert.equal((await f.api.getState()).records.find(record=>record.source==='calendar').title,'Completed local transfer')
   assert.equal(f.counts().plannerReads,1)
 })
@@ -1527,7 +1624,7 @@ test('authorization is single-flight and background job configuration never bloc
   await f.api.resumeSync('open'); const manual = f.api.syncWorkspace(); await flush()
   assert.equal(f.counts().authReads, 1); assert.equal((await f.api.getState()).deviceSync.plannerSyncing, undefined)
   auth.resolve(); await manual; await flush()
-  assert.equal(f.counts().plannerReads, 1); assert.equal(f.counts().nativeReads.length, 0)
+  assert.equal(f.counts().plannerReads, 1); assert.deepEqual(f.counts().nativeReads, [SOURCES])
   const reads = f.counts().authReads
   await f.api.resumeSync('timer'); await flush(); assert.equal(f.counts().authReads, reads, 'No due sources means no repeated provider check')
   f.fire(10_000); await flush(); assert.match((await f.api.getState()).deviceSync.background.error, /could not schedule/)
@@ -1591,8 +1688,8 @@ for(const enabled of [false,true])test(`legacy history catches up once with auto
   delete f.values.get(cacheKey(A)).calendarHistoryDays
   await f.api.getState();await flush();await f.api.resumeSync('open');await flush()
   assert.equal((await f.api.getState()).calendarHistoryDays,null)
-  assert.deepEqual(f.counts().nativeReads,enabled?[['calendar']]:[])
-  if(enabled){assert.equal(f.values.get(cacheKey(A)).calendarHistoryDays,null);await f.api.resumeSync('timer');await flush();assert.deepEqual(f.counts().nativeReads,[['calendar']])}
+  assert.deepEqual(f.counts().nativeReads,[enabled ? SOURCES : ['deck', ...alwaysEnabled]])
+  if(enabled){assert.equal(f.values.get(cacheKey(A)).calendarHistoryDays,null);await f.api.resumeSync('timer');await flush();assert.deepEqual(f.counts().nativeReads,[SOURCES])}
 })
 
 test('changing Calendar history fences a delayed older read while preserving its selected setting',async t=>{

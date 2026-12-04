@@ -15,9 +15,10 @@ import {touchHourZoom,touchCalendarDateZoom} from '@nextspace/core/touch-gesture
 import {useDateCanvas} from './useDateCanvas'
 import {usePlannerTouch} from './usePlannerTouch'
 import {usePinnedItemLabels} from './usePinnedItemLabels'
-import {calendarTouchEligible,panCalendarVertical} from './calendarTouchSurface'
-import {calendarViewportDays,visibleAllDayLayout,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
-import {calendarDragLayout,calendarDateWindow,calendarLaneWindow,type CalendarTimedBlock} from '@nextspace/core/calendar-rendering.mjs'
+import {calendarTouchEligible,createCalendarScrollSync,panCalendarVertical} from './calendarTouchSurface'
+import {createSavedCalendarPanPrefetch,type SavedPanWindow} from './saved-calendar-reads.mjs'
+import {calendarViewportDays,allDayWindowIndex,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
+import {calendarLayoutSource,calendarDateWindow,calendarLaneWindow,type CalendarTimedBlock} from '@nextspace/core/calendar-rendering.mjs'
 import {useDateLabels} from './useDateLabels'
 import {useAllDayResize} from './useAllDayResize'
 import CalendarAllDayDivider from './CalendarAllDayDivider.vue'
@@ -27,13 +28,15 @@ import CalendarResizeGrips from './CalendarResizeGrips.vue'
 import { calendarCanResize, calendarMoveEdit, calendarPlanMove, type CalendarDragEdge } from '@nextspace/core/calendar-edit.mjs'
 import type {TimelineDateEdit} from '@nextspace/core/timeline-edit.mjs'
 const isWeekend=useIsWeekend()
-const props=withDefaults(defineProps<{resizeIntervals?:boolean;preferenceKey?:string;persistPresentation?:boolean;mode?:'day'|'week'|'month';contextCollapsed?:boolean;contextRecordIds?:string[];scopeId?:string;records:WorkspaceRecord[];plans:PlanSession[];days:Date[];anchor?:Date;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;embedded?:boolean;relatedIds?:string[];axis?:OverviewAxis;focusId?:string;contextTitle?:string;contextDetail?:string;activeDay?:string;hoveredId?:string|null;highlightedIds?:string[];relations?:Relation[]}>(),{mode:'week',scopeId:'all',embedded:false,relatedIds:()=>[],highlightedIds:()=>[],relations:()=>[]})
+const props=withDefaults(defineProps<{prefetchSavedDates?:boolean;resizeIntervals?:boolean;preferenceKey?:string;persistPresentation?:boolean;mode?:'day'|'week'|'month';contextCollapsed?:boolean;contextRecordIds?:string[];scopeId?:string;records:WorkspaceRecord[];plans:PlanSession[];days:Date[];anchor?:Date;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;embedded?:boolean;relatedIds?:string[];axis?:OverviewAxis;focusId?:string;contextTitle?:string;contextDetail?:string;activeDay?:string;hoveredId?:string|null;highlightedIds?:string[];relations?:Relation[]}>(),{mode:'week',scopeId:'all',embedded:false,relatedIds:()=>[],highlightedIds:()=>[],relations:()=>[]})
 const sourceTint=(record:WorkspaceRecord)=>props.sourceColorFor?.(record)||props.colorFor(record)
-const tagsByRecord=computed(()=>new WeakMap(props.records.map(record=>[record,props.tagsFor?.(record)||recordTags(record)] as const)))
-const itemTags=(record:WorkspaceRecord)=>tagsByRecord.value.get(record)||props.tagsFor?.(record)||recordTags(record)
+const itemTags=(record:WorkspaceRecord)=>props.tagsFor?.(record)??recordTags(record)
 const contextIds=computed(()=>new Set(props.contextRecordIds||[]))
-const recordTooltip=(record:WorkspaceRecord,label:string)=>`${contextIds.value.has(record.id)?'Linked context · ':''}${label}: ${record.title}\nSource: ${record.collectionTitle||record.source}${itemTags(record).length?'\nTags: '+itemTags(record).map(tag=>tag.title).join(', '):''}`
-const emit=defineEmits<{open:[record:WorkspaceRecord];create:[range:CreationRange];horizontalScroll:[left:number];datePan:[delta:number];dateZoomStart:[centerPixel:number];dateZoom:[intent:{scale:number;centerPixel:number}];focusDate:[date:string];scrollbarWidth:[width:number];hover:[id:string|null];dateEdit:[edit:TimelineDateEdit];planEdit:[edit:{id:string;start:string;end:string}];visibleDays:[days:number]}>()
+function recordTooltip(record:WorkspaceRecord,label:string){
+  const tags=itemTags(record)
+  return `${contextIds.value.has(record.id)?'Linked context · ':''}${label}: ${record.title}\nSource: ${record.collectionTitle||record.source}${tags.length?'\nTags: '+tags.map(tag=>tag.title).join(', '):''}`
+}
+const emit=defineEmits<{open:[record:WorkspaceRecord];create:[range:CreationRange];horizontalScroll:[left:number];datePan:[delta:number];dateZoomStart:[centerPixel:number];dateZoom:[intent:{scale:number;centerPixel:number}];focusDate:[date:string];scrollbarWidth:[width:number];hover:[id:string|null];dateEdit:[edit:TimelineDateEdit];planEdit:[edit:{id:string;start:string;end:string}];visibleDays:[days:number];browseSavedDates:[range:SavedPanWindow]}>()
 const root=ref<HTMLElement>()
 const hourHeight=ref(48)
 const scroller=ref<HTMLElement>()
@@ -60,13 +63,11 @@ const days=computed(()=>sharedAxis.value?props.days:Array.from({length:canvas.re
 const dateLabels=useDateLabels(()=>days.value)
 const timeZoneLabel=Intl.DateTimeFormat().resolvedOptions().timeZone.split('/').pop()?.replaceAll('_',' ')
 const embeddedStyle=computed(()=>({'--calendar-hour-height':`${hourHeight.value}px`,
-  '--all-day-height':`${allDaySize.value.height}px`,
   '--calendar-days':Math.max(1,days.value.length),
   '--calendar-scrollbar':`${scrollbarWidth.value}px`,
   '--calendar-grid-width':`${(props.axis?.labelWidth||53)+days.value.length*(props.axis?.dayWidth||localDayWidth.value)}px`,
   '--calendar-label-width':`${props.axis?.labelWidth||53}px`,
   '--calendar-day-width':`${props.axis?.dayWidth||localDayWidth.value}px`,
-  '--calendar-viewport-height':`${calendarViewportHeight.value}px`,
 }))
 const hours=Array.from({length:24},(_,i)=>i)
 const now=ref(new Date())
@@ -193,7 +194,8 @@ const dragText=computed(()=>{
   const label=(value:string)=>`${dateValue(value).toLocaleDateString(undefined,{month:'short',day:'numeric'})}${value.includes('T')?' '+clockTime(value):''}`
   return `${current.item.record.title} · ${start?label(start):''}${start&&end?' → ':''}${end?label(end):''}`
 })
-const savedLayout=computed(()=>calendarDragLayout(props.records,props.plans,days.value,22/hourHeight.value*60))
+const dateIndex=computed(()=>calendarLayoutSource(props.records,props.plans))
+const savedLayout=computed(()=>dateIndex.value(days.value,22/hourHeight.value*60))
 const previewLayout=computed(()=>{
   const current=drag.value,layout=savedLayout.value
   return current?.valid?layout.preview(current.item.record.id,current.dateEdit,current.planEdit):layout.base
@@ -201,7 +203,16 @@ const previewLayout=computed(()=>{
 const bufferedAllDayLayout=computed(()=>previewLayout.value.allDay)
 const allDayViewport=computed(()=>calendarDateWindow({...calendarViewportDays({scrollLeft:props.axis?.scrollLeft??canvas.scrollLeft.value,viewportWidth:localViewportWidth.value,gutter:props.axis?.labelWidth||53,dayWidth:props.axis?.dayWidth||localDayWidth.value,days:days.value.length}),days:days.value.length},0))
 const firstVisibleDay=computed(()=>allDayViewport.value.first),lastVisibleDay=computed(()=>allDayViewport.value.last)
-const allDayLayout=computed(()=>visibleAllDayLayout(bufferedAllDayLayout.value.items,firstVisibleDay.value,lastVisibleDay.value))
+const panPrefetch=createSavedCalendarPanPrefetch({send:range=>emit('browseSavedDates',range),clock:()=>performance.now(),
+  schedule:(run,delay)=>setTimeout(run,delay),cancel:timer=>clearTimeout(timer)})
+// Geometry follows the drawn dates while the independent navigation anchor settles.
+watch([()=>props.prefetchSavedDates,()=>props.preferenceKey,()=>props.scopeId,()=>props.mode,()=>props.prefetchSavedDates?days.value[firstVisibleDay.value]?.getTime():undefined,
+  ()=>props.prefetchSavedDates?days.value[lastVisibleDay.value-1]?.getTime():undefined],([enabled,accountView,scope,mode,first,last],previous)=>{
+  if(!enabled||mode==='month'||previous[1]!==accountView||previous[2]!==scope||previous[3]!==mode)panPrefetch.reset()
+  if(enabled&&mode!=='month'&&first!==undefined&&last!==undefined)panPrefetch.observe(first,last)
+},{immediate:true})
+const visibleAllDay=computed(()=>allDayWindowIndex(bufferedAllDayLayout.value.items))
+const allDayLayout=computed(()=>visibleAllDay.value(firstVisibleDay.value,lastVisibleDay.value))
 const allDaySize=computed<ReturnType<typeof calendarAllDaySize>>(()=>calendarAllDaySize({lanes:allDayLayout.value.lanes,availableHeight:availableCalendarHeight.value,manualHeight:allDayResize.manualHeight.value}))
 const allDayResize=useAllDayResize(()=>allDaySize.value,()=>{touch.cancel();cancelPointer()})
 const draggingId=computed(()=>drag.value?.item.record.id)
@@ -247,8 +258,8 @@ const renderedBlocks=computed(()=>new Map(days.value.map((day,index)=>{
 function dayBlocks(date:Date){return renderedBlocks.value.get(+date)||[]}
 function blockStyle(block:ReturnType<typeof dayBlocks>[number]){return {top:`${block.from/60*hourHeight.value}px`,height:`${Math.max(22,(block.to-block.from)/60*hourHeight.value)}px`,left:`calc(${block.lane/block.lanes*100}% + 3px)`,width:`calc(${100/block.lanes}% - 6px)`,'--record-color':props.colorFor(block.record),'--source-color':sourceTint(block.record)}}
 function measureScrollbar(){
-  pinnedLabels.invalidate()
   if(!scroller.value)return
+  if(localViewportWidth.value!==scroller.value.clientWidth)pinnedLabels.invalidate()
   if(allDayScroller.value)allDayScrollTop.value=allDayScroller.value.scrollTop
   localViewportWidth.value=scroller.value.clientWidth
   scrollbarWidth.value=scroller.value.offsetWidth-scroller.value.clientWidth
@@ -256,8 +267,9 @@ function measureScrollbar(){
   if(calendarContent.value)availableCalendarHeight.value=Math.max(0,calendarContent.value.clientHeight-(headingScroller.value?.clientHeight||0)-6)
   if(reportedScrollbarWidth!==scrollbarWidth.value){reportedScrollbarWidth=scrollbarWidth.value;emit('scrollbarWidth',scrollbarWidth.value)}
 }
-function setHorizontalScroll(left:number){
-  for(const target of [scroller.value,headingScroller.value,allDayScroller.value])if(target&&Math.abs(target.scrollLeft-left)>.5)target.scrollLeft=left
+const horizontalScroll=createCalendarScrollSync()
+function setHorizontalScroll(left:number,source?:HTMLElement){
+  horizontalScroll.apply(left,[scroller.value,headingScroller.value,allDayScroller.value],source)
   pinSourceEdges()
 }
 function syncDayScroll(event:Event){
@@ -265,8 +277,10 @@ function syncDayScroll(event:Event){
   pinSourceEdges()
   const source=event.currentTarget as HTMLElement
   if(source===allDayScroller.value)allDayScrollTop.value=source.scrollTop
-  setHorizontalScroll(source.scrollLeft)
-  if(sharedAxis.value){if(Math.abs(source.scrollLeft-(props.axis?.scrollLeft||0))>.75)emit('horizontalScroll',source.scrollLeft)}else if(Math.abs(source.scrollLeft-canvas.scrollLeft.value)>.75)canvas.setScroll(source.scrollLeft)
+  const left=source.scrollLeft
+  if(horizontalScroll.acknowledge(source,left))return
+  setHorizontalScroll(left,source)
+  if(sharedAxis.value){if(Math.abs(left-(props.axis?.scrollLeft||0))>.75)emit('horizontalScroll',left)}else if(Math.abs(left-canvas.scrollLeft.value)>.75)canvas.setScroll(left)
 }
 function hoverRecord(id:string,event:PointerEvent|FocusEvent){if(event.type==='focusin')focusId.value=id;else pointerId.value=id;emit('hover',pointerId.value||focusId.value)}
 function leaveRecord(event:PointerEvent|FocusEvent){
@@ -327,7 +341,6 @@ const touch=usePlannerTouch(root,{
   },
   cancel:()=>{touchZoomGeneration++;touchZoom=undefined;touchDateZoom=undefined},
 })
-watch(()=>[canvas.scrollLeft.value,canvas.anchor.value,localDayWidth.value],()=>{if(!sharedAxis.value)void nextTick(()=>setHorizontalScroll(canvas.scrollLeft.value))},{flush:'post'})
 async function revealRecord(id:string){
   touch.stopCoast()
   if(!props.embedded&&await unscheduledTray.value?.revealRecord(id))return
@@ -375,20 +388,21 @@ onMounted(()=>{
   if(calendarContent.value)sizeObserver.observe(calendarContent.value)
   if(headingScroller.value)sizeObserver.observe(headingScroller.value)
 })
-onBeforeUnmount(()=>{cancelPointer();document.removeEventListener('keydown',creationKey,true);clearInterval(clockTimer);sizeObserver?.disconnect()})
+onBeforeUnmount(()=>{panPrefetch.reset();cancelPointer();document.removeEventListener('keydown',creationKey,true);clearInterval(clockTimer);sizeObserver?.disconnect()})
 // Date browsing keeps the user's chosen hour position. Only the initial mount
 // starts at 07:00; explicit selection reveal can still bring a booking into view.
-watch(()=>days.value[0]?.toISOString(),()=>nextTick(()=>{measureScrollbar();if(props.axis)setHorizontalScroll(props.axis.scrollLeft)}))
-watch(()=>[days.value.length,props.embedded],()=>nextTick(measureScrollbar))
-watch(()=>props.axis?.scrollLeft,()=>{if(props.axis)setHorizontalScroll(props.axis.scrollLeft)},{flush:'post'})
-watch(()=>[props.axis?.labelWidth,props.axis?.dayWidth,localDayWidth.value,days.value.length,props.contextCollapsed],()=>nextTick(()=>{measureScrollbar();if(props.axis)setHorizontalScroll(props.axis.scrollLeft)}))
+watch([()=>props.axis?.scrollLeft??canvas.scrollLeft.value,()=>days.value[0]?.getTime(),
+  ()=>props.axis?.dayWidth??localDayWidth.value,()=>props.axis?.labelWidth,()=>days.value.length,()=>props.contextCollapsed],
+  ([left])=>setHorizontalScroll(left),{flush:'post'})
 watch(()=>props.focusId,id=>{if(id)void revealRecord(id)})
 watch(()=>[days.value[0]?.getTime(),days.value.length,props.canCreate],cancelCreation)
 watch(()=>[days.value[0]?.getTime(),days.value.length],()=>{cancelDrag();pointerId.value=null;focusId.value=null;emit('hover',null)})
 watch(()=>props.scopeId,()=>{touch.cancel();horizontalZoomWidth.value=undefined;allDayResize.reset()})
 watch(()=>props.mode,()=>{touch.cancel();horizontalZoomWidth.value=undefined;allDayResize.reset()})
 watch(()=>props.anchor?.getTime(),()=>touch.stopCoast())
-watch([renderedAllDayItems,renderedBlocks],()=>nextTick(pinnedLabels.invalidate),{flush:'post'})
+watch(renderedAllDayItems,()=>pinnedLabels.itemsChanged(allDayScroller.value),{flush:'post'})
+watch(renderedBlocks,()=>pinnedLabels.itemsChanged(scroller.value),{flush:'post'})
+watch([()=>props.axis?.labelWidth,()=>props.axis?.dayWidth,localDayWidth,()=>days.value[0]?.getTime(),()=>props.contextCollapsed],()=>pinnedLabels.invalidate(),{flush:'post'})
 defineExpose({revealRecord})
 </script>
 <template>
@@ -401,7 +415,7 @@ defineExpose({revealRecord})
         <div v-if="!sharedAxis" ref="headingScroller" class="calendar-heading-viewport" @scroll="syncDayScroll">
         <div class="calendar-header"><div class="calendar-zone">{{timeZoneLabel}}</div><div v-for="day in days" :key="dayKey(day)" class="calendar-day-heading" :data-date="dayKey(day)" :class="{weekend:isWeekend(day),today:dayKey(day)===dayKey(now)}"><span>{{dateLabels.get(+day)?.weekday}}</span><strong>{{day.getDate()}}</strong><button v-if="canCreate" class="icon-button day-add" :aria-label="`New item on ${dateLabels.get(+day)?.local}`" @click="createDay(day)"><Plus :size="12"/></button></div></div>
         </div>
-        <div ref="allDayScroller" class="calendar-all-day-viewport" tabindex="0" aria-label="All-day items, scroll for more" :class="{'has-all-day-items':allDayLayout.lanes>0}" @scroll="syncDayScroll">
+        <div ref="allDayScroller" class="calendar-all-day-viewport" tabindex="0" aria-label="All-day items, scroll for more" :style="{height:`${allDaySize.height}px`}" :class="{'has-all-day-items':allDayLayout.lanes>0}" @scroll="syncDayScroll">
         <div class="calendar-all-day" :style="{gridTemplateRows:allDayLayout.lanes?`repeat(${allDayLayout.lanes},28px)`:'18px'}" @pointerdown="beginCreation($event,false)">
           <div class="all-day-gutter">
             <div v-if="sharedAxis&&!contextCollapsed" class="calendar-day-summary" :class="{compact:(axis?.labelWidth||0)<260,roomy:allDayLayout.lanes>2,empty:allDayLayout.lanes===0}" :data-day="dayKey(summaryDay)" aria-label="Day summary">
@@ -413,14 +427,14 @@ defineExpose({revealRecord})
           </div>
           <div v-for="(day,index) in days" :key="dayKey(day)" class="all-day-cell" :data-date="dayKey(day)" :class="{weekend:isWeekend(day),'active-day':sharedAxis&&activeDay===dayKey(day)}" :style="{gridColumn:index+2}" :data-day="dayKey(day)" aria-hidden="true"></div>
           <div v-if="allDayCreationStyle" class="calendar-new-all-day" :style="allDayCreationStyle" aria-hidden="true"></div>
-          <button v-for="item in renderedAllDayItems" :key="item.id" class="all-day-event" :class="{deadline:item.point&&item.record.kind!=='event',work:item.record.kind!=='event','continues-before':allDayClipped(item).before,'continues-after':allDayClipped(item).after,selected:item.record.id===selectedId,related:item.record.id!==selectedId&&relatedIdsSet.has(item.record.id),hovered:item.record.id===hoveredRecordId,'hover-linked':item.record.id!==hoveredRecordId&&highlightedIdsSet.has(item.record.id),'can-move':canMoveItem(item),'moving':drag?.moved&&drag.item.id===item.id}" :style="allDayStyle(item)" :data-record-id="item.record.id" :data-record-kind="item.record.kind" :data-first-day="dayKey(days[item.first]!)" :data-last-day="dayKey(days[item.last-1]!)" :title="recordTooltip(item.record,item.label)" :aria-label="`${item.label}: ${item.record.title}${relatedIdsSet.has(item.record.id)?', linked to selected item':''}`" @pointerenter="hoverRecord(item.record.id,$event)" @pointerleave="leaveRecord" @focusin="hoverRecord(item.record.id,$event)" @focusout="leaveRecord" @pointerdown="beginMove($event,item)" @click="openItem(item.record)"><CalendarResizeGrips v-if="canResizeItem(item)" :start="!allDayClipped(item).before" :end="!allDayClipped(item).after" @begin="(event,edge)=>beginMove(event,item,edge)"/><i class="calendar-source-edge" aria-hidden="true"/><span class="all-day-pinned-label"><component :is="sourceIcon(item.record)" :size="12"/><span v-if="item.point" class="deadline-label">{{item.label.toUpperCase()}}</span><span class="all-day-title">{{item.record.title}}</span><small v-if="contextIds.has(item.record.id)" class="calendar-context-badge">Linked context</small><RecordTagMarkers class="calendar-tags" :tags="itemTags(item.record)" :limit="2"/></span></button>
+          <button v-for="item in renderedAllDayItems" :key="item.id" class="all-day-event" :class="{deadline:item.point&&item.record.kind!=='event',work:item.record.kind!=='event','continues-before':allDayClipped(item).before,'continues-after':allDayClipped(item).after,selected:item.record.id===selectedId,related:item.record.id!==selectedId&&relatedIdsSet.has(item.record.id),hovered:item.record.id===hoveredRecordId,'hover-linked':item.record.id!==hoveredRecordId&&highlightedIdsSet.has(item.record.id),'can-move':canMoveItem(item),'moving':drag?.moved&&drag.item.id===item.id}" :style="allDayStyle(item)" :data-pin-geometry="item.first+':'+item.last" :data-record-id="item.record.id" :data-record-kind="item.record.kind" :data-first-day="dayKey(days[item.first]!)" :data-last-day="dayKey(days[item.last-1]!)" :title="recordTooltip(item.record,item.label)" :aria-label="`${item.label}: ${item.record.title}${relatedIdsSet.has(item.record.id)?', linked to selected item':''}`" @pointerenter="hoverRecord(item.record.id,$event)" @pointerleave="leaveRecord" @focusin="hoverRecord(item.record.id,$event)" @focusout="leaveRecord" @pointerdown="beginMove($event,item)" @click="openItem(item.record)"><CalendarResizeGrips v-if="canResizeItem(item)" :start="!allDayClipped(item).before" :end="!allDayClipped(item).after" @begin="(event,edge)=>beginMove(event,item,edge)"/><i class="calendar-source-edge" aria-hidden="true"/><span class="all-day-pinned-label"><component :is="sourceIcon(item.record)" :size="12"/><span v-if="item.point" class="deadline-label">{{item.label.toUpperCase()}}</span><span class="all-day-title">{{item.record.title}}</span><small v-if="contextIds.has(item.record.id)" class="calendar-context-badge">Linked context</small><RecordTagMarkers class="calendar-tags" :tags="itemTags(item.record)" :limit="2"/></span></button>
         </div>
         </div>
         <CalendarAllDayDivider :size="allDaySize" :active="allDayResize.active.value" @begin="allDayResize.begin" @keyboard="allDayResize.keyboard" @reset="allDayResize.reset"/>
         <div ref="scroller" class="calendar-times-scroll" :tabindex="embedded?0:undefined" :aria-label="embedded?'Calendar hours, scroll for all 24 hours and more dates':undefined" @scroll="syncDayScroll">
           <div class="calendar-time-grid" @pointerdown="beginCreation($event,true)">
             <div class="calendar-hour-labels">
-              <div v-if="sharedAxis&&!contextCollapsed" class="calendar-context">
+              <div v-if="sharedAxis&&!contextCollapsed" class="calendar-context" :style="{height:Math.max(0,calendarViewportHeight-16)+'px'}">
                 <OverviewAgenda :records="records" :plans="plans" :relations="relations" :days="days" :now="now" :selected-id="selectedId" :hovered-id="hoveredRecordId" :color-for="colorFor" :compact="(axis?.labelWidth||0)<260" @open="emit('open',$event)"/>
               </div>
               <span v-for="hour in hours" :key="hour" :style="{top:`${hour*hourHeight}px`}">{{String(hour).padStart(2,'0')}}:00</span>
@@ -428,7 +442,7 @@ defineExpose({revealRecord})
             <div v-for="(day,index) in days" :key="dayKey(day)" class="calendar-day-track" :data-date="dayKey(day)" :class="{weekend:isWeekend(day),today:dayKey(day)===dayKey(now),'active-day':sharedAxis&&activeDay===dayKey(day)}" :data-day="dayKey(day)">
 
               <div v-if="timedCreationStyle(index)" class="calendar-new-time" :style="timedCreationStyle(index)" aria-hidden="true"></div>
-              <button v-for="block in dayBlocks(day)" :key="block.id" class="calendar-event" :class="{planned:block.planned,work:block.record.kind!=='event',deadline:block.point,selected:block.record.id===selectedId,related:block.record.id!==selectedId&&relatedIdsSet.has(block.record.id),hovered:block.record.id===hoveredRecordId,'hover-linked':block.record.id!==hoveredRecordId&&highlightedIdsSet.has(block.record.id),'can-move':canMoveItem(block),'moving':drag?.moved&&drag.item.id===block.id}" :style="blockStyle(block)" :data-record-id="block.record.id" :data-record-kind="block.record.kind" :title="recordTooltip(block.record,block.label)" :aria-label="`${block.label}: ${block.record.title}, ${block.timeLabel}${block.planned?', planned work':''}${relatedIdsSet.has(block.record.id)?', linked to selected item':''}`" @pointerenter="hoverRecord(block.record.id,$event)" @pointerleave="leaveRecord" @focusin="hoverRecord(block.record.id,$event)" @focusout="leaveRecord" @pointerdown="beginMove($event,block)" @click="openItem(block.record)"><CalendarResizeGrips v-if="canResizeItem(block)" vertical :start="block.start>=+day" :end="block.end<=+endDay(day)" @begin="(event,edge)=>beginMove(event,block,edge)"/><i class="calendar-source-edge" aria-hidden="true"/><strong><component :is="sourceIcon(block.record)" :size="11"/>{{block.record.title}}</strong><span>{{block.point?`${block.label} `:''}}{{block.timeLabel}}<template v-if="block.to-block.from>25"> · {{block.planned?'Work session':block.record.kind==='event'?block.record.collectionTitle:block.record.kind==='card'?'Deck card':'Task'}}</template></span><small v-if="contextIds.has(block.record.id)" class="calendar-context-badge">Linked context</small><RecordTagMarkers class="calendar-tags" :tags="itemTags(block.record)" :limit="2"/></button>
+              <button v-for="block in dayBlocks(day)" :key="block.id" class="calendar-event" :class="{planned:block.planned,work:block.record.kind!=='event',deadline:block.point,selected:block.record.id===selectedId,related:block.record.id!==selectedId&&relatedIdsSet.has(block.record.id),hovered:block.record.id===hoveredRecordId,'hover-linked':block.record.id!==hoveredRecordId&&highlightedIdsSet.has(block.record.id),'can-move':canMoveItem(block),'moving':drag?.moved&&drag.item.id===block.id}" :style="blockStyle(block)" :data-pin-geometry="dayKey(day)+':'+block.lane+':'+block.lanes" :data-record-id="block.record.id" :data-record-kind="block.record.kind" :title="recordTooltip(block.record,block.label)" :aria-label="`${block.label}: ${block.record.title}, ${block.timeLabel}${block.planned?', planned work':''}${relatedIdsSet.has(block.record.id)?', linked to selected item':''}`" @pointerenter="hoverRecord(block.record.id,$event)" @pointerleave="leaveRecord" @focusin="hoverRecord(block.record.id,$event)" @focusout="leaveRecord" @pointerdown="beginMove($event,block)" @click="openItem(block.record)"><CalendarResizeGrips v-if="canResizeItem(block)" vertical :start="block.start>=+day" :end="block.end<=+endDay(day)" @begin="(event,edge)=>beginMove(event,block,edge)"/><i class="calendar-source-edge" aria-hidden="true"/><strong><component :is="sourceIcon(block.record)" :size="11"/>{{block.record.title}}</strong><span>{{block.point?`${block.label} `:''}}{{block.timeLabel}}<template v-if="block.to-block.from>25"> · {{block.planned?'Work session':block.record.kind==='event'?block.record.collectionTitle:block.record.kind==='card'?'Deck card':'Task'}}</template></span><small v-if="contextIds.has(block.record.id)" class="calendar-context-badge">Linked context</small><RecordTagMarkers class="calendar-tags" :tags="itemTags(block.record)" :limit="2"/></button>
               <div v-if="dayKey(day)===dayKey(now)" class="calendar-now" :style="{top:`${minute/60*hourHeight}px`}"><span></span></div>
             </div>
           </div>
@@ -448,7 +462,7 @@ defineExpose({revealRecord})
 .calendar-view:not(.embedded-calendar){display:flex;flex:1;flex-direction:column;min-width:0;min-height:0}
 .calendar-view:not(.embedded-calendar) .calendar-layout{flex:1;min-height:0}
 .calendar-view:not(.embedded-calendar) .calendar-main{display:flex;min-height:0}
-.calendar-view:not(.embedded-calendar) .calendar-content{display:flex;flex-direction:column;min-width:648px;width:100%;min-height:0}
+.calendar-view:not(.embedded-calendar) .calendar-content{display:flex;flex-direction:column;min-width:0;width:100%;min-height:0}
 .calendar-view:not(.embedded-calendar) .calendar-heading-viewport{display:block;flex-shrink:0}
 .calendar-view:not(.embedded-calendar) .calendar-all-day-viewport{flex-shrink:0}
 .calendar-view:not(.embedded-calendar) .calendar-times-scroll{flex:1;height:0;min-height:0;max-height:none}
@@ -460,8 +474,8 @@ defineExpose({revealRecord})
 .calendar-new-time{position:absolute;left:2px;right:2px;min-height:12px}.calendar-new-all-day{grid-row:1 / -1;align-self:stretch;margin:-4px 2px}
 .calendar-creation-tooltip{position:fixed;z-index:100;pointer-events:none;max-width:310px;background:var(--surface);border:1px solid var(--primary);box-shadow:0 4px 18px #0002;border-radius:7px;padding:8px 11px;font-size:12px;color:var(--text)}.calendar-creation-tooltip small{display:block;font-size:10px;color:var(--muted);margin-top:3px}
 .calendar-content,.calendar-heading-viewport{display:contents}
-.calendar-all-day-viewport{display:block;height:var(--all-day-height,24px);max-height:none;overflow:auto;overscroll-behavior:contain}
-.calendar-view:not(.embedded-calendar) .calendar-all-day-viewport{min-width:648px;overflow-x:hidden}
+.calendar-all-day-viewport{display:block;max-height:none;overflow:auto;overscroll-behavior:contain}
+.calendar-view:not(.embedded-calendar) .calendar-all-day-viewport{min-width:0;overflow-x:hidden}
 .calendar-all-day{border-bottom:0;min-height:24px;max-height:none;row-gap:3px;padding-block:3px;position:relative;isolation:isolate;align-content:start;box-sizing:border-box}
 .calendar-all-day-label{white-space:nowrap;padding:7px 3px;font-size:9px}.calendar-zone{font-size:9px;padding:10px 3px;word-break:normal;overflow:hidden;text-overflow:ellipsis}
 .all-day-gutter{grid-column:1;grid-row:1 / -1;position:relative;min-width:0;background:var(--surface);z-index:6}
@@ -514,7 +528,7 @@ defineExpose({revealRecord})
 .calendar-content .calendar-day-track{background-image:linear-gradient(to bottom,var(--border) 0 1px,transparent 1px),radial-gradient(circle at 1px 1px,color-mix(in srgb,var(--border) 65%,transparent) .6px,transparent .8px);background-size:100% var(--calendar-hour-height,48px),3px var(--calendar-hour-height,48px);background-position:0 0,0 calc(var(--calendar-hour-height,48px) / 2);background-repeat:repeat}
 .calendar-day-track.today{background-color:color-mix(in srgb,var(--primary) 2%,var(--surface))}
 .calendar-scale-control{font-size:12px;color:var(--muted)}
-.shared-calendar-axis .calendar-context{position:sticky;top:8px;margin:8px 48px 0 9px;height:max(0px,calc(var(--calendar-viewport-height) - 16px));overflow:hidden}
+.shared-calendar-axis .calendar-context{position:sticky;top:8px;margin:8px 48px 0 9px;overflow:hidden}
 .shared-calendar-axis .calendar-day-track.active-day,.shared-calendar-axis .all-day-cell.active-day{background-color:color-mix(in srgb,var(--primary) 5%,var(--surface))}
 
 .calendar-event,.calendar-event.planned,.calendar-event.work,.all-day-event,.all-day-event.deadline{border-left-color:var(--source-color,var(--record-color))}

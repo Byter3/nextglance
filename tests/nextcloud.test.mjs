@@ -1282,6 +1282,83 @@ test('native Deck date edits reject ambiguous date-only input, reversed ranges a
   assert.equal(stale.calls.length, 1);
 });
 
+test('scheduling an undated Deck card retains edits made since the stack was listed', async () => {
+  const record = deckRecord();
+  const original = {...deckSnapshot, duedate: null};
+  delete original.startdate;
+  record.remote.snapshot = original;
+  const latest = {...original, startdate: '', title: 'Revised plan', description: 'Shared notes', order: 11,
+    owner: 'new-owner', color: '#123456', done: '2026-10-22T09:00:00Z', lastModified: 456,
+    permissions: {PERMISSION_EDIT: true}, relatedBoard: {id: 2}, ETag: 'detail-hash'};
+  const due = '2026-10-25T18:00:00+01:00';
+  const {client, calls} = fixture((url, options) => {
+    assert.ok(url.endsWith('/boards/2/stacks/3/cards/7'));
+    if (!options.method) return reply(latest, 200, {ETag: '"fresh-detail"'});
+    assert.equal(options.headers['If-Match'], '"fresh-detail"');
+    assert.deepEqual(JSON.parse(options.body), {
+      title: latest.title, description: latest.description, type: latest.type, owner: latest.owner, order: 11,
+      archived: false, done: latest.done, color: latest.color, startdate: null, duedate: due,
+    });
+    return reply({...latest, duedate: '2026-10-25T17:00:00Z'});
+  });
+  const saved = await client.updateRecordDates({due, etag: record.etag}, record);
+  assert.equal(saved.duedate, '2026-10-25T17:00:00Z');
+  assert.equal(original.duedate, null);
+  assert.deepEqual(calls.map(call => call.method), [undefined, 'PUT']);
+});
+
+test('Deck date preflight accepts equivalent instants and uses only a fresh strong validator', async () => {
+  for (const [jsonTag, expected] of [['new-native-hash', '"new-native-hash"'], ['W/"weak"', undefined], [undefined, undefined]]) {
+    const latest = {...deckSnapshot, startdate: '2026-10-23T11:00:00+02:00', permissions: {PERMISSION_EDIT: true}, ETag: jsonTag};
+    const {client, calls} = fixture((_url, options) => {
+      if (!options.method) return reply(latest, 200, {ETag: 'W/"proxy-version"'});
+      assert.equal(options.headers['If-Match'], expected);
+      assert.equal(JSON.parse(options.body).startdate, latest.startdate);
+      return reply({...latest, duedate: null});
+    });
+    await client.updateRecordDates({due: '', etag: deckRecord().etag}, deckRecord());
+    assert.deepEqual(calls.map(call => call.method), [undefined, 'PUT']);
+  }
+});
+
+test('Deck date preflight rejects changed dates, moved cards, revoked access and incomplete baselines', async () => {
+  const due = '2026-10-26T12:00:00Z';
+  for (const [changes, code] of [
+    [{duedate: null}, 'CONFLICT'], [{startdate: 'invalid'}, 'CONFLICT'], [{stackId: 9}, 'CONFLICT'],
+    [{relatedBoard: {id: 8}}, 'CONFLICT'], [{id: 8}, 'CONFLICT'], [{archived: true}, 'CONFLICT'],
+    [{deletedAt: 123}, 'CONFLICT'], [{permissions: {PERMISSION_EDIT: false}}, 'PERMISSION'],
+    [{relatedBoard: {id: 2, archived: true}}, 'PERMISSION'],
+  ]) {
+    const {client, calls} = fixture(() => reply({...deckSnapshot, permissions: {PERMISSION_EDIT: true}, ...changes}));
+    await assert.rejects(client.updateRecordDates({due}, deckRecord()), {code});
+    assert.deepEqual(calls.map(call => call.method), [undefined]);
+  }
+  for (const snapshot of [null, {}, {id: 7}, {...deckSnapshot, id: 8}, {...deckSnapshot, stackId: 8}, {...deckSnapshot, relatedBoard: {id: 8}}, {...deckSnapshot, startdate: 'unknown'}]) {
+    const record = deckRecord();
+    record.remote.snapshot = snapshot;
+    const {client, calls} = fixture(() => reply({...deckSnapshot, permissions: {PERMISSION_EDIT: true}}));
+    await assert.rejects(client.updateRecordDates({due}, record), {code: 'CONFLICT'});
+    assert.ok(calls.every(call => !call.method));
+  }
+});
+
+test('Deck date writes require confirmation of the card, stack and both boundaries', async () => {
+  const latest = {...deckSnapshot, permissions: {PERMISSION_EDIT: true}};
+  const due = '2026-10-26T12:00:00Z';
+  for (const [status, patch, code] of [
+    [412, {}, 'CONFLICT'], [200, {id: 8}, 'UNAVAILABLE'], [200, {stackId: 8}, 'UNAVAILABLE'],
+    [200, {relatedBoard: {id: 8}}, 'UNAVAILABLE'], [200, {startdate: null}, 'UNAVAILABLE'], [200, {duedate: null}, 'UNAVAILABLE'],
+  ]) {
+    const {client, calls} = fixture((_url, options) => options.method === 'PUT'
+      ? reply({...latest, duedate: due, ...patch}, status) : reply(latest, 200, {ETag: '"fresh"'}));
+    await assert.rejects(client.updateRecordDates({due}, deckRecord()), {code});
+    assert.deepEqual(calls.map(call => call.method), [undefined, 'PUT']);
+    assert.equal(calls[1].headers['If-Match'], '"fresh"');
+  }
+  const {client} = fixture((_url, options) => options.method === 'PUT' ? reply({id: 7, stackId: 3}) : reply(latest));
+  await assert.rejects(client.updateRecordDates({start: '', due: ''}, deckRecord()), {code: 'UNAVAILABLE'});
+});
+
 test('planner metadata uses its own v2 cloud file and rejects old dashboard schema', async () => {
   const { client, calls } = fixture(() => reply(workspace, 200, { ETag: '"v2"' }));
   assert.deepEqual((await client.readWorkspace()).workspace, workspace);

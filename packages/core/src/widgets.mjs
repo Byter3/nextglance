@@ -10,6 +10,7 @@ import {widgetCalendarGrid} from './widget-calendar.mjs'
 import {unscheduledRecords} from './unscheduled.mjs'
 import {sourceColor} from './record-presentation.mjs'
 import {widgetAppearance} from './theme-cache.mjs'
+import {noteExcerpt,noteFolder,selectNotes} from './notes-view.mjs'
 import {listDueGroups} from './list-groups.mjs'
 import {calendarDateContext as dates,validDay} from './calendar-date-context.mjs'
 
@@ -18,15 +19,15 @@ const plain=value=>Boolean(value)&&typeof value==='object'&&!Array.isArray(value
 const id=value=>typeof value==='string'&&value.length>0&&value.length<=512&&!value.includes('\0')&&!['__proto__','constructor','prototype'].includes(value)
 const text=(value,max=500)=>typeof value==='string'&&!value.includes('\0')?value.trim().slice(0,max):''
 const ids=value=>[...new Set(list(value).filter(id))].slice(0,5000)
-const pages=['overview','calendar','timeline','board','list']
+const pages=['overview','calendar','timeline','board','list','notes']
 const kinds=['event','task','card']
-const kindSource={event:'calendar',task:'tasks',card:'deck'}
-const pageTitle={overview:'Overview',calendar:'Calendar',timeline:'Timeline',board:'Board',list:'List'}
+const kindSource={event:'calendar',task:'tasks',card:'deck',note:'notes'}
+const pageTitle={overview:'Overview',calendar:'Calendar',timeline:'Timeline',board:'Board',list:'List',notes:'Notes'}
 const number=value=>Number.isInteger(value)&&value>0&&value<=2147483647
 const pick=(value,values,fallback)=>values.includes(value)?value:fallback
 const compare=(a,b)=>a<b?-1:a>b?1:0
 const isWorkTimeline=page=>page==='overview'||page==='timeline'
-const uniqueRecords=records=>[...new Map(list(records).filter(record=>record&&id(record.id)&&kinds.includes(record.kind)&&kindSource[record.kind]===record.source).map(record=>[record.id,record])).values()]
+const uniqueRecords=records=>[...new Map(list(records).filter(record=>record&&id(record.id)&&Object.hasOwn(kindSource,record.kind)&&kindSource[record.kind]===record.source).map(record=>[record.id,record])).values()]
 
 /** Unknown versions/identity conflicts fail closed, never widen an existing widget. */
 export function normalizeWidgetConfig(input={},identity={}) {
@@ -36,15 +37,17 @@ export function normalizeWidgetConfig(input={},identity={}) {
   const widgetId=identity.widgetId??input.widgetId,accountKey=identity.accountKey??input.accountKey
   if(!number(widgetId)||!id(accountKey))return null
   if(input.generation!==undefined&&!number(input.generation))return null
-  const page=pick(input.page,pages,'overview'),defaultKinds=page==='calendar'?['event']:page==='list'?['task']:page==='board'?['task','card']:kinds
+  if(input.noteId!==undefined && (!id(input.noteId)||input.page!=='notes'))return null
+  const page=pick(input.page,pages,'overview'),defaultKinds=page==='notes'?['note']:page==='calendar'?['event']:page==='list'?['task']:page==='board'?['task','card']:kinds
   const creationDefaults={}
-  for(const kind of kinds){const value=input.creationDefaults?.[kind];if(plain(value)&&id(value.collectionId))creationDefaults[kind]={collectionId:value.collectionId,...(kind==='card'&&id(value.stackId)?{stackId:value.stackId}:{})}}
+  for(const kind of (page==='notes'?['note']:kinds)){const value=input.creationDefaults?.[kind];if(plain(value)&&id(value.collectionId))creationDefaults[kind]={collectionId:value.collectionId,...(kind==='card'&&id(value.stackId)?{stackId:value.stackId}:{})}}
   return {version:1,widgetId,accountKey,generation:input.generation??1,title:text(input.title,80)||pageTitle[page],page,
+    ...(input.noteId?{noteId:input.noteId}:{}),
     scopeId:id(input.scopeId)?input.scopeId:'all',sourceMode:input.sourceMode==='selected'||list(input.collectionIds).length?'selected':'all',collectionIds:ids(input.collectionIds),
-    kinds:[...new Set(Array.isArray(input.kinds)?input.kinds.filter(kind=>kinds.includes(kind)):defaultKinds)].filter(kind=>page!=='board'||kind!=='event'),
-    statusIds:ids(input.statusIds),projectIds:ids(input.projectIds),tagNames:[...new Map(list(input.tagNames).map(value=>text(value)).filter(Boolean).map(value=>[organizationTagKey(value),value])).values()].slice(0,5000),
-    assignment:input.assignment==='me'?'me':'all',includeUnassigned:input.includeUnassigned!==false,showCompleted:input.showCompleted===true,query:text(input.query,2000),
-    dateRange:pick(input.dateRange,['all','today','week','month','overdue'],['board','list'].includes(page)?'all':'week'),
+    kinds:[...new Set(Array.isArray(input.kinds)?input.kinds.filter(kind=>page==='notes'?kind==='note':kinds.includes(kind)):defaultKinds)].filter(kind=>page!=='board'||kind!=='event'),
+    statusIds:page==='notes'?[]:ids(input.statusIds),projectIds:ids(input.projectIds),tagNames:[...new Map(list(input.tagNames).map(value=>text(value)).filter(Boolean).map(value=>[organizationTagKey(value),value])).values()].slice(0,5000),
+    assignment:page!=='notes'&&input.assignment==='me'?'me':'all',includeUnassigned:input.includeUnassigned!==false,showCompleted:input.showCompleted===true,query:text(input.query,2000),
+    dateRange:page==='notes'?'all':pick(input.dateRange,['all','today','week','month','overdue'],['board','list','notes'].includes(page)?'all':'week'),
     ...(page==='timeline'&&input.hideUnscheduled===true?{hideUnscheduled:true}:{}),
     ...(page==='list'&&Array.isArray(input.collapsedListGroups)?{collapsedListGroups:ids(input.collapsedListGroups).filter(key=>key.startsWith('heading:'))}:{}),
     groupLinkedTasks:input.groupLinkedTasks===undefined?page==='board':input.groupLinkedTasks===true,
@@ -76,9 +79,17 @@ export function widgetCatalog(state,options={}) {
 function catalogFor(index,state,options) {
   if(!id(options.accountKey)||!index)return {version:1,accountKey:options.accountKey||'',spaces:[],sources:[],statuses:[],projects:[],tags:[]}
   const spaces=[{id:'all',title:'My overview'},...index.workspace.spaces.filter(space=>id(space.id)).map(space=>({id:space.id,title:text(space.name)}))]
-  const pools=new Map(spaces.map(space=>[space.id,scopeCollections(index,space.id).allowed]))
+  const notes=index.records.filter(record=>record.kind==='note'&&record.source==='notes')
+  const noteTags=new Map()
+  for(const record of notes)for(const tag of list(record.fileTags)){
+    const title=text(tag.title),key=organizationTagKey(title)
+    if(key)noteTags.set(key,{title,...(tag.color?{color:tag.color}:{})})
+  }
+  const pools=new Map(spaces.map(space=>[space.id,scopeCollections(index,space.id)]))
   return {version:1,accountKey:options.accountKey,spaces,appearance:widgetAppearance(state),defaults:Object.fromEntries(pages.map(page=>[page,normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page})])),
-    sources:index.collections.map(collection=>({id:collection.id,title:text(collection.title),source:collection.source,kind:Object.keys(kindSource).find(kind=>kindSource[kind]===collection.source),color:sourceColor({collectionId:collection.id},index.collections),readonly:collection.readonly===true,scopeIds:spaces.filter(space=>pools.get(space.id).has(collection.id)).map(space=>space.id),...(collection.source==='deck'?{stacks:list(collection.stacks).filter(stack=>id(stack.id)).map(stack=>({id:stack.id,title:text(stack.title)}))}:{})})),
+    noteTags:[...noteTags.values()].sort((a,b)=>a.title.localeCompare(b.title)),
+    notes:notes.map(record=>({id:record.id,title:text(record.title),collectionId:record.collectionId,scopeIds:spaces.filter(space=>pools.get(space.id).recordIds.has(record.id)).map(space=>space.id)})),
+    sources:index.collections.map(collection=>({id:collection.id,title:text(collection.title),source:collection.source,kind:Object.keys(kindSource).find(kind=>kindSource[kind]===collection.source),color:sourceColor({collectionId:collection.id},index.collections),readonly:collection.readonly===true,scopeIds:spaces.filter(space=>pools.get(space.id).allowed.has(collection.id)).map(space=>space.id),...(collection.source==='deck'?{stacks:list(collection.stacks).filter(stack=>id(stack.id)).map(stack=>({id:stack.id,title:text(stack.title)}))}:{})})),
     statuses:spaces.flatMap(space=>[{id:'$unmapped',title:'Unmapped',color:'#8b939f'},...effectiveStatusMapping(index.workspace,space.id,index.collections).columns].map(column=>({...column,scopeId:space.id}))),
     projects:list(index.workspace.projects).filter(project=>!project.archived&&id(project.id)).map(project=>({id:project.id,title:text(project.name),spaceId:project.spaceId})),
     tags:organizationTagOptions(index.records,index.collections).map(tag=>({title:tag.title,...(tag.color?{color:tag.color}:{})}))}
@@ -156,11 +167,12 @@ function contextFor(index,config,options,date) {
   if(config.projectIds.some(value=>!projects.some(project=>project.id===value)))return unavailable('A saved group is unavailable in this Space. Open widget settings to clear the group filter.')
   const projectRecords=new Set(config.projectIds.flatMap(value=>[...scopeRecordIds(index.workspace,index.records,value,index.membership)]))
   // Share only within a single publication, for the exact authorized sources.
-  const sourceKey=JSON.stringify([...families])
+  const notesPage=config.page==='notes'
+  const sourceKey=JSON.stringify([notesPage,...families])
   let selection=index.rangeSelection
   if (!selection || selection.key!==sourceKey) {
-    const records=index.records.filter(record=>recordIds.has(record.id)&&matchesSource(record))
-    selection={key:sourceKey,records,ranges:ranges(records,index.workspace.plans,index.relations,date)}
+    const records=index.records.filter(record=>recordIds.has(record.id)&&matchesSource(record)&&(notesPage?record.kind==='note':record.kind!=='note'))
+    selection={key:sourceKey,records,ranges:notesPage?new Map():ranges(records,index.workspace.plans,index.relations,date)}
     if(index.shareSelections) index.rangeSelection=selection
   }
   const rangeMap=index.shareSelections && isWorkTimeline(config.page)?new Map(selection.ranges):selection.ranges
@@ -170,8 +182,10 @@ function contextFor(index,config,options,date) {
   const query=config.query.toLocaleLowerCase()
   let records=selection.records.filter(record=>config.kinds.includes(record.kind) &&
     plannerAssignmentAndQueryMatch(record,settings,index.state.connection?.username,query))
+  if(config.noteId)records=records.filter(record=>record.id===config.noteId)
   if(config.projectIds.length)records=records.filter(record=>projectRecords.has(record.id))
-  if(wantedTags.size)records=records.filter(record=>[...list(record.tags),...list(record.tagDetails).map(tag=>tag.title)].some(tag=>wantedTags.has(organizationTagKey(tag))))
+  if(wantedTags.size)records=records.filter(record=>(notesPage?list(record.fileTags).map(tag=>tag.title):[...list(record.tags),...list(record.tagDetails).map(tag=>tag.title)]).some(tag=>wantedTags.has(organizationTagKey(tag))))
+  if(config.noteId&&!records.length)return unavailable('This note is unavailable in this widget.')
   const contextCandidates=records
   records=filterUnifiedStatuses(records,settings.statusMapping,config.statusIds).filter(record=>dateMatches(record,config,date,rangeMap))
   records=filterCompletedWork(records,index.relations,config.page,config.showCompleted)
@@ -194,7 +208,8 @@ function contextFor(index,config,options,date) {
     })
   }
   const compareTitle=(a,b)=>compare(String(a.title||''),String(b.title||''))||compare(a.id,b.id)
-  if(config.sort==='title')records=[...records].sort(compareTitle)
+  if(notesPage)records=selectNotes(records)
+  else if(config.sort==='title')records=[...records].sort(compareTitle)
   else if(config.page==='timeline')records=orderTimelineRecords(records,index.relations,index.workspace.planner?.arrangements?.[config.scopeId]?.timelineRows)
   else records=[...records].sort((a,b)=>compare(rangeMap.get(a.id)?.start||'9999',rangeMap.get(b.id)?.start||'9999')||compare(String(a.start||a.due||''),String(b.start||b.due||''))||compareTitle(a,b))
   return {ok:true,config,settings,records,collections,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
@@ -467,7 +482,13 @@ function snapshot(index,input,options,date,desktop=false) {
   const config=normalizeWidgetConfig(input),context=contextFor(index,config,options,date)
   const base={version:1,sourceScopeVersion:1,timeZone:date.timeZone,widgetId:config?.widgetId??input?.widgetId,accountKey:config?.accountKey??'',generation:config?.generation??0,page:config?.page??'overview',scopeId:config?.scopeId??'all',title:config?.title||'NextGlance',state:context.ok?context.records.length?'ready':'empty':'unavailable',generatedAt:date.instant,rows:[],totalCount:context.records.length,truncated:false}
   if(!context.ok)base.message=context.message
-  else {
+  else if(config.page==='notes') {
+    const visible=context.records.slice(0,desktop?400:25)
+    base.rows=visible.map(record=>({type:'item',kind:'note',source:'notes',id:'record:'+record.id,recordId:record.id,collectionId:record.collectionId,title:text(record.title),subtitle:noteFolder(record),summary:noteExcerpt(record)}))
+    base.truncated=context.records.length>visible.length
+    base.contextLabel=context.scopeTitle
+    if(!base.rows.length)base.message='No notes match this widget.'
+  } else {
     context.desktop=desktop
     context.boardMode=input.boardMode
     const rowLimit=desktop?400:25
@@ -545,7 +566,11 @@ function snapshot(index,input,options,date,desktop=false) {
     }
     if(config.page==='calendar'&&config.calendarLayout==='month')base.month=month(context)
     if(!base.totalCount)base.message='No items match this widget’s filters.'
-    const sources=new Set(context.collections.map(collection=>collection.source)),statuses=list(index.state.statuses).filter(status=>sources.has(status.source))
+  }
+  if(context.ok) {
+    const sources=new Set(context.collections.map(collection=>collection.source))
+    if(desktop)base.verifiedSources=[...sources]
+    const statuses=list(index.state.statuses).filter(status=>sources.has(status.source))
     const stamps=statuses.map(status=>status.lastSyncedAt).filter(value=>typeof value==='string'&&Number.isFinite(Date.parse(value)))
     if(stamps.length===sources.size&&stamps.length)base.sourceVerifiedAt=[...stamps].sort()[0]
     const metadata=options.metadataVerifiedAt||index.state.deviceSync?.plannerVerifiedAt||index.state.storage?.lastSyncedAt
@@ -585,12 +610,14 @@ export function validateWidgetIntent(intent,input,state,options={}) {
   }
   if(intent.action==='create'){
     const allowed=context.collections.filter(collection=>collection.readonly!==true&&config.kinds.some(kind=>kindSource[kind]===collection.source))
-    if(!allowed.length)return fail('No writable destination is available in this widget. Open NextGlance to check source access.')
+    const rootNotes=config.page==='notes'&&config.scopeId==='all'&&config.sourceMode==='all'&&config.kinds.includes('note')&&
+      (state.queuedNativeOperations?.includes('createNote')||state.statuses?.some(s=>s.source==='notes'&&s.state==='connected'&&!s.permissionDenied&&!s.cached))
+    if(!allowed.length&&!rootNotes)return fail('No writable destination is available in this widget. Open NextGlance to check source access.')
     if(intent.kind!==undefined&&!config.kinds.includes(intent.kind))return fail('This item type is excluded from the widget.')
     const kind=intent.kind||(config.kinds.length===1?config.kinds[0]:undefined)
     if(kind){
       const candidates=allowed.filter(collection=>collection.source===kindSource[kind]),saved=config.creationDefaults[kind]
-      if(!candidates.length)return fail('Choose a writable destination for this item type.')
+      if(!candidates.length&&!(rootNotes&&kind==='note'))return fail('Choose a writable destination for this item type.')
       result.kind=kind
       const collection=candidates.find(value=>value.id===saved?.collectionId)||(candidates.length===1?candidates[0]:undefined)
       if(collection){result.collectionId=collection.id;if(kind==='card'&&saved?.stackId&&list(collection.stacks).some(stack=>stack.id===saved.stackId))result.stackId=saved.stackId}

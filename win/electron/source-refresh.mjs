@@ -25,7 +25,13 @@ export async function refreshNativeSources({store,client,session,current,selecte
       incoming.records=incoming.records.map(record=>{
         const previous=byId.get(record.id)||(record.identity?.key?byIdentity.get(`${record.source}\0${record.identity.key}`):undefined)
         if(!previous)return record
-        return {...record,...(record.source==='deck'&&record.attachmentFileIds===undefined&&previous.attachmentFileIds?{attachmentFileIds:previous.attachmentFileIds}:{}),...(record.source==='notes'&&record.fileTags===undefined&&previous.fileTags?{fileTags:previous.fileTags,tagDetails:previous.fileTags,tags:[...new Set([...(record.tags||[]),...previous.fileTags.map(tag=>tag.title)])]}:{})}
+        if (record.source==='notes' && previous.source==='notes') {
+          const sameRevision=record.etag && record.etag===previous.etag && record.remote?.nativeId!=null && String(record.remote.nativeId)===String(previous.remote?.nativeId)
+          return {...record,...(sameRevision && record.body===undefined && previous.body!==undefined ? {body:previous.body} : {}),
+            ...(sameRevision && record.body===undefined && record.noteExcerpt===undefined && previous.noteExcerpt!==undefined ? {noteExcerpt:previous.noteExcerpt} : {}),
+            ...(record.fileTags===undefined && previous.fileTags ? {fileTags:previous.fileTags,tagDetails:previous.fileTags,tags:[...new Set([...(record.tags||[]),...previous.fileTags.map(tag=>tag.title)])]} : {})}
+        }
+        return record.source==='deck' && record.attachmentFileIds===undefined && previous.attachmentFileIds ? {...record,attachmentFileIds:previous.attachmentFileIds} : record
       })
       const reconciled=reconcileRefreshedCache(before,cache,incoming,selected)
       successful=reconciled.successful

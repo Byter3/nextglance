@@ -2,6 +2,43 @@
   "format": "nextspace-test-vectors",
   "version": 1,
   "cases": [
+    {"id":"calendar-saved-pan-week","behavior":"A moving four-day Calendar requests a bounded range of surrounding local weeks from the saved index","specRef":"PERF-25","initialState":{},"input":{"operation":"calendar.savedPanWindow","first":"2026-03-26","last":"2026-03-29"},"expected":{"output":["2026-03-16","2026-04-13"]}},
+    {
+      "id": "confirmed-queued-task-replaces-readonly-preview",
+      "behavior": "A date-range read started before task creation adopts the confirmed task and a repeated host publication keeps its writable record and current revision",
+      "specRef": "PERF-26",
+      "initialState": {
+        "connection": {"serverUrl":"https://studio.example","username":"artist","connected":true},
+        "before": {"records":[],"pendingNativeEdits":[]},
+        "current": {
+          "records":[{"id":"pending:11111111-1111-4111-8111-111111111111","source":"tasks","kind":"task","collectionId":"list","title":"Review","readonly":true}],
+          "pendingNativeEdits":[{"id":"11111111-1111-4111-8111-111111111111","recordId":"pending:11111111-1111-4111-8111-111111111111","operation":"createTask","status":"sending"}]
+        }
+      },
+      "input": {
+        "operation": "presentation.repeatHostPublication",
+        "incoming": {
+          "records":[{"id":"saved-task","source":"tasks","kind":"task","collectionId":"list","title":"Review","readonly":false,"etag":"\"confirmed\""}],
+          "recordIdAliases":{"pending:11111111-1111-4111-8111-111111111111":"saved-task"},
+          "pendingNativeEdits":[]
+        }
+      },
+      "expected": {"output": [
+        [{"id":"saved-task","source":"tasks","kind":"task","collectionId":"list","title":"Review","readonly":false,"etag":"\"confirmed\""}],
+        [{"id":"saved-task","source":"tasks","kind":"task","collectionId":"list","title":"Review","readonly":false,"etag":"\"confirmed\""}]
+      ]}
+    },
+    {"id":"notes-sticky-identity","behavior":"A single sticky projects only its chosen note","specRef":"NOTES-01","initialState":{"config":{"widgetId":1,"accountKey":"fixture","page":"notes","noteId":"b"},"options":{"accountKey":"fixture","now":1796205600000,"timeZone":"UTC"},"state":{"workspace":{"spaces":[],"projects":[]},"collections":[{"id":"folder","source":"notes","title":"Notes"}],"records":[{"id":"a","kind":"note","source":"notes","collectionId":"folder","title":"One"},{"id":"b","kind":"note","source":"notes","collectionId":"folder","title":"Two"}]}},"input":{"operation":"widget.rows"},"expected":{"output":["b"]}},
+    {"id":"notes-sticky-removed","behavior":"A sticky for a removed note does not display a different note","specRef":"NOTES-01","initialState":{"config":{"widgetId":1,"accountKey":"fixture","page":"notes","noteId":"missing"},"options":{"accountKey":"fixture","now":1796205600000,"timeZone":"UTC"},"state":{"workspace":{"spaces":[],"projects":[]},"collections":[{"id":"folder","source":"notes","title":"Notes"}],"records":[{"id":"a","kind":"note","source":"notes","collectionId":"folder","title":"One"}]}},"input":{"operation":"widget.state"},"expected":{"output":"unavailable"}},
+    {"id":"sync36-foreground-within-interval","specRef":"SYNC-36","behavior":"A real foreground entry checks enabled sources again seconds after the last pass","initialState":{"settings":{"caldavMinutes":360,"deckMinutes":360,"wifiOnly":false},"statuses":[],"lastAttempts":{"caldav":1700000000000,"deck":1700000000000,"other":1700000000000}},"input":{"operation":"sync.due","now":1700000001000,"includeOthers":true,"foregroundEntry":true},"expected":{"output":["tasks","calendar","deck","notes","collectives"]}},
+    {"id":"sync36-foreground-manual-only","specRef":"SYNC-36","behavior":"A foreground check respects explicit Manual only choices","initialState":{"settings":{"caldavMinutes":0,"deckMinutes":0,"wifiOnly":true},"statuses":[],"lastAttempts":{"other":1700000000000}},"input":{"operation":"sync.due","now":1700000001000,"includeOthers":true,"foregroundEntry":true},"expected":{"output":["notes","collectives"]}},
+    {"id":"deck-date-retry-renamed","specRef":"EDIT-30","behavior":"A date retry tolerates a new title and an equivalent instant","initialState":{"baseline":{"id":"card","source":"deck","collectionId":"board","stackId":"1","start":"2026-03-05T10:00:00+01:00"},"fresh":{"id":"card","source":"deck","collectionId":"board","stackId":"1","start":"2026-03-05T09:00:00Z","title":"Revised title"},"patches":[{"start":"2026-03-05T12:00:00Z"}]},"input":{"operation":"record.editRetry"},"expected":{"output":true}},
+    {"id":"deck-date-retry-other-bound","specRef":"EDIT-30","behavior":"A due-only retry requires review when a collaborator added a start date","initialState":{"baseline":{"id":"card","source":"deck","collectionId":"board","stackId":"1"},"fresh":{"id":"card","source":"deck","collectionId":"board","stackId":"1","start":"2026-03-05T09:00:00Z"},"patches":[{"due":"2026-03-06T09:00:00Z"}]},"input":{"operation":"record.editRetry"},"expected":{"output":false}},
+    {"id":"deck-date-retry-moved","specRef":"EDIT-30","behavior":"A date draft for a card moved between stacks requires review","initialState":{"baseline":{"id":"card","source":"deck","collectionId":"board","stackId":"1"},"fresh":{"id":"card","source":"deck","collectionId":"board","stackId":"2"},"patches":[{"due":"2026-03-06T09:00:00Z"}]},"input":{"operation":"record.editRetry"},"expected":{"output":false}},
+    {"id":"deck-date-empty-range","specRef":"EDIT-30","behavior":"A renamed and reordered undated card can be scheduled","initialState":{"saved":{"title":"First","due":null},"current":{"title":"Second","order":5,"start":"","due":null}},"input":{"operation":"deck.dateRangeMatches"},"expected":{"output":true}},
+    {"id":"deck-date-equivalent-offset","specRef":"EDIT-30","behavior":"Different offsets for the same instant describe the same schedule","initialState":{"saved":{"start":"2026-03-05T10:00:00+01:00"},"current":{"start":"2026-03-05T09:00:00.000Z"}},"input":{"operation":"deck.dateRangeMatches"},"expected":{"output":true}},
+    {"id":"deck-date-overlap","specRef":"EDIT-30","behavior":"A new server deadline invalidates the original schedule","initialState":{"saved":{},"current":{"due":"2026-03-05T09:00:00Z"}},"input":{"operation":"deck.dateRangeMatches"},"expected":{"output":false}},
+    {"id":"deck-date-unknown","specRef":"EDIT-30","behavior":"An invalid native date cannot authorize a write","initialState":{"saved":{"start":"unknown"},"current":{"start":"unknown"}},"input":{"operation":"deck.dateRangeMatches"},"expected":{"output":false}},
     {"id":"calendar-resize-timed-end","behavior":"A snapped end grip keeps the captured start and native revision","specRef":"EDIT-29","initialState":{"id":"session","kind":"event","start":"2026-03-05T09:00:00Z","end":"2026-03-05T12:00:00Z","etag":"v1"},"input":{"operation":"calendar.resize","edge":"end","days":0,"minutes":-32},"expected":{"output":{"id":"session","etag":"v1","start":"2026-03-05T09:00:00Z","end":"2026-03-05T11:30:00.000Z","allDay":false}}},
     {"id":"calendar-resize-inclusive-task","behavior":"Shortening a task by one day shifts its inclusive deadline without adding an exclusive-end day","specRef":"EDIT-29","initialState":{"id":"work","kind":"task","start":"2026-03-04","due":"2026-03-07"},"input":{"operation":"calendar.resize","edge":"end","days":-1,"minutes":0},"expected":{"output":{"id":"work","start":"2026-03-04","due":"2026-03-06"}}},
     {"id":"calendar-resize-exclusive-event","behavior":"An all-day event must retain a positive exclusive end","specRef":"EDIT-29","initialState":{"id":"booking","kind":"event","start":"2026-03-04","end":"2026-03-06","allDay":true},"input":{"operation":"calendar.resize","edge":"end","days":-2,"minutes":0},"expected":{"output":null}},
@@ -1644,6 +1681,26 @@
           "scrollLeft": 585.5,
           "dayWidth": 80
         }
+      }
+    },
+    {
+      "id": "touch-pan-displacement-on-release",
+      "behavior": "A quick swipe with coalesced movement scrolls the schedule even when release is the first travel sample",
+      "specRef": "D.PRESENT-06",
+      "initialState": {
+        "mode": "pending",
+        "points": [{ "id": 1, "x": 300, "y": 120 }],
+        "origin": { "id": 1, "x": 300, "y": 120 },
+        "last": { "id": 1, "x": 300, "y": 120 },
+        "startedAt": 1
+      },
+      "input": {
+        "operation": "touch.transition",
+        "event": { "type": "up", "id": 1, "x": 50, "y": 122, "now": 66 }
+      },
+      "expected": {
+        "nextState": { "mode": "idle", "points": [] },
+        "output": [{ "type": "pan", "dx": -250, "dy": 2 }, { "type": "panEnd" }, { "type": "suppressClick" }]
       }
     },
     {

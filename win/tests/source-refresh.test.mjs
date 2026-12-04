@@ -29,6 +29,17 @@ test('obsolete slow history result cannot publish after a newer persisted choice
   release.resolve({records:[record('obsolete')],collections:[],statuses:[{source:'calendar',state:'connected'}]})
   assert.equal(await reading,false);assert.equal(cache().records[0].id,'event');assert.deepEqual(verified,[])
 })
+
+test('metadata-only Notes retain previously opened text only while identity and revision agree',async()=>{
+  const {options,cache}=fixture()
+  options.selected=['notes']
+  const saved=['unchanged','changed','replaced'].map((id,i)=>({...record(id,'notes'),etag:'"v1"',remote:{nativeId:i+1},body:'Private '+id}))
+  await options.store.updateCache(value=>({...value,records:[...value.records,...saved]}))
+  options.client.readAll=async()=>({records:saved.map(({body,...row},i)=>({...row,...(i===1?{etag:'"v2"'}:i===2?{remote:{nativeId:9}}:{})})),
+    collections:[{id:'notes',source:'notes'}],statuses:[{source:'notes',state:'connected'}]})
+  await refreshNativeSources(options)
+  assert.deepEqual(cache().records.filter(row=>row.source==='notes').map(row=>row.body),['Private unchanged',undefined,undefined])
+})
 test('acknowledged edits and deletions during slow reproject win over its older source rows',async()=>{
   const {options,cache}=fixture(),started=deferred(),release=deferred()
   options.client.readAll=async()=>{started.resolve();return release.promise}

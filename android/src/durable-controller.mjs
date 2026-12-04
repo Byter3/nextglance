@@ -4,11 +4,13 @@ import {problem,validCollection,validRecord} from './foundation.mjs'
 import {nativeKey} from './native-edits.mjs'
 import {prepareCardTaskBatch} from '@nextspace/core/card-tasks.mjs'
 import {prepareChecklistUpload} from './checklist-upload.mjs'
+import {projectPendingView} from './pending-view.mjs'
 
 /** The Activity observes persisted jobs. Only the platform runner sends them. */
 export function createDurableController({call, context, current, adopt, changed, reconcilePlanner, timers, now, makeId}) {
   let supported=false, rows=[], serial=Promise.resolve(), timer, previousProjection, savedProjection, visibleProjection, revision
   let inspection, queueVersion=0
+  let localRows=new WeakMap()
   const partialAdoptions=new Set()
   const empty=(state)=>({records:state.records,collections:state.collections})
   const denied=(state,source,id)=>state.statuses.some(status=>status.source===source&&(status.permissionDenied||status.revokedCollectionIds?.includes(id)))
@@ -35,11 +37,15 @@ export function createDurableController({call, context, current, adopt, changed,
     timer=timers.setTimeout(()=>{timer=undefined;void refresh().catch(()=>{})},delay)
     timer?.unref?.()
   }
-  async function inspect(selected, version) {
-    const reply=await call({operation:'list',accountName:selected.active.name,...(revision?{revision}:{})})
+  const list=async(active)=>call({operation:'list',accountName:active.name,...(revision?{revision}:{})})
+  function prefetch(active) {
+    return call?list(active).catch(()=>undefined):undefined
+  }
+  async function inspect(selected, version, prefetched) {
+    const reply=prefetched??await list(selected.active)
     if (!current(selected) || version!==queueVersion) return
     if (!Array.isArray(reply?.entries)) {update(rows,reply?.supported===true);return}
-    const receipts=reply.entries.filter(row=>row.status==='confirmed'||row.status==='review'&&row.outcome?.code==='PARTIAL_CREATE')
+    const receipts=reply.entries.filter(row=>row.status==='confirmed'||row.status==='review'&&['PARTIAL_CREATE','NOTE_TAGS_PENDING'].includes(row.outcome?.code))
     const pending=reply.entries.flatMap(row=>{
       // Keep the local pending projection until its server record has been
       // durably adopted. An adoption failure never replays the native write.
@@ -65,19 +71,19 @@ export function createDurableController({call, context, current, adopt, changed,
     }
     return continueReceipts
   }
-  async function refresh() {
+  async function refresh(prefetched) {
     if (!call) return
     if (inspection) return inspection
     const selected=context()
     if (!selected.active||!selected.visible) return
     const version=queueVersion
     let continueReceipts=false
-    const work=inspect(selected,version).then(value=>{continueReceipts=value}).finally(()=>{
+    const work=inspect(selected,version,prefetched).then(value=>{continueReceipts=value}).finally(()=>{
       if (inspection!==work) return
       inspection=undefined
       if (!current(selected)) return
       if (continueReceipts||version!==queueVersion) schedule(50)
-      else if (rows.some(row=>row.status!=='review'||row.outcome?.code==='PARTIAL_CREATE'&&!partialAdoptions.has(row.entry.id)))
+      else if (rows.some(row=>row.status!=='review'||['PARTIAL_CREATE','NOTE_TAGS_PENDING'].includes(row.outcome?.code)&&!partialAdoptions.has(row.entry.id)))
         schedule(!supported||rows.some(row=>row.nextAttemptAt>now())?5000:750)
     })
     inspection=work
@@ -96,8 +102,15 @@ export function createDurableController({call, context, current, adopt, changed,
       const collections=state.collections.map(collection=>({...collection,localEdit:Boolean(
         canEdit&&durableCollection(collection)&&!denied(state,collection.source,collection.id) || supported&&earlyTaskDestination?.(collection))}))
       const destinations=new Map(collections.map(collection=>[collection.id,collection]))
-      const records=state.records.map(record=>({...record,localEdit:Boolean((canEdit||supported&&indexedEdit)&&!denied(state,record.source,record.collectionId)&&
-        durableRecord(record,destinations.get(record.collectionId),indexedEdit?state.connection.serverUrl:undefined))}))
+      const records=state.records.map(record=>{
+        const localEdit=Boolean((canEdit||supported&&indexedEdit)&&!denied(state,record.source,record.collectionId)&&
+          durableRecord(record,destinations.get(record.collectionId),indexedEdit?state.connection.serverUrl:undefined))
+        const previous=localRows.get(record)
+        if(previous?.localEdit===localEdit)return previous
+        const projected={...record,localEdit}
+        localRows.set(record,projected)
+        return projected
+      })
       const queuedNativeOperations = canEdit ? DURABLE_OPERATIONS : [
         ...(supported&&earlyTaskDestination ? ['createTask'] : []),
         ...(indexedEdit&&records.some(record=>record.localEdit) ? DURABLE_OPERATIONS.filter(operation=>!durableCreationSource(operation)) : []),
@@ -107,21 +120,10 @@ export function createDurableController({call, context, current, adopt, changed,
     const pendingRows=rows.filter(durablePendingRow)
     const visible=pendingRows.filter(({entry,status})=>!denied(state,entry.collection.source,entry.collection.id)&&
       (entry.record?status!=='review':!state.recordIdAliases?.[entry.optimistic.id]))
-    const projectionKey=visible.map(row=>row.entry.id).join(':')
+    const projectionKey=visible.map(row=>row.entry.id+(row.status==='review'?'!':'')).join(':')
     if (visibleProjection?.base!==savedProjection||visibleProjection.key!==projectionKey) {
-      const pending=new Map(), provisional=[]
-      for (const {entry} of visible) {
-        if (!entry.record) provisional.push(entry.optimistic)
-        else {
-          const key=nativeKey(entry.record)
-          pending.set(key,{...pending.get(key),...entry.optimistic})
-        }
-      }
-      const records=pending.size?savedProjection.value.records.map(record=>{
-        const patch=pending.get(nativeKey(record))
-        return patch?{...record,...patch}:record
-      }):savedProjection.value.records
-      visibleProjection={base:savedProjection,key:projectionKey,records:provisional.length?[...records,...provisional]:records}
+      const records=projectPendingView({...state,records:savedProjection.value.records},visible,cacheKey(context().active),{waitForCreateAlias:true})
+      visibleProjection={base:savedProjection,key:projectionKey,records}
     }
     const value={collections:savedProjection.value.collections,records:visibleProjection.records,queuedNativeOperations:savedProjection.value.queuedNativeOperations,
       pendingNativeEdits:pendingRows.map(row=>{
@@ -176,7 +178,10 @@ export function createDurableController({call, context, current, adopt, changed,
       const collectionId=source?input?.collectionId:baseRecord?.collectionId
       const sourceKind=source??baseRecord?.source
       let collection=data.collections.find(item=>item.id===collectionId&&item.source===sourceKind)
-      if(operation==='createNote'&&!collectionId)collection=data.collections.find(item=>item.source==='notes'&&item.remote?.category==='')
+      if(operation==='createNote'&&!collectionId){
+        const choices=data.collections.filter(item=>item.source==='notes'&&durableCollection(item)&&!denied(data,'notes',item.id))
+        collection=choices.find(item=>item.remote.category===(input.category??''))??choices[0]
+      }
       if (!canQueueDurableOperation(operation,input,baseRecord,collection)) return undefined
       if (denied(data,collection.source,collection.id)) throw problem('Nextcloud denied access to this source.','PERMISSION')
       if (baseRecord&&rows.some(row=>row.status==='review'&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(baseRecord)))
@@ -212,6 +217,7 @@ export function createDurableController({call, context, current, adopt, changed,
   }
   function reset() {
     timers.clearTimeout(timer);timer=undefined
+    localRows=new WeakMap()
     inspection=undefined; ++queueVersion
     supported=false;rows=[];lastKey='[]';previousProjection=undefined;savedProjection=undefined;visibleProjection=undefined;revision=undefined;partialAdoptions.clear()
   }
@@ -221,7 +227,7 @@ export function createDurableController({call, context, current, adopt, changed,
     void call({operation:'kick',accountName:active.name}).catch(()=>{})
     schedule(0)
   }
-  return {enqueue,enqueueChecklist,action,needsPlannerReconciliation,project,hasPendingRecord,hasPending:()=>rows.length>0,refresh,schedule,wake,reset}
+  return {enqueue,enqueueChecklist,action,needsPlannerReconciliation,project,hasPendingRecord,hasPending:()=>rows.length>0,pendingRows:()=>rows,refresh,prefetch,schedule,wake,reset}
 }
 
 export function verifiedDurableOutcome(row, state) {

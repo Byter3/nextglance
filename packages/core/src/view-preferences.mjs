@@ -28,13 +28,16 @@ export function checkedViewPreferences(value){
 /** Extract only saved semantic pages. Geometry and active navigation never sync. */
 export function viewPreferencesFromLocal(store){
   const normalized=parseScopePreferences(JSON.stringify(store)),result=emptyViewPreferences()
-  for(const [scope,value]of Object.entries(normalized.scopes))if(Object.keys(value.pages).length)result.scopes[scope]={pages:structuredClone(value.pages)}
+  for(const [scope,value]of Object.entries(normalized.scopes)) {
+    const pages = Object.fromEntries(Object.entries(value.pages).filter(([page]) => views.includes(page)))
+    if(Object.keys(pages).length)result.scopes[scope]={pages:structuredClone(pages)}
+  }
   return checkedViewPreferences(result)
 }
 export function applyViewPreferences(store,preferences){
   const result=parseScopePreferences(JSON.stringify(store)),shared=checkedViewPreferences(preferences)
-  for(const value of Object.values(result.scopes))value.pages={}
-  for(const [scope,value]of Object.entries(shared.scopes))result.scopes[scope]={...(result.scopes[scope]||{view:'overview',calendarMode:'week',timelineFloatingEvents:false,timelineListCollapsed:false,boardGroupTasks:false}),pages:structuredClone(value.pages)}
+  for(const value of Object.values(result.scopes))value.pages=value.pages.notes?{notes:value.pages.notes}:{}
+  for(const [scope,value]of Object.entries(shared.scopes))result.scopes[scope]={...(result.scopes[scope]||{view:'overview',calendarMode:'week',timelineFloatingEvents:false,timelineListCollapsed:false,boardGroupTasks:false}),pages:{...result.scopes[scope]?.pages,...structuredClone(value.pages)}}
   return result
 }
 /** Seed only absent cloud pages, never overwrite another device with defaults. */

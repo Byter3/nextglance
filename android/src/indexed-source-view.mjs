@@ -14,17 +14,31 @@ const DAY = 86_400_000
 const PAGE_ROWS = 256
 const CHANGE_BYTES = 384 * 1024
 const MAX_ROWS = 200_000
+const PREFETCH_ROWS = 128
+const PREFETCH_BYTES = 192 * 1024
 const encoder = new TextEncoder()
 const dates = value => /^\d{4}-\d{2}-\d{2}$/.test(value) ? +new Date(value + 'T00:00:00') : Date.parse(value)
 const invalid = () => problem('The saved source view could not be read.', 'CACHE_FORMAT')
 export const sourceDenied = (statuses, source, id) => statuses.some(status => status.source === source && (status.permissionDenied || status.revokedCollectionIds?.includes(id)))
+
+export function uncoveredDates(window, covered) {
+  const gaps=[]
+  let from=window.from
+  for(const period of covered.filter(period=>period.to>window.from && period.from<window.to).sort((a,b)=>a.from-b.from)){
+    if(period.from>from)gaps.push({from,to:period.from})
+    from=Math.max(from,period.to)
+    if(from>=window.to)break
+  }
+  if(from<window.to)gaps.push({from,to:window.to})
+  return gaps
+}
 
 // The first anchor opens on today. Include enough room for the saved
 // Calendar/Timeline zoom, with narrower browsing requests thereafter.
 export function initialSourceViewRange(now) {
   const today = new Date(now)
   const from = new Date(today.getFullYear(),today.getMonth(),today.getDate()-7)
-  const to = new Date(today.getFullYear(),today.getMonth(),today.getDate()+94)
+  const to = new Date(today.getFullYear(),today.getMonth(),today.getDate()+15)
   return {from:+from,to:+to}
 }
 
@@ -55,15 +69,16 @@ function hasDeckDetail(record, serverUrl) {
 
 function forDisk(record, position) {
   const value = {id:record.id,position,record:launchRecord(record)}
-  if ((['deck','tasks'].includes(record.source) && record.remote) || hasEventDetail(record)) {
+  if ((['deck','tasks','notes'].includes(record.source) && record.remote?.nativeId) || record.source==='tasks' && record.remote || hasEventDetail(record)) {
     // Only a targeted native lookup can return these account-private edit
     // details. Keep unusually large rows in the existing validated archive.
     const detail = compactCopy(record)
     if (encoder.encode(JSON.stringify(detail)).length <= 192*1024) value.detail=detail
   }
-  if (record.source !== 'calendar') return value
-  const start = dates(record.start)
-  const end = record.end ? dates(record.end) : start
+  if (!['calendar','tasks','deck'].includes(record.source)) return value
+  const start = dates(record.start || record.due)
+  const endValue=record.source==='calendar'?record.end:record.due
+  const end = endValue ? dates(endValue) : start
   if (!Number.isFinite(start) || !Number.isFinite(end)) return value
   return {...value,starts:start,ends:Math.max(start+1,end)}
 }
@@ -80,59 +95,132 @@ function validTaskDestination(collection, serverUrl) {
 // Fetch candidates for the shared planner selector, including work needed to
 // resolve dependencies and explicit project membership across collections.
 function scopeCandidates(workspace, collections, scopeId, view) {
-  const includeResources = view === 'list'
-  if (scopeId === 'all') return {includeResources}
+  const includeResources = view === 'list' || view === 'notes'
+  const notesOnly = view === 'notes'
+  if (scopeId === 'all') return {includeResources,notesOnly}
   const {collectionIds,explicit:recordIds}=scopeMembership(workspace,scopeId,collections.map(item=>item.id))
-  return {includeResources,linkedNotes:includeResources,collectionIds:[...collectionIds],recordIds:[...recordIds]}
+  return {includeResources,notesOnly,linkedNotes:includeResources,collectionIds:[...collectionIds],recordIds:[...recordIds]}
 }
 
 /** One worker owns writes. SQLite verifies the revision on every page and
  * publishes the changes atomically, so completed windows cannot cross epochs. */
 export function createIndexedSourceView(call) {
-  let prior, known
+  let prior, known, sliceHeader
   const fields=createIndexedHeaderFields()
   const invoke = (active, operation, input={}) => call({accountName:active.name,operation,...input})
   const fenced=(active,descriptor)=> (op,input)=>invoke(active,op,{
     stamp:descriptor.stamp,...(descriptor.revision?{revision:descriptor.revision}:{}),...input,
   })
-  async function read(active, window, {calendarOnly=false, collectionIds=null, scopeId, view, scopeWorkspace, scopeRecords=[], isCurrent=()=>true}={}) {
-    const key = cacheKey(active), descriptor = await invoke(active,'header')
+  async function read(active, window, {calendarOnly=false, collectionIds=null, scopeId, view, scopeWorkspace, scopeRecords=[], pendingQueue, firstPaint=false, navigation, coveredRevision, rowsOnly=false, speculative=false, edgeDirection, visibleWindow, coveredSlices=[], readStats, isCurrent=()=>true}={}) {
+    const key = cacheKey(active)
+    const cached=rowsOnly && scopeWorkspace && sliceHeader?.key===key ? sliceHeader : null
+    const descriptor = await invoke(active,'header',cached?{ifRevision:cached.revision}:{})
     if (!isCurrent()) return null
     if (!calendarOnly && !known && typeof descriptor?.stamp==='string') known = {key,...descriptor}
     if (!descriptor?.revision) return null
-    const stored=descriptor.header
-    if (stored?.accountKey !== key || !Array.isArray(stored.taskDestinations) || stored.taskDestinations.length > 2048 ||
-        !stored.taskDestinations.every(item=>validTaskDestination(item,active.serverUrl))) throw invalid()
-    if(known?.key!==key)fields.clear()
-    const header = await fields.decode(stored,fenced(active,descriptor),isCurrent)
-    const {taskDestinations,rowDigest,calendarHistoryDays,acknowledgedSequence,sourceRevision,...checkpoint} = header
-    const validated = checkedLaunchCheckpoint({...checkpoint,state:{...checkpoint.state,records:[]}},key)
-    const workspace = scopeWorkspace || validated.state.workspace
-    const planner = plannerSettings(workspace.planner)
-    const selectedView=view??planner.view
+    let summary=cached?.revision===descriptor.revision && cached.stamp===descriptor.stamp ? cached : null
+    let validated
+    if(!summary){
+      const stored=descriptor.header
+      if (stored?.accountKey !== key || !Array.isArray(stored.taskDestinations) || stored.taskDestinations.length > 2048 ||
+          !stored.taskDestinations.every(item=>validTaskDestination(item,active.serverUrl))) throw invalid()
+      if(known?.key!==key)fields.clear()
+      const header = await fields.decode(stored,fenced(active,descriptor),isCurrent)
+      const {taskDestinations,rowDigest,calendarHistoryDays,acknowledgedSequence,sourceRevision,workDateIndex,...checkpoint} = header
+      validated = checkedLaunchCheckpoint({...checkpoint,state:{...checkpoint.state,records:[]}},key).state
+      const counts=new Map(header.state.statuses.map(status=>[status.source,Number.isSafeInteger(status.count)&&status.count>=0?status.count:0]))
+      summary={key,stamp:descriptor.stamp,revision:descriptor.revision,workDateIndex,taskDestinations,calendarHistoryDays:calendarHistoryEvidence(calendarHistoryDays),
+        collections:validated.collections.map(({id})=>({id})),statuses:validated.statuses.map(status=>({...status,count:status.permissionDenied?0:counts.get(status.source)||0}))}
+      if(isCurrent())sliceHeader=summary
+    }
+    if (coveredRevision === descriptor.revision) return {alreadyRead:true,revision:descriptor.revision}
+    const workspace = scopeWorkspace || validated.workspace
+    const planner = scopeId && view ? undefined : plannerSettings(workspace.planner)
     const selectedScope=scopeId??planner.scopeId
+    const savedNavigation=firstPaint&&navigation?await Promise.resolve().then(()=>navigation(active,selectedScope)).catch(()=>null):null
+    if(!isCurrent())return null
+    const selectedView=view??savedNavigation?.view??planner.view
     const scoped=!calendarOnly||scopeId!==undefined
-    const candidates = scoped ? scopeCandidates(workspace,validated.state.collections,selectedScope,selectedView) : {collectionIds}
+    const candidates = scoped ? scopeCandidates(workspace,summary.collections,selectedScope,selectedView) : {collectionIds}
     // List is an undated view. Explicitly opening it requests the stored
     // Calendar rows for that scope, including history outside today's window.
     const listHistory=selectedView==='list' && (!calendarOnly||scopeId!==undefined)
+    const datedWork=!calendarOnly && selectedView==='calendar' && summary.workDateIndex===1
+    if(firstPaint&&selectedView==='calendar' && (savedNavigation?.calendarMode??validated.deviceState?.scopes?.[selectedScope]?.calendarMode)==='month'){
+      const today=new Date(window.from+7*DAY)
+      window={from:+new Date(today.getFullYear(),today.getMonth(),-5),to:+new Date(today.getFullYear(),today.getMonth()+1,8)}
+    }
+    if(datedWork){
+      const ids=new Set()
+      const queue=await pendingQueue
+      for(const row of queue?.entries??[])if(row.entry?.accountKey===key && row.entry.record?.id)ids.add(row.entry.record.id)
+      // A linked booking can place otherwise undated work in a day's row.
+      for(const link of workspace.relations)if(link.type==='scheduled_during'){
+        ids.add(link.fromId);ids.add(link.toId)
+      }
+      if(rowsOnly && ids.size)for(const record of scopeRecords)ids.delete(record.id)
+      if(ids.size<=600){candidates.visibleWork=true;candidates.workIds=[...ids]}
+    }
+    const coverage=coveredSlices.filter(slice=>slice.revision===descriptor.revision)
+    let periods=rowsOnly && selectedView==='calendar' ? uncoveredDates(window,coverage) : [window]
+    if(!periods.length)return {alreadyRead:true,revision:descriptor.revision}
+    if (speculative && !candidates.visibleWork && !calendarOnly) return {overBudget:true}
+    let direction=speculative && (edgeDirection===1 || edgeDirection===-1) ? edgeDirection : 0
+    if(direction){
+      // Take one contiguous missing interval adjacent to the visible days.
+      // A dense second gap must never discard the first gap's completed read.
+      if(visibleWindow){
+        const earlier=uncoveredDates({from:window.from,to:visibleWindow.from},coverage)
+        const later=uncoveredDates({from:visibleWindow.to,to:window.to},coverage)
+        if(direction<0 && !earlier.length)direction=1
+        else if(direction>0 && !later.length)direction=-1
+        periods=direction<0?earlier:later
+      }
+      if(!periods.length)return {alreadyRead:true,revision:descriptor.revision}
+      periods=[direction<0?periods.at(-1):periods[0]]
+    }
+    let remainingRows=PREFETCH_ROWS,remainingBytes=PREFETCH_BYTES
     const records = [], ids = new Set(), collectionScope = collectionIds && new Set(collectionIds)
-    async function readPages(query,includeRelated=false) {
+    let narrowed=false
+    async function readPages(query,period,includeRelated=false) {
       const candidateCollections = query.collectionIds && new Set(query.collectionIds)
       const related = new Set(query.recordIds), pageIds=new Set()
       let after = -1
       for (;;) {
         // Projected all-day records use local dates. Padding admits the former
         // timezone's saved index entries and the portable predicate trims them.
-        const page = await invoke(active,'rows',{revision:descriptor.revision,from:listHistory?-8_640_000_000_000_000:window.from-DAY,to:listHistory?8_640_000_000_000_000:window.to+DAY,after,includeWork:!calendarOnly,...query})
+        const page = await invoke(active,'rows',{revision:descriptor.revision,from:listHistory?-8_640_000_000_000_000:period.from-DAY,to:listHistory?8_640_000_000_000_000:period.to+DAY,after,includeWork:!calendarOnly,...query,
+          ...(speculative?{maxRows:remainingRows,maxBytes:remainingBytes}:{}),...(direction && !includeRelated?{edgeDirection:direction}:{}),
+          ...(readStats?{reportBytes:true}:{})})
         if (!isCurrent()) return
+        if (speculative && page?.overBudget===true) return false
         if (!Array.isArray(page?.records) || page.records.length > PAGE_ROWS || pageIds.size+page.records.length > MAX_ROWS) throw invalid()
+        if(page.coveredFrom!==undefined || page.coveredTo!==undefined){
+          const {coveredFrom,coveredTo}=page
+          if(!direction || includeRelated || page.after!==undefined || !Number.isSafeInteger(coveredFrom) || !Number.isSafeInteger(coveredTo) ||
+            coveredFrom>=coveredTo || coveredFrom<period.from || coveredTo>period.to ||
+            (direction>0?coveredFrom!==period.from:coveredTo!==period.to))throw invalid()
+          // Related items and the coverage receipt must use exactly the days
+          // that fitted the native row + byte budget, excluding SQL padding.
+          periods[0]=period={from:coveredFrom,to:coveredTo}
+          narrowed=true
+        }
+        if(readStats){
+          readStats.count+=page.records.length
+          if(Number.isSafeInteger(page.bytes)&&page.bytes>=0)readStats.bytes+=page.bytes
+        }
+        if(speculative){
+          const bytes=page.bytes ?? encoder.encode(JSON.stringify(page.records)).length
+          if(!Number.isSafeInteger(bytes)||bytes<0)throw invalid()
+          remainingRows-=page.records.length;remainingBytes-=bytes
+          if(remainingRows<0 || remainingBytes<0)return false
+        }
         for (const record of page.records) {
           if (!validRecord(record) || pageIds.has(record.id) || record.identity !== undefined ||
               record.remote && !(record.source==='notes' && Object.keys(record.remote).length===1 && typeof record.remote.category==='string')) throw invalid()
           pageIds.add(record.id)
           if (ids.has(record.id) || candidateCollections && !candidateCollections.has(record.collectionId) && !related.has(record.id) && !(query.linkedNotes&&record.source==='notes')) continue
-          if (record.source==='calendar' && ((!includeRelated&&collectionScope&&!collectionScope.has(record.collectionId))||!listHistory&&!inTimelineWindow(record,window))) continue
+          if (record.source==='calendar' && ((!includeRelated&&collectionScope&&!collectionScope.has(record.collectionId))||!listHistory&&!inTimelineWindow(record,direction?period:window))) continue
           ids.add(record.id)
           records.push({...record,readonly:true})
         }
@@ -141,33 +229,39 @@ export function createIndexedSourceView(call) {
         after = page.after
       }
     }
-    await readPages(candidates)
+    for (const period of periods) {
+      if(await readPages(candidates,period)===false)return {overBudget:true}
+      if(!isCurrent())return null
+    }
     if (!isCurrent()) return null
     if (scoped && selectedScope!=='all') {
       // Only pull direct context for this Space, including linked events in
       // other calendars. Unrelated Spaces can have thousands of their own links.
-      const baseRows=calendarOnly?[...scopeRecords,...records]:records
-      const base=organizationMembership(workspace,baseRows).scopes.get(selectedScope) || new Set()
+      const baseRows=calendarOnly || rowsOnly ? [...scopeRecords,...records] : records
+      const knownIds=rowsOnly?new Set(scopeRecords.map(row=>row.id)):null
+      const endpoints=new Set()
+      for (const edge of workspace.relations){endpoints.add(edge.fromId);endpoints.add(edge.toId)}
+      const linked=baseRows.filter(record=>endpoints.has(record.id)||record.nativeDependencies?.length||record.nativeDependents?.length||record.nativeRelatedIds?.length)
+      const base=linked.length?organizationMembership(workspace,linked).scopes.get(selectedScope) || new Set():new Set()
       const missing=new Set()
-      const add=id=>{if(id&&!ids.has(id))missing.add(id)}
+      const add=id=>{if(id&&!ids.has(id)&&!knownIds?.has(id))missing.add(id)}
       for(const edge of workspace.relations){
         if(base.has(edge.fromId))add(edge.toId)
         if(base.has(edge.toId))add(edge.fromId)
       }
-      for(const record of baseRows)if(base.has(record.id))for(const id of record.nativeDependencies??record.nativeDependents??record.nativeRelatedIds??[])add(id)
+      for(const record of linked)if(base.has(record.id))for(const id of record.nativeDependencies??record.nativeDependents??record.nativeRelatedIds??[])add(id)
       const related=[...missing]
       for(let offset=0;offset<related.length;offset+=700){
-        await readPages({collectionIds:[],recordIds:related.slice(offset,offset+700),includeResources:true},true)
+        const query={collectionIds:[],recordIds:related.slice(offset,offset+700),includeResources:true}
+        for(const period of periods)if(await readPages(query,period,true)===false)return {overBudget:true}
         if (!isCurrent()) return null
       }
     }
     // Source freshness/status counts describe the committed source snapshot,
     // not just the intersecting indexed Calendar rows.
-    const counts = new Map(header.state.statuses.map(status=>[status.source,Number.isSafeInteger(status.count)&&status.count>=0?status.count:0]))
     return {
-      state:{...validated.state,records,
-        statuses:validated.state.statuses.map(status=>({...status,count:status.permissionDenied?0:counts.get(status.source)||0}))},
-      taskDestinations,calendarHistoryDays:calendarHistoryEvidence(calendarHistoryDays),
+      state:{...(!rowsOnly&&validated),records,statuses:structuredClone(summary.statuses)},
+      selectedScope,selectedView,window,periods,narrowed,revision:descriptor.revision,partialWork:Boolean(candidates.visibleWork),taskDestinations:rowsOnly?undefined:structuredClone(summary.taskDestinations),calendarHistoryDays:summary.calendarHistoryDays,
     }
   }
   async function save(active, state, {isCurrent=()=>true,calendarHistoryDays=undefined,acknowledgedSequence=undefined,sourceRevision=undefined}={}) {
@@ -186,12 +280,12 @@ export function createIndexedSourceView(call) {
       ? state.collections.filter(collection=>validTaskDestination(collection,active.serverUrl)&&!sourceDenied(state.statuses,'tasks',collection.id))
       : []
     const history=calendarHistoryEvidence(calendarHistoryDays)
-    const headerFor=rowDigest=>fields.encode({...launchCheckpoint({...state,records:[],workspace:undefined,theme:undefined},key),taskDestinations:compactCopy(taskDestinations),rowDigest,
+    const headerFor=rowDigest=>fields.encode({...launchCheckpoint({...state,records:[],workspace:undefined,theme:undefined},key),taskDestinations:compactCopy(taskDestinations),workDateIndex:1,rowDigest,
       ...(history!==undefined?{calendarHistoryDays:history}:{}),...(Number.isSafeInteger(acknowledgedSequence)&&acknowledgedSequence>=0?{acknowledgedSequence}:{}),
       ...(sourceRevision?{sourceRevision}:{})},{workspace:state.workspace,theme:state.theme},known.header,fenced(active,known),isCurrent)
     // Both headers were committed against the same immutable private generation.
     // An acknowledged individual row patch invalidates this proof in SQLite.
-    if(sourceRevision && known.header?.sourceRevision===sourceRevision && known.header.rowDigest && known.revision){
+    if(sourceRevision && known.header?.workDateIndex===1 && known.header?.sourceRevision===sourceRevision && known.header.rowDigest && known.revision){
       const header=await headerFor(known.header.rowDigest)
       if(!jsonEqual(header,known.header)){
         const reply=await invoke(active,'updateHeader',{revision:known.revision,stamp:known.stamp,header})
@@ -282,17 +376,30 @@ export function createIndexedSourceView(call) {
     }
     return write(changes,known.revision)
   }
-  async function patch(active, records, {deleted=false,isCurrent=()=>true}={}) {
+  async function patch(active, records, {deleted=false,presentation=false,isCurrent=()=>true}={}) {
     // When this process already holds a complete per-row diff baseline, let
     // normal view publication update both its stored rows and its header.
-    if (prior?.key === cacheKey(active) || !isCurrent()) return false
+    const key=cacheKey(active)
+    if ((!presentation && prior?.key===key) || !isCurrent()) return false
+    if(presentation && (!known?.revision || known.key!==key))return false
     const changes = records.map(record=>{
       if (deleted) return {id:record.id}
       const row=forDisk(record,0)
       return {...row,digest:rowDigest(row)}
     })
-    const result = await invoke(active,'patchRows',{changes})
-    if (result?.revision && known?.key===cacheKey(active)) known={...known,revision:result.revision,header:undefined}
+    const result = await invoke(active,'patchRows',{changes,...(presentation?{revision:known.revision}:{})})
+    if (result?.revision && known?.key===key){
+      known={...known,revision:result.revision,header:undefined}
+      if(presentation && prior?.key===key){
+        for(let i=0;i<changes.length;i++){
+          const change=changes[i], old=prior.records.get(change.id)
+          if(old)prior.records.set(change.id,{...old,record:records[i],row:change,digest:change.digest})
+        }
+        // The modified individual rows are already durable. Recompute the
+        // aggregate digest with the next regular source generation.
+        prior.sourceRows=undefined
+      }
+    }
     return isCurrent() && typeof result?.revision === 'string'
   }
   async function saveNavigation(active,state,{isCurrent=()=>true}={}) {
@@ -315,20 +422,21 @@ export function createIndexedSourceView(call) {
     if (!descriptor.revision || descriptor.stamp!==known.stamp || !isCurrent()) return null
     const {record}=await invoke(active,'detail',{id:preview.id,revision:descriptor.revision})
     if (!isCurrent() || !record) return null
-    if (!validRecord(record) || !(['tasks','deck'].includes(record.source) || hasEventDetail(record)) || record.id!==preview.id ||
+    if (!validRecord(record) || !(['tasks','deck','notes'].includes(record.source) || hasEventDetail(record)) || record.id!==preview.id ||
         record.source!==preview.source || record.kind!==preview.kind || record.collectionId!==preview.collectionId) throw invalid()
     if (!jsonEqual({...launchRecord(record),readonly:true},{...launchRecord(preview),readonly:true})) return null
     if (record.readonly) return record
     const href=record.remote?.href
-    const writable=record.source==='deck' ? hasDeckDetail(record,active.serverUrl)
+    const writable=record.source==='notes' ? /^\d+$/.test(String(record.remote?.nativeId)) && record.identity?.key && Boolean(record.etag)
+      : record.source==='deck' ? hasDeckDetail(record,active.serverUrl)
       : hasDavDetail(record) && validResourceLocator({kind:'dav',collection:href.slice(0,href.lastIndexOf('/')+1),href},active.serverUrl)
     return writable ? record : {...record,readonly:true}
   }
-  const reset = () => {prior=undefined;known=undefined;fields.clear()}
+  const reset = () => {prior=undefined;known=undefined;sliceHeader=undefined;fields.clear()}
   async function clear(active) {
     reset()
     await invoke(active,'clear')
   }
-  const certifiesSource=(active,revision)=>Boolean(revision && known?.key===cacheKey(active) && known.revision && known.header?.rowDigest && known.header.sourceRevision===revision)
+  const certifiesSource=(active,revision)=>Boolean(revision && known?.key===cacheKey(active) && known.revision && known.header?.workDateIndex===1 && known.header.rowDigest && known.header.sourceRevision===revision)
   return {read,readDetail,save,saveNavigation,patch,clear,reset,certifiesSource}
 }

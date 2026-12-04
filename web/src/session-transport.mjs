@@ -4,7 +4,9 @@ const nativePaths = /^(?:remote\.php\/dav(?:\/|$)|ocs\/v[12]\.php\/(?:cloud\/(?:
 const methods = new Set(['GET','HEAD','POST','PUT','DELETE','PROPFIND','REPORT','MKCOL','PROPPATCH','SEARCH'])
 const deckCommentsPath = /^ocs\/v2\.php\/apps\/deck\/api\/v1\.0\/cards\/[1-9]\d*\/comments$/
 const safeUrl = (value, base) => {
-  if (typeof value !== 'string' || /[\\\u0000-\u001f]/.test(value) || /(?:^|\/)(?:\.|%2e){1,2}(?:\/|%2f|$)/i.test(value) || /%2f|%5c/i.test(value)) throw webProblem('Unsafe Nextcloud request path.', 'SECURITY')
+  if (typeof value !== 'string' || /[\\\u0000-\u001f]/.test(value)) throw webProblem('Unsafe Nextcloud request path.', 'SECURITY')
+  const path = value.split(/[?#]/, 1)[0]
+  if (/(?:^|\/)(?:\.|%2e){1,2}(?:\/|%2f|$)/i.test(path) || /%2f|%5c/i.test(path)) throw webProblem('Unsafe Nextcloud request path.', 'SECURITY')
   const url = new URL(value, base)
   if (url.username || url.password || !['http:','https:'].includes(url.protocol)) throw webProblem('Unsafe Nextcloud request URL.', 'SECURITY')
   return url

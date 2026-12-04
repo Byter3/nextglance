@@ -54,6 +54,60 @@ function connectedWorker(state){
     workerFlush:()=>{if(ack){const message=ack;ack=undefined;workerReceive({data:message})}flush(workerTasks)},uiFlush:()=>flush(clientTasks)}
 }
 
+test('first getState copies the public mirror once and never exposes the stored row objects',async t=>{
+  const f=connectedWorker(stateWithRows(10000))
+  t.after(()=>f.api.dispose())
+  const copy=globalThis.structuredClone
+  let copies=0
+  t.mock.method(globalThis,'structuredClone',value=>{
+    if(value?.records?.length===10000)copies++
+    return copy(value)
+  })
+  const first=await f.api.getState()
+  assert.equal(copies,1)
+  first.records[0].title='Caller draft'
+  assert.equal((await f.api.getState()).records[0].title,'Example task')
+})
+
+test('only the App opts in to immutable shared rows across sparse worker updates',async t=>{
+  const base=stateWithRows(10000)
+  base.records[0].tags=[{title:'Original'}]
+  base.collections[0].stacks=[{id:'one'}]
+  const f=connectedWorker(base),app=[],ordinary=[]
+  t.after(()=>f.api.dispose())
+  f.api.subscribe(value=>app.push(value),undefined,{readonlyRows:true})
+  f.api.subscribe(value=>ordinary.push(value))
+  await f.api.getState();f.uiFlush()
+  const first=app[0]
+  assert.throws(()=>{first.records[0].tags[0].title='Changed'},TypeError)
+  assert.throws(()=>first.collections[0].stacks.push({id:'two'}),TypeError)
+  first.workspace.spaces.push('draft')
+  ordinary[0].records[0].tags[0].title='My draft'
+  ordinary[0].collections[0].stacks.length=0
+  first.records.pop()
+  const changed=base.records.slice()
+  changed[1]={...changed[1],title:'New'}
+  f.stage({...base,records:changed});f.workerFlush();f.uiFlush()
+  const second=app[1]
+  assert.equal(second.records.length,10000)
+  assert.equal(second.records[0],first.records[0])
+  assert.equal(second.collections[0],first.collections[0])
+  assert.notEqual(second.records[1],first.records[1])
+  assert.equal(second.records[1].title,'New')
+  assert.equal(second.records[0].tags[0].title,'Original')
+  assert.deepEqual(second.workspace.spaces,[])
+  assert.deepEqual(second.collections[0].stacks,[{id:'one'}])
+  assert.notEqual(ordinary[1].records[0],second.records[0])
+  const snapshot=await f.api.getState()
+  snapshot.records[0].tags[0].title='Detached'
+  assert.equal(second.records[0].tags[0].title,'Original')
+  f.stage({...base,records:[],collections:[],statuses:[{source:'tasks',permissionDenied:true}]});f.workerFlush();f.uiFlush()
+  assert.deepEqual(app[2].records,[])
+  assert.deepEqual(app[2].collections,[])
+  f.stage({...base,connection:{...base.connection,username:'other'}});f.workerFlush();f.uiFlush()
+  assert.notEqual(app[3].records[0],first.records[0])
+})
+
 test('a 10,000-row workspace sends detached freshness to each opted-in listener after its first full state',async t=>{
   const base=stateWithRows(10000),complete=green(base),f=connectedWorker(base)
   t.after(()=>f.api.dispose())

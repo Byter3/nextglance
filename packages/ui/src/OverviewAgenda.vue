@@ -3,7 +3,7 @@ import { computed, ref } from 'vue'
 import { ArrowUpRight, CalendarDays } from 'lucide-vue-next'
 import type { PlanSession, Relation, WorkspaceRecord } from '@nextspace/contracts'
 import { clockTime, dateValue, dayKey, shortDate } from './planner-ui'
-import { isClosed } from '@nextspace/core/planner.mjs'
+import { agendaPreview, isClosed } from '@nextspace/core/planner.mjs'
 
 const props=withDefaults(defineProps<{
   records:WorkspaceRecord[]; plans:PlanSession[]; relations?:Relation[]; days:Date[]; now:Date
@@ -34,15 +34,18 @@ function when(record:WorkspaceRecord){
 }
 const bookings=computed(()=>{
   const range=period.value
-  if(!range)return []
-  return props.records.filter(record=>{
-    if(record.kind!=='event'||isClosed(record))return false
+  if(!range)return {records:[],count:0}
+  const now=+props.now,today=dayKey(props.now)
+  return agendaPreview(props.records,record=>{
+    if(record.kind!=='event'||isClosed(record))return null
     const start=moment(record.start),suppliedEnd=moment(record.end),end=Number.isFinite(suppliedEnd)?suppliedEnd:start
-    if(!Number.isFinite(start)||start>=range.end||end<range.start||end===range.start&&start<end)return false
-    if(range.end<=+props.now)return true
-    if(record.allDay||!record.start?.includes('T'))return Number.isFinite(suppliedEnd)?suppliedEnd>+props.now:dayKey(record.start||'')>=dayKey(props.now)
-    return end>=+props.now
-  }).sort((a,b)=>moment(a.start)-moment(b.start))
+    if(!Number.isFinite(start)||start>=range.end||end<range.start||end===range.start&&start<end)return null
+    if(range.end<=now)return start
+    const upcoming=record.allDay||!record.start?.includes('T')
+      ? Number.isFinite(suppliedEnd)?suppliedEnd>now:dayKey(record.start||'')>=today
+      : end>=now
+    return upcoming?start:null
+  })
 })
 const bookedWorkIds=computed(()=>{
   const ids=new Set(props.plans.filter(validPlan).map(plan=>plan.recordId))
@@ -55,7 +58,9 @@ const bookedWorkIds=computed(()=>{
   }
   return ids
 })
-const needsTime=computed(()=>props.records.filter(record=>work(record)&&!isClosed(record)&&!bookedWorkIds.value.has(record.id)).sort((a,b)=>moment(a.due)-moment(b.due)||a.title.localeCompare(b.title)))
+const needsTime=computed(()=>agendaPreview(props.records,
+  record=>work(record)&&!isClosed(record)&&!bookedWorkIds.value.has(record.id)?moment(record.due):null,
+  (a,b)=>a.title.localeCompare(b.title)))
 const links=computed(()=>{
   const linked=new Map<string,{record:WorkspaceRecord;type:Relation['type']}>()
   for(const link of props.relations){
@@ -70,8 +75,8 @@ type AgendaSection={title:string;empty:string;entries:Entry[];count:number}
 const sections=computed<AgendaSection[]>(()=>{
   const limit=props.compact?3:4
   if(!context.value)return [
-    {title:period.value&&period.value.end<=+props.now?'Bookings in this period':'Next bookings',empty:period.value&&period.value.end<=+props.now?'No bookings in this period.':'No upcoming bookings in this period.',entries:bookings.value.slice(0,3).map(record=>({key:record.id,record,detail:when(record),kind:'booking'})),count:bookings.value.length},
-    {title:'Needs time',empty:'No open work needs time booked.',entries:needsTime.value.slice(0,3).map(record=>({key:record.id,record,detail:when(record),kind:'needs-time'})),count:needsTime.value.length},
+    {title:period.value&&period.value.end<=+props.now?'Bookings in this period':'Next bookings',empty:period.value&&period.value.end<=+props.now?'No bookings in this period.':'No upcoming bookings in this period.',entries:bookings.value.records.map(record=>({key:record.id,record,detail:when(record),kind:'booking'})),count:bookings.value.count},
+    {title:'Needs time',empty:'No open work needs time booked.',entries:needsTime.value.records.map(record=>({key:record.id,record,detail:when(record),kind:'needs-time'})),count:needsTime.value.count},
   ]
   const result:AgendaSection[]=[],events=links.value.filter(link=>link.record.kind==='event'),tasks=links.value.filter(link=>work(link.record))
   const knownEventLink=props.relations.some(link=>link.type==='scheduled_during'&&(link.fromId===activeId.value||link.toId===activeId.value))

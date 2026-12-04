@@ -10,16 +10,34 @@ export function calendarViewportDays({scrollLeft, viewportWidth, gutter, dayWidt
 
 /** Repack visible spans without changing their original buffered coordinates. */
 export function visibleAllDayLayout(items, first, last) {
-  if (!Number.isFinite(first) || !Number.isFinite(last) || last <= first) return {items: [], lanes: 0}
-  const visible = items.filter(item => item.first < last && item.last > first).map(item => ({...item}))
-    .sort((a, b) => a.first - b.first || b.last - a.last || a.record.title.localeCompare(b.record.title) || a.id.localeCompare(b.id))
-  const ends = []
-  for (const item of visible) {
-    let lane = ends.findIndex(end => end <= item.first)
-    if (lane < 0) lane = ends.length
-    ends[lane] = item.last; item.lane = lane
+  return allDayWindowIndex(items)(first,last)
+}
+
+/** Reuse span ordering while panning the same buffered dates. */
+export function allDayWindowIndex(items) {
+  const sorted = [...items].sort((a,b) => a.first-b.first || b.last-a.last || a.record.title.localeCompare(b.record.title) || a.id.localeCompare(b.id))
+  const maximumEnd = []
+  for (const item of sorted) maximumEnd.push(Math.max(maximumEnd.at(-1) ?? -Infinity, item.last))
+  return (first,last) => {
+    if (!Number.isFinite(first) || !Number.isFinite(last) || last <= first) return {items: [], lanes: 0}
+    let low=0, high=sorted.length
+    while (low<high) {
+      const middle=Math.floor((low+high)/2)
+      if(maximumEnd[middle]<=first)low=middle+1
+      else high=middle
+    }
+    const visible = []
+    const ends = []
+    for (let index=low;index<sorted.length && sorted[index].first<last;index++) {
+      const item=sorted[index]
+      if(item.last<=first)continue
+      let lane = ends.findIndex(end => end <= item.first)
+      if (lane < 0) lane = ends.length
+      ends[lane] = item.last
+      visible.push({...item,lane})
+    }
+    return {items: visible, lanes: ends.length}
   }
-  return {items: visible, lanes: ends.length}
 }
 
 /** Shared automatic/manual allocation; available height excludes the date header/divider. */

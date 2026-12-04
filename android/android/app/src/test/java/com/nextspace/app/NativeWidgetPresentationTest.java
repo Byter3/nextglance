@@ -38,7 +38,7 @@ public class NativeWidgetPresentationTest {
         assertEquals(NativeWidgetPresentation.Style.CARD,NativeWidgetPresentation.row(object("{\"kind\":\"card\"}"),"board").style());
         assertEquals(NativeWidgetPresentation.Style.TASK,NativeWidgetPresentation.row(object("{\"kind\":\"task\"}"),"list").style());
         assertEquals(NativeWidgetPresentation.Style.SECTION,NativeWidgetPresentation.row(object("{\"type\":\"heading\"}"),"timeline").style());
-        assertEquals(8,NativeWidgetPresentation.ROW_LAYOUT_COUNT);
+        assertEquals(9,NativeWidgetPresentation.ROW_LAYOUT_COUNT);
         assertEquals(3,event.size());
     }
     @Test public void compactLegacyAndLowBudgetTimelinesPreserveDependencyCounts(){

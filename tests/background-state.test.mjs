@@ -4,6 +4,24 @@ import {createEmptyState} from '@nextspace/core/planner.mjs'
 import {mergeBackgroundState,reuseUnchangedState} from '@nextspace/core/background-state.mjs'
 
 const copy=value=>structuredClone(value)
+
+test('a late read replaces the confirmed create preview, keeps a newer edit, and respects revoked rights',()=>{
+  const {before}=fixture()
+  const preview={id:'pending:new',source:'tasks',kind:'task',title:'Approval',readonly:true}
+  const saved={...preview,id:'saved',readonly:false,etag:'"verified"'}
+  const current={...before,records:[...before.records,preview,saved]}
+  const incoming={...before,records:[...before.records,saved],recordIdAliases:{[preview.id]:saved.id}}
+  const row=state=>state.records.find(item=>item.id===saved.id)
+  let merged=mergeBackgroundState(before,current,incoming).state
+  assert.deepEqual(row(merged),saved)
+  assert.deepEqual(row(mergeBackgroundState(incoming,merged,incoming).state),saved)
+  const changed={...saved,body:'My unfinished edit'}
+  const editing={...current,records:[...before.records,preview,changed]}
+  assert.deepEqual(row(mergeBackgroundState(before,editing,incoming,[saved.id]).state),changed)
+  const revoked={...incoming,statuses:[{source:'tasks',permissionDenied:true}]}
+  assert.equal(row(mergeBackgroundState(before,editing,revoked,[saved.id]).state),undefined)
+})
+
 function fixture(){
   const before=createEmptyState()
   before.connection={serverUrl:'https://fixture.invalid',username:'user',connected:true};before.revision=1

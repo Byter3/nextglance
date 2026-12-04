@@ -39,8 +39,17 @@ async function fixture(mode, {isNative = false, incremental = false, checkpoint 
     if (incremental && url.endsWith('/apps/deck/api/v1.0/boards/1/stacks')) return Response.json([{id:1,title:'To do',cards:[{id:1,title:'Fixture card',description:'',lastModified:1,attachmentCount:0}]}],{headers:{ETag:'"deck-1"'}})
     if (url === dav) return multi(row(dav, `<d:current-user-principal><d:href>${principal}</d:href></d:current-user-principal>`))
     if (url === principal) return multi(row(principal, `<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>`))
-    if (url === home) return multi(row(calendar, (checkpoint ? '<d:sync-token>fixture-token-1</d:sync-token>' : '') + '<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><c:supported-calendar-component-set><c:comp name="VTODO"/><c:comp name="VEVENT"/></c:supported-calendar-component-set>'))
+    const token = hooks.collectionToken || 'fixture-token-1'
+    if (url === home) return multi(row(calendar, (checkpoint ? `<d:sync-token>${token}</d:sync-token>` : '') + '<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:displayname>Work</d:displayname><c:supported-calendar-component-set><c:comp name="VTODO"/><c:comp name="VEVENT"/></c:supported-calendar-component-set>'))
     if (url === calendar && input.method === 'REPORT') {
+      if (input.body.includes('<d:sync-collection')) {
+        return multi(hooks.changedResources.map(resource => row(calendar + resource.name, `<d:getetag>${escape(resource.etag)}</d:getetag>`)).join('') + `<d:sync-token>${token}</d:sync-token>`)
+      }
+      if (input.body.includes('<c:calendar-multiget')) {
+        const requested = resources.filter(resource => input.body.includes(resource.name + '</d:href>'))
+        await hooks.beforeMultiget?.(requested)
+        return multi(requested.map(resource => row(calendar + resource.name, `<d:getetag>${escape(resource.etag || '"v1"')}</d:getetag><c:calendar-data>${escape(resource.body)}</c:calendar-data>`)).join(''))
+      }
       const task = input.body.includes('name="VTODO"')
       assert.equal(input.body.includes('<c:time-range'), !task, 'Only event queries carry the shared server-side window')
       const resource = resources[task ? 0 : 1]
@@ -70,6 +79,76 @@ async function fixture(mode, {isNative = false, incremental = false, checkpoint 
   const create = () => createMobileController({native, isNative, hostAvailable: true, openExternal: async () => {}, makeMetadataStore: canonicalIds ? () => ({...metadata(), reconcileRecords: async records => ({records: records.map(record => ({...record, id: `canonical-${record.identity?.key || record.id}`})), remap: new Map()})}) : metadata, makeResourceCache, cache: {load: async key => cache.get(key), save: async (key, value) => cache.set(key, structuredClone(value))}})
   return {api:create(), create, host, calls, resources, cache, hooks, native, resourceCalls, account: authorization.account}
 }
+
+test('opening and foregrounding a recently synced Android account picks up remote Calendar edits incrementally', {timeout: 10000}, async t => {
+  const f = await fixture('report', {incremental: true, isNative: true, checkpoint: true, canonicalIds: true})
+  const getAccount = f.native.getAccount
+  f.native.getAccount = async () => ({...await getAccount(), authorizationMethod: 'direct'})
+  f.native.getSavedAccount = async () => ({account: f.account, authorizationMethod: 'direct'})
+  const held = deferred(), downloading = deferred()
+  t.after(() => {held.resolve(); f.api.dispose(); f.host.close()})
+  const baseline = await f.api.refresh()
+  assert.ok(baseline.records.some(row => row.title === 'Current event'))
+  assert.equal(f.cache.get(cacheKey(f.account)).davCheckpoint.collections.length, 1)
+
+  const changed = f.resources[1]
+  function editRemotely(version, title) {
+    changed.etag = `"v${version}"`
+    changed.body = changed.body.replace(/SUMMARY:[^\r\n]+/, 'SUMMARY:' + title)
+    f.hooks.collectionToken = 'fixture-token-' + version
+    f.hooks.changedResources = [changed]
+  }
+  function nextCompletedCheck() {
+    return new Promise(resolve => {
+      let started = false
+      const unsubscribe = f.api.subscribeSync(progress => {
+        if (progress.activity) started = true
+        else if (started) {unsubscribe(); resolve()}
+      })
+    })
+  }
+  const served = []
+  f.hooks.beforeMultiget = async requested => {served.push(...requested.map(resource => resource.name)); downloading.resolve(); await held.promise}
+  const deltaCount = () => f.calls.filter(call => call.body?.includes('<d:sync-collection')).length
+  const inventoryCount = () => f.calls.filter(call => call.url === calendar && call.method === 'PROPFIND').length
+  const baselineInventories = inventoryCount()
+  editRemotely(2, 'Edited before opening')
+  f.api.dispose(); f.api = f.create()
+  assert.ok((await f.api.getState()).records.some(row => row.title === 'Current event'))
+  const open = nextCompletedCheck()
+  await f.api.resumeSync('open')
+  await downloading.promise
+  const whileDownloading = await f.api.getState()
+  assert.ok(whileDownloading.records.some(row => row.title === 'Current event'))
+  assert.ok(whileDownloading.deviceSync.activity)
+  await f.api.resumeSync('resume')
+  held.resolve()
+  await open
+  assert.ok((await f.api.getState()).records.some(row => row.title === 'Edited before opening'))
+  assert.deepEqual(served, [changed.name])
+
+  await f.api.setAppActive(false)
+  editRemotely(3, 'Edited while away')
+  await f.api.setAppActive(true)
+  const returned = nextCompletedCheck()
+  await Promise.all([f.api.resumeSync('resume'), f.api.resumeSync('resume')])
+  await returned
+  assert.ok((await f.api.getState()).records.some(row => row.title === 'Edited while away'))
+  assert.deepEqual(served, [changed.name, changed.name])
+  assert.equal(deltaCount(), 2)
+
+  await f.api.setAppActive(false); await f.api.setAppActive(true)
+  const unchanged = nextCompletedCheck()
+  const localStart = f.resourceCalls.length, networkStart = f.calls.length
+  await f.api.resumeSync('resume')
+  await unchanged
+  assert.ok(f.calls.slice(networkStart).some(call => call.url === home), 'A fresh discovery still checks the collection token')
+  assert.equal(deltaCount(), 2)
+  assert.equal(inventoryCount(), baselineInventories)
+  assert.deepEqual(served, [changed.name, changed.name])
+  assert.equal(downloads(f.calls.slice(networkStart)).length, 0)
+  assert.ok(!f.resourceCalls.slice(localStart).some(call => call.kind === 'dav' && ['get','getMany','list'].includes(call.name)))
+})
 
 test('concurrent Deck maintenance, Notes and CalDAV complete through the real reader and account cache port', {timeout:10000}, async t => {
   const f=await fixture('propfind-get',{incremental:true,isNative:true}), davStarted=deferred(), deckMaintained=deferred()

@@ -6,7 +6,8 @@ import {headlessBundle} from '../scripts/headless-bundle.mjs'
 import {cacheKey,launchKey,metadataKey,sourceEditsKey,syncSettingsKey} from '../src/account-cache-keys.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
 import {checkedLaunchCheckpoint} from '../src/launch-cache.mjs'
-import {checkedSourceCache} from '../src/foundation.mjs'
+import {checkedSourceCache,compactSourceCache} from '../src/foundation.mjs'
+import {sections,sourceArchivePartText} from '../src/segmented-source-archive.mjs'
 import {normalizeWidgetConfig} from '@nextspace/core/widgets.mjs'
 import {sourceViewDigest} from '../src/indexed-source-header.mjs'
 
@@ -26,6 +27,25 @@ test('headless actual shared Deck projection creates readable archive and read-o
   assert.equal(result.writes.some(write=>write.path.includes(sourceEditsKey(account))),false)
 })
 
+test('unattended Notes refresh reads excerpts solely for visible verified tag members and reuses them offline',async()=>{
+  const fixture=input()
+  fixture.kind='notes';fixture.configRevision=2
+  fixture.widgetConfigs=[normalizeWidgetConfig({widgetId:4,accountKey:key,page:'notes',tagNames:['Review']})]
+  const root=account.serverUrl+'/index.php/apps/notes/api/v1/notes'
+  const notes=[{id:7,title:'Selected',etag:'v7',category:'Work'},{id:8,title:'Elsewhere',etag:'v8',category:'Work'}]
+  const get=(url,value)=>({url,method:'GET',status:200,headers:{},body:JSON.stringify(value)})
+  fixture.snapshot={resources:[],replies:[get(root+'?chunkSize=200&exclude=content',notes)]}
+  fixture.noteTagMembership=[{id:'4',title:'Review',fileIds:['7']}]
+  const initial=await prepareHeadlessReadStore({...fixture,planNoteDetails:true})
+  assert.deepEqual(initial.noteDetailIds,['7']);assert.deepEqual(initial.writes,[])
+  fixture.snapshot.replies.push(get(root+'/7',{...notes[0],content:'An example excerpt.'}))
+  const result=await prepareHeadlessReadStore(fixture)
+  assert.deepEqual(result.widgetSnapshots[0].rows.filter(row=>row.type==='item').map(row=>[row.title,row.summary]),[['Selected','An example excerpt.']])
+  for(const entry of result.writes)fixture.files[entry.path]=entry.text
+  fixture.snapshot.replies.pop()
+  const unchanged=await prepareHeadlessReadStore({...fixture,planNoteDetails:true})
+  assert.deepEqual(unchanged.noteDetailIds,[])
+})
 test('unchanged complete headless source data keeps the current archive and launch slots',async()=>{
   const fixture=input(),first=await prepareHeadlessReadStore(fixture)
   for(const write of first.writes)fixture.files[write.path]=write.text
@@ -34,6 +54,22 @@ test('unchanged complete headless source data keeps the current archive and laun
   assert.equal(result.complete,true)
   assert.equal(result.count,1)
   assert.deepEqual(result.writes,[])
+})
+
+test('background fallback reads only a validated source slot and rotates the saved views independently',async()=>{
+  const fixture=input()
+  fixture.launchRotation=[13,14]
+  fixture.sourceFallbackAvailable=true
+  const invalid=await prepareHeadlessReadStore({...fixture,files:{[slot(key)]:'{"version":1,"generation":23,"value":{'}})
+  assert.deepEqual(invalid,{complete:false,code:'SOURCE_SLOT_REJECTED',writes:[]})
+  const recovered=await prepareHeadlessReadStore({...fixture,sourceFallbackAvailable:false})
+  assert.equal(recovered.complete,true)
+  const writes=new Map(recovered.writes.map(row=>[row.path,JSON.parse(row.text)]))
+  assert.equal(writes.get(`cache/${key}.1.json`).generation,2)
+  assert.equal(writes.get(slot(launchKey(account))).generation,15)
+  const tombstone=await prepareHeadlessReadStore({...fixture,files:{[slot(key)]:envelope(null)}})
+  assert.deepEqual(tombstone,{complete:false,code:'CACHE_MISSING',writes:[]})
+  await assert.rejects(prepareHeadlessReadStore({...fixture,files:{...fixture.files,[slot(sourceEditsKey(account))]:'{'}}))
 })
 
 test('background projection replaces cached provenance only for successfully refreshed source families',async()=>{
@@ -191,9 +227,16 @@ test('one changed event publishes its body, membership and rows while reusing un
   for(const write of initial.writes)fixture.files[write.path]=write.text
   fixture.segmentedSlots[initial.archiveParts.slot]=true
 
+  fixture.snapshot.resources=[]
+  const same=await prepareHeadlessReadStore(fixture)
+  assert.equal(same.complete,true)
+  assert.deepEqual(same.writes,[])
+  assert.equal(same.archiveParts,undefined)
   replies[2].body=replies[2].body.replace('token:1','token:2')
   replies[3].body=replies[3].body.replace(entry,entry.replace('&quot;1&quot;','&quot;2&quot;'))
   const edited=original.body.replace('Historic review','Updated booking')
+  const missing=await prepareHeadlessReadStore(fixture)
+  assert.deepEqual(missing,{complete:false,code:'PROJECTION_INCOMPLETE',missingDavHrefs:[original.href],writes:[]})
   fixture.snapshot.resources=[{...original,etag:'"2"',body:edited,bytes:Buffer.byteLength(edited)}]
   const result=await prepareHeadlessReadStore(fixture)
   assert.equal(result.complete,true)
@@ -205,6 +248,23 @@ test('one changed event publishes its body, membership and rows while reusing un
   const final=checkedSourceCache(JSON.parse(finalParts.join('')).value,key,account.serverUrl)
   assert.deepEqual(final.records.map(record=>record.title).sort(),['Independent booking','Updated booking'])
   assert.equal(final.davCheckpoint.collections[0].token.value,'token:2')
+})
+
+test('a headless Deck update preserves saved Calendar document ordinals in a differently ordered view',async()=>{
+  const fixture=input(),history=[1,2].map(n=>({id:'ev'+n,source:'calendar',kind:'event',title:'Example '+n,
+    remote:{href:account.serverUrl+'/calendar/'+n+'.ics',raw:'Historical calendar body '+n}}))
+  const compact=compactSourceCache({accountKey:key,records:history,collections:[],statuses:[]})
+  compact.records.reverse()
+  const original=Array.from(sections(compact,1),sourceArchivePartText)
+  fixture.segmentedSlots=[true,false]
+  fixture.files[slot(key)]=original.join('')
+  const result=await prepareHeadlessReadStore(fixture)
+  assert.equal(result.complete,true)
+  const parts=result.archiveParts.parts
+  assert.ok(!parts.filter(part=>typeof part==='string').join('').includes('Historical calendar body'))
+  const merged=JSON.parse(parts.flatMap(part=>Array.isArray(part)?original.slice(part[0],part[0]+part[1]):[part]).join('')).value
+  assert.deepEqual(merged.records.filter(row=>row.source==='calendar').map(row=>[row.title,row.remote.rawRef]),[['Example 2',1],['Example 1',0]])
+  assert.deepEqual(merged.rawDocuments,compact.rawDocuments)
 })
 
 test('revoking one DAV collection purges both saved slots and preserves the other verified bookmark',async()=>{

@@ -263,7 +263,18 @@ test('actual App guards native deletes and planner conflict choices, and present
     setup.closeModal();assert.ok(event(),'cancel preserves the event')
     await setup.requestDeleteEvent(event());event().title='Updated review';assert.equal(setup.deleteEventChanged,true);await setup.confirmDeleteEvent();assert.equal(calls.filter(([kind])=>kind==='delete').length,0,'changed confirmation cannot delete hidden new details')
     await setup.requestDeleteEvent(event());failDelete=true;await setup.confirmDeleteEvent();assert.ok(event());assert.equal(setup.modal,'delete-event');assert.match(setup.error,/changed on Nextcloud/)
-    failDelete=false;await setup.confirmDeleteEvent();assert.equal(event(),undefined);assert.ok(card());assert.equal(setup.state.workspace.relations[0].toId,'event','linked work and unresolved metadata stay intact')
+    failDelete=false
+    const deleteEvent=api.deleteEvent
+    let releaseDelete
+    api.deleteEvent=input=>new Promise(resolve=>{releaseDelete=()=>resolve(deleteEvent(input))})
+    const confirmedDelete=setup.confirmDeleteEvent()
+    while(!releaseDelete)await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(setup.modal,'delete-event','deletion waits for confirmation from the native host')
+    assert.ok(event())
+    releaseDelete()
+    await confirmedDelete
+    assert.equal(setup.modal,null)
+    assert.equal(event(),undefined);assert.ok(card());assert.equal(setup.state.workspace.relations[0].toId,'event','linked work and unresolved metadata stay intact')
     const task=()=>setup.state.records.find(record=>record.id==='new-task')
     setup.selectedId=task().id
     await setup.requestDeleteTask(task());assert.equal(setup.modal,'delete-task');assert.equal(setup.deleteTaskDraft.source,'Tasks')
@@ -442,8 +453,19 @@ test('actual App guards native deletes and planner conflict choices, and present
     assert.equal(await setup.openCapture('task'),true)
     assert.equal(setup.captureAccess('task','tasks').canSubmit,true)
     assert.equal(setup.captureAccess('task','tasks',undefined,true).canSubmit,false,'a create that needs linked follow-up still requires a live source')
-    await setup.capture({type:'task',title:'Queued task',collectionId:'tasks',content:''})
-    assert.equal(setup.modal,null)
+    const queuedCreate=api.createTask
+    api.createTask=async()=>{throw new Error('Could not commit the local change')}
+    const draft={type:'task',title:'Queued task',collectionId:'tasks',content:''}
+    await setup.capture(draft)
+    assert.equal(setup.modal,'capture','a failed local commit keeps the form')
+    let releaseCreate
+    api.createTask=input=>new Promise(resolve=>{releaseCreate=()=>resolve(queuedCreate(input))})
+    const submitted=setup.capture(draft)
+    while(!releaseCreate)await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(setup.modal,'capture','an outstanding request does not dismiss the form')
+    releaseCreate()
+    await submitted
+    assert.equal(setup.modal,null,'durable local acceptance dismisses before network confirmation')
     const provisional=setup.state.records.find(item=>item.id==='provisional')
     assert.ok(provisional)
     assert.equal(await setup.openRecord(provisional),false,'a provisional item cannot start native or shared follow-up operations')

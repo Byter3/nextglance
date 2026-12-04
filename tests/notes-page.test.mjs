@@ -1,0 +1,45 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {selectNotes} from '../packages/core/src/notes-view.mjs'
+import {applyViewPreferences,viewPreferencesFromLocal} from '../packages/core/src/view-preferences.mjs'
+import {saveScopePreferences} from '../packages/core/src/scope-preferences.mjs'
+import {workspaceForLegacyPages} from '../packages/core/src/workspace-merge.mjs'
+import {normalizeFloatingWindowDraft} from '../packages/core/src/floating-windows.mjs'
+import {mergeSourceRefresh} from '../packages/core/src/source-refresh.mjs'
+
+test('native favorites, Files membership and nested folders have independent filters',()=>{
+  const a={id:'a',source:'notes',kind:'note',title:'Brief',remote:{category:'Production/Reviews'},favorite:true}
+  const b={...a,id:'b',favorite:false,fileTags:[{id:'4',title:'Favorite'}]}
+  assert.deepEqual(selectNotes([a,b],{folder:'Production/Reviews',favorite:true}),[a])
+  assert.deepEqual(selectNotes([a,b],{tagId:'4'}),[b])
+  assert.deepEqual(selectNotes([a,b],{tagId:'4',members:new Set(['a'])}),[a])
+})
+test('an older client can round-trip cloud preferences while Notes stays selected locally',()=>{
+  let local=saveScopePreferences(undefined,'all',{view:'list',query:'deadline'})
+  local=saveScopePreferences(local,'all',{view:'notes',query:'review'})
+  const cloud=viewPreferencesFromLocal(local)
+  assert.deepEqual(Object.keys(cloud.scopes.all.pages),['list'])
+  const merged=applyViewPreferences(local,cloud)
+  assert.equal(merged.scopes.all.view,'notes')
+  assert.equal(merged.scopes.all.pages.notes.query,'review')
+  const original={planner:{view:'notes',showCompletedByView:{notes:true,list:false}}}
+  const next=workspaceForLegacyPages(original,{planner:{view:'timeline'}})
+  assert.deepEqual(next.planner,{view:'timeline',showCompletedByView:{list:false}})
+  assert.equal(original.planner.view,'notes')
+})
+test('only identical verified note revisions retain previously opened text',()=>{
+  const old={id:'a',kind:'note',source:'notes',title:'Brief',identity:{source:'notes',key:'5'},etag:'v1',body:'Saved body'}
+  const state={records:[old],collections:[],statuses:[]}
+  const read=(revision,identity)=>{const {body,...next}=old;return mergeSourceRefresh(state,{records:[{...next,identity,etag:revision}],collections:[],statuses:[{source:'notes',state:'connected'}]},['notes']).records[0]}
+  assert.equal(read('v1',old.identity).body,old.body)
+  assert.equal(read('v2',old.identity).body,undefined)
+  assert.equal(read('v1',{source:'notes',key:'6'}).body,undefined)
+  delete old.body
+  old.noteExcerpt=''
+  assert.equal(mergeSourceRefresh(state,{records:[{...old,noteExcerpt:undefined}],collections:[],statuses:[{source:'notes',state:'connected'}]},['notes']).records[0].noteExcerpt,'')
+})
+test('invalid saved sticky identities fail validation',()=>{
+  const draft={page:'notes',scopeId:'all',title:'Brief'}
+  for(const noteId of [false,'','__proto__'])assert.equal(normalizeFloatingWindowDraft({...draft,options:{noteId}}),null)
+  assert.equal(normalizeFloatingWindowDraft({...draft,page:'calendar',options:{noteId:'a'}}),null)
+})

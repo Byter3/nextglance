@@ -12,6 +12,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 
 /** Device-private, per-resource atomic files. No source projection or cloud metadata is stored here. */
 final class NativeResourceCache {
@@ -23,6 +24,8 @@ final class NativeResourceCache {
     record Metadata(String href, String etag) {}
     record ResourceProof(String href, String etag, String revision) {}
     record InventoryProof(int version, String collection, String properties, String tokenKind, String token, List<ResourceProof> resources, boolean complete, long mutation) {}
+    private record DeckLocators(List<String> collections,String checksum) {}
+    private static final int DECK_LOCATOR_BYTES=1024*1024;
     private static final Map<String,Long> MUTATIONS=new HashMap<>();
     private static final int INVENTORY_BYTES = 4 * 1024 * 1024;
     private static final class SizeIndex {final Map<String,Long> files=new HashMap<>();long bytes;}
@@ -32,6 +35,7 @@ final class NativeResourceCache {
     private final Guard guard;
     private final AtomicReplace replace;
     private final Gson gson = new Gson();
+    private boolean directoryReady;
     private int rawMetadataReads, rawBodyReads;
     record IoCounts(int metadataReads,int bodyReads){}
     IoCounts ioCounts(){return new IoCounts(rawMetadataReads,rawBodyReads);}
@@ -41,7 +45,6 @@ final class NativeResourceCache {
     NativeResourceCache(File root, String accountKey, String base, Guard guard, AtomicReplace replace) throws Exception {
         this.root = root; this.base = base; this.guard = guard; this.replace = replace;
         directory = new File(root, NativeLoginFlow.digest(accountKey));
-        if (!directory.isDirectory() && !directory.mkdirs()) throw NativeSyncPolicy.failure("CACHE_WRITE", "Source cache storage is unavailable.");
     }
     private File file(NativeSyncPolicy.Locator key) throws Exception {
         NativeSyncPolicy.locator(base, key);
@@ -109,7 +112,15 @@ final class NativeResourceCache {
         locked(() -> {
             long bytes = 0;
             int count = 0;
-            for (var indexed : new ArrayList<>(entries().entrySet())) {
+            Map<String,NativeSyncPolicy.Locator> candidates;
+            if ("deck".equals(kind)) {
+                candidates=new HashMap<>();
+                for(String collection:deckCollections()){
+                    var locator=deckLocator(collection);
+                    candidates.put(validatedFile(locator).getAbsolutePath(),locator);
+                }
+            } else candidates=entries();
+            for (var indexed : new ArrayList<>(candidates.entrySet())) {
                 var locator = indexed.getValue();
                 guard.check(); if (!kind.equals(locator.kind()) || freshUrls.contains(locator.href())) continue;
                 var entry = readEntry(locator,new File(indexed.getKey())); if (entry == null) continue;
@@ -124,6 +135,12 @@ final class NativeResourceCache {
         locked(() -> {
             guard.check(); NativeSyncPolicy.entry(base, entry); File target = file(entry.locator());
             if ("dav".equals(entry.kind())) invalidateInventory(entry.collection());
+            else {
+                // Register before publishing the resource. Interrupted writes can leave an
+                // extra candidate, but cannot leave a readable Deck body out of a purge.
+                var known=deckCollections();
+                if(known.add(entry.collection()))writeDeckCollections(known);
+            }
             // Metadata comes before body, allowing prune/eviction to inspect only a tiny file prefix.
             com.google.gson.JsonObject object = new com.google.gson.JsonObject(); object.addProperty("version", 1); object.addProperty("kind", entry.kind()); object.addProperty("collection", entry.collection());
             object.addProperty("href", entry.href()); object.addProperty("etag", entry.etag()); object.addProperty("bytes", entry.bytes()); object.addProperty("body", entry.body());
@@ -151,9 +168,30 @@ final class NativeResourceCache {
     }
     void remove(NativeSyncPolicy.Locator key) throws Exception { locked(() -> { guard.check(); if("dav".equals(key.kind()))invalidateInventory(key.collection());delete(file(key)); return null; }); }
     void prune(String kind, String collection, Set<String> hrefs) throws Exception {
+        if("deck".equals(kind)){
+            var key=new NativeSyncPolicy.Locator(kind,collection,collection+"/stacks");
+            if(!hrefs.contains(key.href()))remove(key);
+            return;
+        }
         locked(() -> { for (var indexed : new ArrayList<>(entries().entrySet())) { guard.check(); var entry=indexed.getValue(); if (kind.equals(entry.kind()) && collection.equals(entry.collection()) && !hrefs.contains(entry.href())) delete(new File(indexed.getKey())); } return null; });
     }
     void retain(String kind, Set<String> collections) throws Exception {
+        if("deck".equals(kind)){
+            locked(()->{
+                var known=deckCollections();
+                Set<String> kept=new TreeSet<>();
+                for(String collection:known){
+                    guard.check();
+                    var key=deckLocator(collection);
+                    File target=validatedFile(key);
+                    if(!collections.contains(key.collection()))delete(target);
+                    else if(target.isFile())kept.add(collection);
+                }
+                if(!known.equals(kept))writeDeckCollections(kept);
+                return null;
+            });
+            return;
+        }
         locked(() -> { for (var indexed : new ArrayList<>(entries().entrySet())) { guard.check(); var entry=indexed.getValue(); if (kind.equals(entry.kind()) && !collections.contains(entry.collection())) delete(new File(indexed.getKey())); }
             if("dav".equals(kind)){
                 Set<File> allowed=new java.util.HashSet<>();
@@ -162,6 +200,56 @@ final class NativeResourceCache {
                 if(proofs!=null)for(File proof:proofs){guard.check();if(!allowed.contains(proof))delete(proof);}
             }
             return null; });
+    }
+    private NativeSyncPolicy.Locator deckLocator(String collection){
+        return new NativeSyncPolicy.Locator("deck",collection,collection+"/stacks");
+    }
+    private File deckIndex(){return new File(directory,"deck-locators-v1.index");}
+    private String deckChecksum(Set<String> collections)throws Exception{
+        return NativeLoginFlow.digest(directory.getName()+"\n"+String.join("\n",collections));
+    }
+    // This index is only a locator for cache maintenance. Current access, server
+    // membership, ETags and actual content are always verified independently.
+    private Set<String> deckCollections()throws Exception{
+        guard.check();
+        File index=deckIndex();
+        if(index.isFile() && index.length()<=DECK_LOCATOR_BYTES){
+            try(var reader=new InputStreamReader(new FileInputStream(index),StandardCharsets.UTF_8)){
+                var value=gson.fromJson(reader,DeckLocators.class);
+                if(value!=null && value.collections()!=null && value.collections().size()<=10000){
+                    Set<String> collections=new TreeSet<>();
+                    for(String collection:value.collections()){
+                        NativeSyncPolicy.locator(base,deckLocator(collection));
+                        if(!collections.add(collection))throw new IllegalArgumentException();
+                    }
+                    if(deckChecksum(collections).equals(value.checksum()))return collections;
+                }
+            }catch(Exception invalid){
+                if(invalid instanceof NativeLoginFlow.Failure known && "CANCELLED".equals(known.code))throw invalid;
+            }
+        }
+        Set<String> collections=deckCollectionsFrom(entries());
+        writeDeckCollections(collections);
+        return collections;
+    }
+    private Set<String> deckCollectionsFrom(Map<String,NativeSyncPolicy.Locator> entries){
+        Set<String> collections=new TreeSet<>();
+        for(var entry:entries.values())if("deck".equals(entry.kind()))collections.add(entry.collection());
+        return collections;
+    }
+    private void writeDeckCollections(Set<String> collections)throws Exception{
+        File target=deckIndex();
+        byte[] bytes=gson.toJson(new DeckLocators(List.copyOf(collections),deckChecksum(collections))).getBytes(StandardCharsets.UTF_8);
+        if(collections.size()>10000 || bytes.length>DECK_LOCATOR_BYTES){delete(target);return;}
+        File temporary=new File(directory,target.getName()+".tmp");
+        try {
+            try(var output=new FileOutputStream(temporary)){output.write(bytes);output.getFD().sync();}
+            guard.check();
+            if(!replace.replace(temporary,target))delete(target);
+        }catch(java.io.IOException unavailable){
+            // After a failed index expansion, a later prune must rediscover every candidate.
+            delete(target);
+        }finally{if(temporary.exists())temporary.delete();}
     }
     private File inventoryFile(String collection)throws Exception{
         NativeSyncPolicy.locator(base,new NativeSyncPolicy.Locator("dav",collection,collection+"validation.ics"));
@@ -250,7 +338,7 @@ final class NativeResourceCache {
         // Files are exclusively owned by this cache. Scan prefixes once per process, then update
         // the index on atomic puts/deletes rather than reopening every resource for each calendar.
         Map<String, NativeSyncPolicy.Locator> result = new HashMap<>(); Map<String,String> validators=new HashMap<>(); File[] files = directory.listFiles();
-        if (files == null) return Map.of();
+        if (files == null) throw NativeSyncPolicy.failure("CACHE_READ","Source cache storage could not be listed.");
         for(File proofFile:files){
             guard.check();if(!proofFile.getName().matches("[a-f0-9]{64}\\.inventory\\.json"))continue;
             try{var proof=readInventory(proofFile);if(!exactResources(proof)){delete(proofFile);continue;}
@@ -274,12 +362,23 @@ final class NativeResourceCache {
             } catch (Exception corrupt) { delete(file); }
         }
         guard.check(); INVENTORIES.put(directory.getAbsolutePath(), result); VALIDATORS.put(directory.getAbsolutePath(),validators);
+        if(!deckIndex().exists())writeDeckCollections(deckCollectionsFrom(result));
         return result;
     }
     private <T> T locked(java.util.concurrent.Callable<T> work) throws Exception {
         try { LOCK.lockInterruptibly(); }
         catch (InterruptedException stopped) { Thread.currentThread().interrupt(); throw NativeSyncPolicy.failure("CANCELLED", "Local source cache work was stopped. Saved entries are preserved."); }
-        try { guard.check(); return work.call(); } finally { LOCK.unlock(); }
+        try {
+            guard.check();
+            if (!directoryReady) {
+                if (!directory.isDirectory()) {
+                    if (!directory.mkdirs()) throw NativeSyncPolicy.failure("CACHE_WRITE", "Source cache storage is unavailable.");
+                    writeDeckCollections(Set.of());
+                }
+                directoryReady=true;
+            }
+            return work.call();
+        } finally { LOCK.unlock(); }
     }
     private SizeIndex sizes() {
         return SIZES.computeIfAbsent(root.getAbsolutePath(), ignored -> {

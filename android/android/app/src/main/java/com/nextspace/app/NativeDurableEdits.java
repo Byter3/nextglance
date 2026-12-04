@@ -171,6 +171,7 @@ final class NativeDurableEdits {
                 return database.hasReadyWork(key);
             } finally {
                 database.releaseDrainer(key, drainer);
+                if(NativeWidgetProvider.ids(session.context()).length>0)NativeWidgetProjector.schedule(session.context());
             }
         }
     }

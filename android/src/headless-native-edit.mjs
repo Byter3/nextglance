@@ -9,7 +9,7 @@ import {ChecklistFolderWorkspaceClient} from '@nextspace/nextcloud-client/planne
 import {deliverChecklistUploads, checklistFailure} from './checklist-upload.mjs'
 
 export function createHeadlessNativeEditExchange(input) {
-  return createHeadlessExchange(input, runHeadlessNativeEdit, input?.entry?.checklist?1536:32, input?.entry?.checklist?'TIMEOUT':'LIMIT')
+  return createHeadlessExchange(input, runHeadlessNativeEdit, input?.entry?.checklist?1536:input?.entry?.operation==='createNote'?1024:32, input?.entry?.checklist?'TIMEOUT':'LIMIT')
 }
 
 export async function runHeadlessNativeEdit(input, effect) {

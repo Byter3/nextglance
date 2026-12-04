@@ -3,6 +3,7 @@ import test from 'node:test'
 import {createRequire} from 'node:module'
 
 const {createNativeEditQueue,projectNativeEdits} = createRequire(import.meta.url)('../electron/native-edit-queue.cjs')
+const {sendNoteCapture} = createRequire(import.meta.url)('../electron/note-capture.cjs')
 const account = character => ({scope:`account-${character.repeat(64)}`,directory:`fictional-profile-${character}`})
 const id = number => `30000000-0000-4000-8000-${String(number).padStart(12,'0')}`
 const task = number => ({id:id(number),operation:'createTask',source:'tasks',collectionId:'tasks',destination:'https://cloud.example.test/remote.php/dav/calendars/fixture/tasks/',title:`Task ${number}`,task:{description:'',tags:['category']}})
@@ -10,6 +11,45 @@ const description = number => ({id:id(number),operation:'updateDescription',sour
 const settle = () => new Promise(resolve => setImmediate(resolve))
 const deferred = () => {let resolve;const promise=new Promise(callback=>{resolve=callback});return {promise,resolve}}
 const accountA = account('a'), accountB = account('b')
+
+const capture = n=>({id:id(n),source:'notes',operation:'createNote',title:'Review',collectionId:'notes-review',
+  note:{category:'Production/Review',content:'Confirm delivery.',tagIds:['4'],newTags:['review']}})
+
+test('a crash after an uncertain note POST preserves its text without another POST',async()=>{
+  const f=fixture(),lost=deferred()
+  let posts=0
+  const send=(entry,_owner,_current,checkpoint)=>sendNoteCapture(entry,{checkpoint,
+    post:async()=>{posts++;return lost.promise},adopt:()=>assert.fail(),applyTags:()=>assert.fail()})
+  const first=f.queue(send)
+  await first.activate(accountA,true);await first.enqueue(accountA,capture(20));await f.advance()
+  assert.equal(first.entries(accountA)[0].postStarted,true)
+  await first.activate(accountB,true)
+  const reopened=f.queue(send)
+  await reopened.activate(accountA,true);await f.advance()
+  assert.equal(reopened.entries(accountA)[0].code,'UNCERTAIN_CREATE')
+  await reopened.manage(accountA,id(20),false);await f.advance()
+  assert.equal(posts,1)
+  const view=projectNativeEdits(reopened.entries(accountA),[],[],{canEdit:true,collectionAllowed:()=>false,recordAllowed:()=>false,resolveRecordId:id=>id,noteAllowed:()=>true})
+  assert.equal(view.records[0].body,'Confirm delivery.')
+  assert.equal(view.collections[0].title,'Production/Review')
+  lost.resolve({id:42})
+})
+
+test('a confirmed note survives a tag failure and restart, retrying just the additive assignment',async()=>{
+  const f=fixture()
+  let posts=0,adoptions=0,tags=0
+  const send=(entry,_owner,_current,checkpoint)=>sendNoteCapture(entry,{checkpoint,
+    post:async draft=>{assert.equal(draft.category,'Production/Review');posts++;return {id:42}},
+    adopt:async saved=>{assert.equal(+saved.id,42);adoptions++;return 'canonical'},
+    applyTags:async (record,native,note)=>{assert.equal(record,'canonical');assert.equal(native,'42');assert.deepEqual(note.tagIds,['4']);if(++tags===1)throw Object.assign(Error(),{code:'NETWORK'})}})
+  const first=f.queue(send)
+  await first.activate(accountA,true);await first.enqueue(accountA,capture(21));await f.advance()
+  assert.equal(first.entries(accountA)[0].recordId,'canonical');assert.equal(first.entries(accountA)[0].status,'waiting')
+  await first.activate(accountB,true)
+  const reopened=f.queue(send)
+  await reopened.activate(accountA,true);await f.advance(4000)
+  assert.deepEqual(reopened.entries(accountA),[]);assert.deepEqual([posts,adoptions,tags],[1,1,2])
+})
 
 function fixture() {
   const files = new Map(), timers = new Map(), sent = []
@@ -23,7 +63,7 @@ function fixture() {
     return createNativeEditQueue({clock, read: async file=>files.has(file)?JSON.parse(files.get(file)):null, writeJson:async(file,value)=>{
       if (writingError) throw Object.assign(new Error('Disk error'),{code:'ENOSPC'})
       files.set(file,JSON.stringify(value))
-    },send:(entry,owner,current)=>{sent.push([entry.id,entry.status,owner.scope,current()]);return send(entry,owner,current)}})
+    },send:(entry,owner,current,checkpoint)=>{sent.push([entry.id,entry.status,owner.scope,current()]);return send(entry,owner,current,checkpoint)}})
   }
   async function advance(milliseconds=0) {
     now += milliseconds

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {spawnSync} from 'node:child_process'
-import {createEmptyState, createPlannerWorkspace, plannerSettings, selectPlanner, scopeRecordIds, relationsFor, canAddRelation, allRelations, dayItems, localDay, weekDays, boardColumns} from '@nextspace/core/planner.mjs'
+import {createEmptyState, createPlannerWorkspace, plannerSettings, plannerSelectionIndex, countPlannerActions, agendaPreview, selectPlanner, scopeRecordIds, relationsFor, canAddRelation, allRelations, dayItems, localDay, weekDays, boardColumns} from '@nextspace/core/planner.mjs'
 import {plannerFixture} from './fixtures.mjs'
 const now = new Date(2026, 10, 2, 10)
 const ids = records => records.map(item => item.id)
@@ -312,4 +312,41 @@ test('settings normalize unknown options and do not introduce sample membership'
   assert.deepEqual(settings.hiddenCollectionIds, ['x'])
   assert.deepEqual(settings.scopeAssignments, {})
   assert.deepEqual(settings.workflow, {})
+})
+
+test('prepared selection preserves scope, filters, duplicate IDs and dependency direction on every page', () => {
+  const state = plannerFixture(now)
+  state.records.push({...state.records[0],title:'Latest copy'})
+  state.workspace.projects.push({id:'tagged',spaceId:'space-work',name:'Tagged tasks',tagNames:['Review'],collectionIds:[],recordIds:[]})
+  state.records[1].tags=['Review']
+  state.workspace.relations.push({id:'scheduled',type:'scheduled_during',fromId:state.records[1].id,toId:'event-shared'})
+  const index = plannerSelectionIndex(state.workspace,state.records)
+  for(const scopeId of ['all','tagged','space-work','missing']){
+    for(const view of ['overview','calendar','timeline','board','list','notes']){
+      for(const hiddenCollectionIds of [[],['calendar-shared'],['tasks-work']]){
+        const options={scopeId,view,now,hiddenCollectionIds}
+        assert.deepEqual(selectPlanner(state,options,index),selectPlanner(state,options))
+        assert.equal(countPlannerActions(state,options,index),countPlannerActions(state,options))
+      }
+    }
+  }
+  const opts={scopeId:'tagged',view:'timeline',now}
+  assert.deepEqual(ids(selectPlanner(state,opts,index).records),['task-today','event-shared'])
+  const reduced={...state,records:state.records.filter(record=>record.id!=='task-today')}
+  assert.deepEqual(ids(selectPlanner(reduced,opts,plannerSelectionIndex(reduced.workspace,reduced.records)).records),[])
+})
+
+test('agenda ranks each candidate once and preserves stable ties, undated work and the full count', () => {
+  const records = [
+    {id:'later',rank:4},{id:'missing',rank:Infinity},{id:'skip',rank:null},
+    {id:'tie-b',rank:2},{id:'tie-a',rank:2},{id:'first',rank:1},{id:'last',rank:Infinity},
+  ]
+  let visits=0
+  const byTime=agendaPreview(records,record=>{visits++;return record.rank})
+  assert.equal(visits,records.length)
+  assert.equal(byTime.count,6)
+  assert.deepEqual(ids(byTime.records),['first','tie-b','tie-a'])
+  assert.deepEqual(ids(agendaPreview(records,record=>record.rank,(a,b)=>a.id.localeCompare(b.id)).records),['first','tie-a','tie-b'])
+  assert.deepEqual(ids(agendaPreview(records.slice(0,3),record=>record.rank).records),['later','missing'])
+  assert.deepEqual(agendaPreview(records,()=>null),{records:[],count:0})
 })

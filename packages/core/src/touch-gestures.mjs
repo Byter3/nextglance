@@ -51,7 +51,13 @@ export function reduceTouchGesture(previous,event){
     if(state.mode==='armed-edit')effects.push({type:'editMove',point},{type:'suppressClick'})
     state.last=point
   }else if(event.type==='up'){
-    if(state.mode==='pending')effects.push({type:'tap',point})
+    if(state.mode==='pending'){
+      const dx=point.x-state.origin.x,dy=point.y-state.origin.y
+      if(Math.hypot(dx,dy)>TOUCH_SLOP){
+        state.mode='pan'
+        effects.push({type:'pan',dx,dy})
+      }else effects.push({type:'tap',point})
+    }
     if(state.mode==='pan')effects.push({type:'panEnd'},{type:'suppressClick'})
     if(state.mode==='armed-edit')effects.push({type:'editEnd',point},{type:'suppressClick'})
     if(state.mode==='pinch'||state.mode==='suppressed')effects.push({type:'suppressClick'})

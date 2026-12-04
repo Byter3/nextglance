@@ -1,5 +1,3 @@
-const {removeConfirmedRecord} = require('./native-delete-cache.cjs')
-
 /** Only a workspace ID crosses IPC; the host resolves private DAV baselines. */
 function createCalendarDeleteHandler({getContext, state}) {
   return async input => {
@@ -7,7 +5,7 @@ function createCalendarDeleteHandler({getContext, state}) {
     const {client, store, record, collection} = getContext(input.id)
     const result = await client.deleteEvent({id: record.id}, record, collection)
     if (result?.deleted !== true) throw new Error('Nextcloud did not confirm that this event was deleted. Refresh before trying again.')
-    await removeConfirmedRecord(store, record, collection)
+    await store.removeConfirmedDavRecord(record, collection)
     return state()
   }
 }

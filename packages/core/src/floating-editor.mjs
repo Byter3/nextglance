@@ -1,6 +1,6 @@
 import {organizationTagKey} from './organization-tags.mjs'
 
-const sourceNames = {event:'Calendar', task:'Task list', card:'Deck board'}
+const sourceNames = {event:'Calendar', task:'Task list', card:'Deck board',note:'Notes folder'}
 
 function withUnavailable(options, selected, label) {
   const known = new Set(options.map(option => option.id))
@@ -9,7 +9,7 @@ function withUnavailable(options, selected, label) {
 
 /** Match saved IDs even when their collection, tag or destination is temporarily absent. */
 export function floatingEditorChoices(catalog, config) {
-  const inScope = catalog.sources.filter(source => config.scopeId === 'all' || source.scopeIds.includes(config.scopeId))
+  const inScope = catalog.sources.filter(source => (config.page === 'notes' ? source.kind === 'note' : source.kind !== 'note') && (config.scopeId === 'all' || source.scopeIds.includes(config.scopeId)))
   const sources = inScope.map(source => ({
     id:source.id, title:source.title, detail:sourceNames[source.kind], color:source.color,
   }))

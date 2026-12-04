@@ -11,8 +11,11 @@ export interface FloatingPort {
   read():Promise<FloatingPayload>
   subscribe(listener:(value:FloatingPayload)=>void):()=>void
   openInPlanner(id?:string):Promise<void>
+  openSticky(id:string):Promise<void>
+  previewNotes(ids:string[],generation:number):Promise<void>
+  subscribeFreshness(listener:(status:{windowId:string;sourceVerifiedAt?:string;metadataVerifiedAt?:string})=>void):()=>void
   openDate(date:string):Promise<void>
-  create(kind?:'event'|'task'|'card'):Promise<void>
+  create(kind?:'event'|'task'|'card'|'note'):Promise<void>
   configure():Promise<void>
   setListGroupCollapsed(heading:string,collapsed:boolean,generation:number):Promise<void>
   setPinned(value:boolean):Promise<void>

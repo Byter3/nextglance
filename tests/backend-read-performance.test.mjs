@@ -51,6 +51,37 @@ test('selection reads only the requested native record or collection and preserv
   const statuses=store.statusSnapshot();statuses[0].state='error';assert.equal(store.value.cache.statuses[0].state,'connected')
 })
 
+test('IPC projection redacts before transport and the receiver owns its rows',()=>{
+  const {store}=memoryStore()
+  store.value.cache.records[1].remote.privateSentinel=()=>{}
+  const received=structuredClone(store.publicProjectionForIpc())
+  assert.deepEqual(received,store.publicSnapshot())
+  received.cache.records[0].tags.push('New tag')
+  received.cache.records[1].attachmentFileIds.length=0
+  received.workspace.name='Changed remotely'
+  assert.deepEqual(store.value.cache.records[0].tags,['Favorite'])
+  assert.deepEqual(store.value.cache.records[1].attachmentFileIds,['1'])
+  assert.notEqual(store.value.workspace.name,'Changed remotely')
+})
+
+test('publishing many aliases reads the live ID set once and rejects stale or cyclic targets',()=>{
+  const {store}=memoryStore()
+  let visits=0
+  store.value.cache.records=store.value.cache.records.map(record=>({...record,get id(){visits++;return record.id}}))
+  const expected={}
+  for(let i=0;i<100;i++){store.recordAliases.set('former-'+i,'old-note');expected['former-'+i]='note'}
+  store.recordAliases.set('gone','absent')
+  store.recordAliases.set('cycle-a','cycle-b')
+  store.recordAliases.set('cycle-b','cycle-a')
+  store.recordAliases.set('card','note')
+  assert.deepEqual(store.recordIdAliases(),{'old-note':'note',...expected})
+  assert.equal(visits,2)
+  assert.equal(store.resolveRecordId('unknown'),'unknown')
+  assert.equal(visits,2)
+  store.value.workspace.identities=[];store.value.cache.records=[]
+  assert.deepEqual(store.recordIdAliases(),{})
+})
+
 test('reopening unchanged attachments or note tags does not persist or clone the full envelope',async()=>{
   const {store,writes}=memoryStore(),tag={id:'tag',title:'Research',assignable:true}
   const metadata={fileTags:[tag],tagDetails:[tag],tags:['Favorite','Research']}

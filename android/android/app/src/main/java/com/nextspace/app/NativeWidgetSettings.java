@@ -45,6 +45,7 @@ final class NativeWidgetSettings {
                 case "event" -> "Calendar";
                 case "task" -> "Task list";
                 case "card" -> "Deck board";
+                case "note" -> "Notes folder";
                 default -> "";
             };
             String id = NativeWidgetPolicy.text(source, "id", "");
@@ -54,6 +55,46 @@ final class NativeWidgetSettings {
         }
         for (String id : missing) choices.add(new Source(id, "Unavailable source"));
         return choices;
+    }
+
+    static List<Source> notes(JsonObject catalog, JsonObject config, String space, String pinned) {
+        List<Source> choices = new ArrayList<>();
+        choices.add(new Source("", "Notes collection"));
+        Set<String> collections = ids(NativeWidgetPolicy.array(config, "collectionIds"));
+        boolean all = allSources(config), found = pinned.isEmpty();
+        for (JsonElement value : NativeWidgetPolicy.array(catalog, "notes")) {
+            if (!value.isJsonObject()) continue;
+            JsonObject note = value.getAsJsonObject();
+            String id = NativeWidgetPolicy.text(note, "id", "");
+            if (id.isEmpty() || !ids(NativeWidgetPolicy.array(note, "scopeIds")).contains(space)
+                    || !all && !collections.contains(NativeWidgetPolicy.text(note, "collectionId", ""))) continue;
+            choices.add(new Source(id, NativeWidgetPolicy.text(note, "title", "Untitled note")));
+            if (id.equals(pinned)) found = true;
+        }
+        if (!found) choices.add(new Source(pinned, "Unavailable note"));
+        return choices;
+    }
+
+    static List<String> tagNames(JsonObject catalog, JsonArray selected, boolean notes) {
+        Set<String> names = new LinkedHashSet<>(ids(selected));
+        for (var entry : NativeWidgetPolicy.array(catalog, notes ? "noteTags" : "tags")) {
+            if (entry.isJsonObject()) names.add(NativeWidgetPolicy.text(entry.getAsJsonObject(), "title", ""));
+        }
+        names.remove("");
+        return List.copyOf(names);
+    }
+
+    static JsonArray chosenTags(List<String> checked, String typed) {
+        var result = new JsonArray();
+        var seen = new java.util.HashSet<String>();
+        var candidates = new ArrayList<>(checked);
+        candidates.add(typed);
+        for (String value : candidates) {
+            String name = value.strip();
+            if (!name.isEmpty() && name.length() <= 500 && name.codePoints().noneMatch(Character::isISOControl)
+                    && seen.add(name.toLowerCase(java.util.Locale.ROOT))) result.add(name);
+        }
+        return result;
     }
 
     static List<String> savedGroupNames(JsonObject config, JsonObject catalog) {

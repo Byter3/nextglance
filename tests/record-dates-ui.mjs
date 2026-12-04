@@ -20,7 +20,47 @@ await page.addInitScript(initial=>{
   window.__otherWrites=[]
   window.__failNextDate=false
   const read=async()=>structuredClone(state)
-  window.workspaceApi={getState:read,refresh:read,saveWorkspace:async(workspace,revision)=>{if(revision!==state.revision)throw Error('Stale fixture');state.workspace=structuredClone(workspace);state.revision++;return {workspace:structuredClone(workspace),revision:state.revision,storage:state.storage}},updateRecordDates:async input=>{const record=state.records.find(record=>record.id===input.id);if(record.readonly)throw Error('Read only fixture');window.__dateAttempts.push(structuredClone(input));if(window.__failNextDate){window.__failNextDate=false;throw Error('Fixture date save failed')}window.__dateWrites.push(structuredClone(input));for(const field of ['start','due','end'])if(input[field]!==undefined)record[field]=input[field]||undefined;if(input.allDay!==undefined)record.allDay=input.allDay;record.etag='dates-fixture-'+window.__dateWrites.length;return read()},setTaskCompleted:async input=>{window.__otherWrites.push({method:'setTaskCompleted',input:structuredClone(input)});const record=state.records.find(record=>record.id===input.id);record.completed=input.completed;record.status=input.completed?'COMPLETED':'NEEDS-ACTION';return read()},openExternal:async()=>{},readPage:async()=>({body:''})}
+  window.__dateReviews=[]
+  window.workspaceApi={
+    getState:read,refresh:read,openExternal:async()=>{},readPage:async()=>({body:''}),
+    saveWorkspace:async(workspace,revision)=>{
+      if(revision!==state.revision)throw Error('Stale fixture')
+      state.workspace=structuredClone(workspace);state.revision++
+      return {workspace:structuredClone(workspace),revision:state.revision,storage:state.storage}
+    },
+    updateRecordDates:async input=>{
+      const record=state.records.find(record=>record.id===input.id)
+      if(record.readonly)throw Error('Read only fixture')
+      window.__dateAttempts.push(structuredClone(input))
+      if(window.__failNextDate==='conflict'){
+        window.__failNextDate=false
+        record.start='2026-11-06T09:00:00Z';record.etag='concurrent-edit'
+        throw {code:'CONFLICT',message:'The card dates changed on the server.'}
+      }
+      if(window.__failNextDate){window.__failNextDate=false;throw Error('Fixture date save failed')}
+      window.__dateWrites.push(structuredClone(input))
+      for(const field of ['start','due','end'])if(input[field]!==undefined)record[field]=input[field]||undefined
+      if(input.allDay!==undefined)record.allDay=input.allDay
+      record.etag='dates-fixture-'+window.__dateWrites.length
+      return read()
+    },
+    refreshRecordForEdit:async ({id})=>{
+      window.__dateReviews.push(id)
+      return read()
+    },
+    updateEvent:async input=>{
+      window.__otherWrites.push({method:'updateEvent',input:structuredClone(input)})
+      const record=state.records.find(record=>record.id===input.id)
+      Object.assign(record,input,{etag:'event-after'})
+      return read()
+    },
+    setTaskCompleted:async input=>{
+      window.__otherWrites.push({method:'setTaskCompleted',input:structuredClone(input)})
+      const record=state.records.find(record=>record.id===input.id)
+      record.completed=input.completed;record.status=input.completed?'COMPLETED':'NEEDS-ACTION'
+      return read()
+    },
+  }
 },fixture)
 const inspector=()=>page.getByRole('complementary',{name:'Item details'})
 const dialog=()=>page.getByRole('dialog',{name:'Plan dates',exact:true})
@@ -28,13 +68,22 @@ const editor=()=>dialog().locator('.record-dates-editor')
 const backend=()=>page.evaluate(()=>window.workspaceApi.getState())
 const writes=()=>page.evaluate(()=>window.__dateWrites)
 const readDays=()=>editor().locator('.dates-day-grid>div').evaluateAll(nodes=>nodes.map(node=>node.dataset.date))
-async function open(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByLabel('Search this view',{exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor();await inspector().getByRole('tab',{name:'Schedule',exact:true}).click()}
-async function edit(){await inspector().getByRole('button',{name:/^(Set|Edit) dates$/}).click();await dialog().waitFor()}
+async function open(title){
+  await page.getByRole('tab',{name:'List',exact:true}).click()
+  const search=page.getByRole('textbox',{name:'Search this view',exact:true})
+  if(!await search.isVisible())await page.getByRole('button',{name:'Search this view',exact:true}).click()
+  await search.fill(title)
+  await page.locator('.list-table-row').filter({hasText:title}).click()
+  await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()
+  await inspector().getByRole('tab',{name:'Schedule',exact:true}).click()
+}
+async function edit(){await inspector().getByRole('button',{name:/^(Set|Edit) dates$/}).click();await editor().locator('.dates-edit-lane').waitFor()}
 async function select(first,last,escape=false){const box=await editor().locator('.dates-edit-lane').boundingBox();await page.mouse.move(box.x+box.width/14*(first+.5),box.y+box.height*.5);await page.mouse.down();await page.mouse.move(box.x+box.width/14*(last+.5),box.y+box.height*.5,{steps:10});if(escape)await page.keyboard.press('Escape');await page.mouse.up()}
 async function save(){await dialog().getByRole('button',{name:'Save dates',exact:true}).click();await dialog().waitFor({state:'hidden'});await page.waitForTimeout(120)}
 async function precise(){await editor().locator('.dates-precise>summary').click()}
 async function shift(locator,days){const handle=await locator.boundingBox(),lane=await editor().locator('.dates-edit-lane').boundingBox();await page.mouse.move(handle.x+handle.width/2,handle.y+handle.height/2);await page.mouse.down();await page.mouse.move(handle.x+handle.width/2+lane.width/14*days,handle.y+handle.height/2,{steps:10});await page.mouse.up()}
 try{
+  await page.clock.setFixedTime(new Date('2026-11-04T08:00:00Z'))
   await page.goto('http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
   await open('Collect reference material');await inspector().getByRole('button',{name:'Set dates',exact:true}).waitFor();await edit()
   const dates=await readDays();await select(2,5)
@@ -103,9 +152,39 @@ try{
   assert.equal(afterFailedDate.start,'2026-11-08');assert.equal(afterFailedDate.due,'2026-11-10');assert.equal(afterFailedDate.completed,false)
   checks.push('Failed date save rolls back visibly; other edits cannot replace its retry, and Retry restores the original date proposal')
 
-  await open('Production days');await edit();await precise();assert.equal(await dialog().getByLabel('All day',{exact:true}).isChecked(),true)
-  const expected=fixture.records.find(record=>record.id==='event-all-day');assert.equal(await dialog().getByLabel('Start date',{exact:true}).inputValue(),expected.start);assert.equal(await dialog().getByLabel('End date',{exact:true}).inputValue(),expected.end)
-  await dialog().getByRole('button',{name:'Drag end date',exact:true}).focus();await page.keyboard.press('ArrowRight');await save();last=(await writes()).at(-1);assert.equal(last.start,expected.start);assert.equal(last.allDay,true)
+  await open('Edit the opening sequence');await edit();await precise()
+  await dialog().getByLabel('Deadline date',{exact:true}).fill('2026-11-12')
+  const countBeforeConflict=(await writes()).length
+  await page.evaluate(()=>{window.__failNextDate='conflict'});await save()
+  const cardFailure=page.locator('.source-edit-error').filter({hasText:'Edit the opening sequence'})
+  await cardFailure.getByRole('button',{name:'Retry edit',exact:true}).waitFor()
+  assert.match(await cardFailure.innerText(),/The card dates changed on the server/)
+  const attemptsBeforeReview=await page.evaluate(()=>window.__dateAttempts.length)
+  await cardFailure.getByRole('button',{name:'Retry edit',exact:true}).click()
+  await cardFailure.getByRole('button',{name:'Review item',exact:true}).waitFor()
+  assert.match(await cardFailure.innerText(),/Your draft is preserved/)
+  await cardFailure.getByRole('button',{name:'Review item',exact:true}).click()
+  assert.deepEqual(await page.evaluate(()=>window.__dateReviews),['card-mine'])
+  assert.equal(await page.evaluate(()=>window.__dateAttempts.length),attemptsBeforeReview)
+  assert.equal((await writes()).length,countBeforeConflict)
+  assert.equal((await backend()).records.find(item=>item.id==='card-mine').start,'2026-11-06T09:00:00Z')
+  await cardFailure.getByRole('button',{name:'Discard failed edit for Edit the opening sequence'}).click()
+  checks.push('Retry checks only the Deck card, retains an overlapping date draft for review and issues no additional write')
+
+  await open('Production days')
+  await inspector().getByRole('button',{name:'Edit event',exact:true}).click()
+  const eventDialog=page.getByRole('dialog',{name:'Edit event',exact:true})
+  await eventDialog.getByText('Exact dates',{exact:true}).click()
+  assert.equal(await eventDialog.getByLabel('All day',{exact:true}).isChecked(),true)
+  const expected=fixture.records.find(record=>record.id==='event-all-day')
+  assert.equal(await eventDialog.getByLabel('Start',{exact:true}).inputValue(),expected.start)
+  assert.equal(await eventDialog.getByLabel('End',{exact:true}).inputValue(),expected.end)
+  const end=new Date(expected.end+'T12:00:00Z');end.setUTCDate(end.getUTCDate()+1)
+  await eventDialog.getByLabel('End',{exact:true}).fill(end.toISOString().slice(0,10))
+  await eventDialog.getByRole('button',{name:'Save event',exact:true}).click()
+  await eventDialog.waitFor({state:'hidden'})
+  const savedEvent=(await backend()).records.find(record=>record.id===expected.id)
+  assert.equal(savedEvent.start,expected.start);assert.equal(savedEvent.end,end.toISOString().slice(0,10));assert.equal(savedEvent.allDay,true)
   await open('Read only date fixture');assert.equal(await inspector().getByRole('button',{name:'Set dates',exact:true}).isDisabled(),true)
   checks.push('All-day event keeps exclusive end semantics; read-only items do not permit native edits')
 

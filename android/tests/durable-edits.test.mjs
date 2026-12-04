@@ -1,3 +1,5 @@
+import {runDurableEdit} from '../src/durable-edits.mjs'
+import {projectPendingView} from '../src/pending-view.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {cacheKey} from '../src/account-cache-keys.mjs'
@@ -232,4 +234,54 @@ test('a committed local edit does not wait for an unrelated server receipt to be
   await inspecting
   assert.deepEqual(controller.project(data,true).pendingNativeEdits.map(row=>row.id),[id])
   assert.deepEqual(nativeOperations,['list','list','enqueue','acknowledge'])
+})
+
+test('pending dates join public saved rows before details restore and denial takes precedence',()=>{
+  const existing={...record,identity:{key:'fixture-calendar-member'}}
+  const key=cacheKey(account)
+  const entry=edit({operation:'updateRecordDates',record:existing,input:{id:record.id,due:'2026-12-03'}})
+  const queued=[{entry,status:'pending'}]
+  const {identity,remote,...display}=existing
+  const state={records:[display],statuses:[]}
+  assert.equal(projectPendingView(state,queued,key)[0].due,'2026-12-03')
+  assert.equal(projectPendingView(state,queued,'different-account')[0].due,undefined)
+  state.statuses=[{source:'tasks',revokedCollectionIds:[collection.id]}]
+  assert.equal(projectPendingView(state,queued,key)[0].due,undefined)
+})
+
+test('only the exact newly discovered DAV resource is held for an optimistic create handoff',()=>{
+  const entry=edit({operation:'createTask',input:{title:'Prepare a draft'},record:undefined})
+  const created={...record,id:'server-task',remote:{href:entry.href,uid:entry.id}}
+  const neighbours=[
+    {...created,id:'other-uid',remote:{...created.remote,uid:'independent'}},
+    {...created,id:'other-collection',collectionId:'other'},
+    {...created,id:'other-href',remote:{...created.remote,href:href}},
+  ]
+  const state={records:[created,...neighbours],statuses:[]}, pending=[{status:'sending',entry}]
+  const ids=(rows,status=pending,key=entry.accountKey)=>projectPendingView(rows,status,key,{waitForCreateAlias:true}).map(item=>item.id)
+  assert.deepEqual(ids(state),[...neighbours.map(item=>item.id),entry.optimistic.id])
+  assert.deepEqual(ids(state,pending,'different-account'),state.records.map(item=>item.id))
+  assert.deepEqual(ids(state,[{entry,status:'review'}]),[...state.records.map(item=>item.id),entry.optimistic.id])
+  assert.deepEqual(ids({...state,recordIdAliases:{[entry.optimistic.id]:created.id}}),state.records.map(item=>item.id))
+})
+
+test('queued note resumes confirmed file ID and retries only outstanding memberships',async()=>{
+  const folder={id:'folder',source:'notes',title:'General',remote:{category:'General'}}
+  const input={title:'Review',content:'A short memo',category:'Production/Reviews',tagIds:['7'],newTags:['review']}
+  const entry=edit({operation:'createNote',record:undefined,collection:folder,input})
+  assert.equal(entry.input.category,input.category)
+  assert.deepEqual(entry.input.tagIds,['7'])
+  assert.deepEqual(entry.input.newTags,['review'])
+  const created={id:'note-12',fileId:'12',source:'notes',kind:'note',title:input.title,collectionId:'reviews',collectionTitle:input.category,remote:{nativeId:'12',category:input.category}}
+  let creates=0,adds=0
+  const client={createNote:async()=>{creates++;return {id:12}},createdRecord:async(_source,saved)=>{assert.equal(String(saved.id),'12');return created},
+    addNoteTags:async(args)=>{assert.deepEqual(args.tagIds,['7']);if(++adds===1)throw Object.assign(Error(),{code:'NETWORK'});return {tags:[{id:'7',title:'review'}]}}}
+  const first=await runDurableEdit({entry,client,accountKey:cacheKey(account)})
+  assert.equal(first.status,'waiting')
+  const resumed=await runDurableEdit({entry,client,accountKey:cacheKey(account),mayHaveSent:true,createdNote:'12'})
+  assert.equal(resumed.status,'confirmed')
+  assert.deepEqual(resumed.record.tags,['review'])
+  assert.equal(creates,1)
+  assert.equal(adds,2)
+  assert.equal((await runDurableEdit({entry,client,accountKey:cacheKey(account),mayHaveSent:true})).code,'UNCERTAIN_CREATE')
 })

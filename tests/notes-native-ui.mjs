@@ -44,7 +44,13 @@ const inspector=()=>page.getByRole('complementary',{name:'Item details'})
 const dialog=()=>page.getByRole('dialog',{name:'Attach notes or files',exact:true})
 const backend=()=>page.evaluate(()=>window.workspaceApi.getState())
 const writes=method=>page.evaluate(method=>window.__noteWrites.filter(write=>write.method===method),method)
-async function openListItem(title){await page.getByRole('tab',{name:'List',exact:true}).click();await page.getByLabel('Search this view',{exact:true}).fill(title);await page.locator('.list-table-row').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()}
+async function openListItem(title){
+  await page.getByRole('tab',{name:'List',exact:true}).click()
+  await page.getByRole('region',{name:'Items list'}).locator('.list-table-row').filter({hasText:title}).click()
+  await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()
+  await inspector().getByRole('tab',{name:'Attachments',exact:true}).click()
+  await inspector().getByRole('tabpanel',{name:'Attachments',exact:true}).waitFor()
+}
 async function linkPicker(){await inspector().getByRole('button',{name:'Attach',exact:true}).click();await dialog().waitFor()}
 async function openLinked(title){await inspector().locator('.linked-notes-section .inspector-linked-row>button:first-child').filter({hasText:title}).click();await inspector().getByRole('heading',{name:title,exact:true,level:2}).waitFor()}
 
@@ -117,7 +123,7 @@ try{
   assert.equal(await editor.getByLabel('Note title',{exact:true}).inputValue(),'Client brief updated')
   await page.evaluate(()=>window.__failNoteSave=true)
   await editor.getByRole('button',{name:'Save note',exact:true}).click()
-  await editor.getByRole('alert').waitFor()
+  await editor.getByRole('alert').filter({hasText:'Fixture note content save failed'}).waitFor()
   assert.equal(await editor.getByLabel('Note title',{exact:true}).inputValue(),'Client brief updated')
   await page.evaluate(()=>window.__failNoteSave=false)
   await editor.getByRole('button',{name:'Save note',exact:true}).click()

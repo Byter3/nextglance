@@ -32,6 +32,9 @@ final class NativeDurableEditPolicy {
     private final boolean creation, mayHaveSent;
     private boolean marked, posted;
     private String createdItem;
+    private static final String TAGS="remote.php/dav/systemtags";
+    private static final String MEMBERS="remote.php/dav/systemtags-relations/files/";
+    private final Set<String> selectedTags=new java.util.HashSet<>(), namedTags=new java.util.HashSet<>();
     private String verifiedStack;
     private String checklistCard, checklistKey;
     private boolean reservationConfirmed, taskConfirmed;
@@ -50,6 +53,12 @@ final class NativeDurableEditPolicy {
         source = text(collection, "source");
         if (!OPERATIONS.getOrDefault(source, Set.of()).contains(operation)) throw invalid();
         JsonObject input = object(entry, "input");
+        if ("createNote".equals(operation)) {
+            if(input.has("tagIds"))for(var tag:input.getAsJsonArray("tagIds")){
+                String tagId=tag.getAsString();if(!tagId.matches("[1-9][0-9]{0,15}"))throw invalid();selectedTags.add(tagId);
+            }
+            if(input.has("newTags"))for(var tag:input.getAsJsonArray("newTags"))namedTags.add(tag.getAsString().trim().toLowerCase(Locale.ROOT));
+        }
         JsonObject record = creation ? null : object(entry, "record");
         if (record != null && (!source.equals(text(record, "source")) ||
                 !text(collection, "id").equals(text(record, "collectionId")))) throw invalid();
@@ -110,6 +119,16 @@ final class NativeDurableEditPolicy {
         return !bool(row, "mayHaveSent") || !Set.of("createCard", "createNote").contains(operation);
     }
 
+    void restoreCreatedNote(String fileId)throws Exception{
+        if(fileId==null)return;
+        if(!"createNote".equals(operation) || !fileId.matches("[1-9][0-9]{0,15}"))throw invalid();
+        createdItem=fileId;
+    }
+
+    String noteReceipt(Request request)throws Exception{
+        return "createNote".equals(operation) && "POST".equals(request.method) && NOTES.equals(relative(account,request.url)) ?createdItem:null;
+    }
+
     void marked() { marked = true; }
     String checklistCardKey() {return checklistKey;}
     void checklistStage(JsonObject stage) throws Exception {
@@ -130,7 +149,7 @@ final class NativeDurableEditPolicy {
         if (limit < 1 || limit > NativeSyncPolicy.RESPONSE_BYTES) throw invalid();
         Map<String, List<String>> headers = headers(object(effect, "headers"));
         boolean granted = checklistCard!=null && "direct".equals(transport) && "GET".equals(method) && path.equals(checklistCard) || (isDav() ? permitsDav(method, path, headers)
-                : "deck".equals(source) ? permitsDeck(method, path) : permitsNotes(method, path, headers));
+                : "deck".equals(source) ? permitsDeck(method, path) : permitsNotes(method, path, headers, body));
         if (!granted) throw denied();
         NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), url, method, headers, body);
         if ("POST".equals(method)) posted = true;
@@ -140,6 +159,25 @@ final class NativeDurableEditPolicy {
     }
 
     void received(Request request, NativeSourceTransport.Reply reply) {
+        if("createNote".equals(operation) && createdItem!=null && !namedTags.isEmpty() && reply.status()>=200 && reply.status()<300){
+            try{
+                String path=relative(account,request.url);
+                if("POST".equals(request.method) && TAGS.equals(path)){
+                    String location=reply.headers().getOrDefault("content-location",reply.headers().get("location"));
+                    if(location!=null){
+                        String resolved=relative(account,URI.create(request.url).resolve(location).toString());
+                        if(resolved.matches(TAGS+"/[1-9][0-9]{0,15}"))selectedTags.add(resolved.substring(TAGS.length()+1));
+                    }
+                } else if("PROPFIND".equals(request.method) && TAGS.equals(path)){
+                    for(var row:NativeSyncEngine.parseDav(new String(reply.body(),StandardCharsets.UTF_8))){
+                        var name=row.props().get("display-name");var tag=row.props().get("id");
+                        if(row.status()<300 && name!=null && tag!=null && namedTags.contains(name.getTextContent().toLowerCase(Locale.ROOT)) &&
+                                tag.getTextContent().matches("[1-9][0-9]{0,15}"))selectedTags.add(tag.getTextContent());
+                    }
+                }
+                return;
+            }catch(Exception invalid){return;}
+        }
         if (reply.status() < 200 || reply.status() >= 300 || reply.body().length > 2 * 1024 * 1024 ||
                 !(request.method.equals("POST") || request.method.equals("GET") && "deck".equals(source))) return;
         try {
@@ -186,8 +224,18 @@ final class NativeDurableEditPolicy {
         return DECK + board + "/stacks/" + stack + "/cards/" + card;
     }
 
-    private boolean permitsNotes(String method, String path, Map<String, List<String>> headers) {
-        if (creation) return "POST".equals(method) && !mayHaveSent && !posted && path.equals(NOTES)
+    private boolean permitsNotes(String method, String path, Map<String, List<String>> headers,String body) throws Exception {
+        if(creation && createdItem!=null && (!selectedTags.isEmpty()||!namedTags.isEmpty())){
+            String membership=MEMBERS+createdItem;
+            if("PROPFIND".equals(method) && (path.equals(membership) || path.equals(TAGS) && !namedTags.isEmpty() ||
+                    path.startsWith(TAGS+"/") && selectedTags.contains(path.substring(TAGS.length()+1))))return true;
+            if("POST".equals(method) && path.equals(TAGS) && body!=null){
+                var tag=JsonParser.parseString(body).getAsJsonObject();
+                return namedTags.contains(text(tag,"name").toLowerCase(Locale.ROOT));
+            }
+            if("PUT".equals(method) && path.startsWith(membership+"/"))return selectedTags.contains(path.substring(membership.length()+1));
+        }
+        if (creation) return "POST".equals(method) && !mayHaveSent && !posted && createdItem==null && path.equals(NOTES)
                 || "GET".equals(method) && createdItem != null && path.equals(NOTES + "/" + createdItem);
         return path.equals(NOTES + "/" + item) && ("GET".equals(method)
                 || "PUT".equals(method) && headers.containsKey("if-match") && !headers.containsKey("if-none-match"));

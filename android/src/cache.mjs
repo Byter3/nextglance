@@ -1,7 +1,7 @@
 import {jsonValue} from '@nextspace/core/planner-schema.mjs'
+import {cacheByteLength} from './cache-byte-length.mjs'
 
 const DEFAULT_MAX_BYTES = 50 * 1024 * 1024
-const encoder = new TextEncoder()
 const failure = (message, code = 'CACHE_UNREADABLE') => Object.assign(new Error(message), {code})
 const safeReadCode = code => code === 'CACHE_TOO_LARGE' ? 'CACHE_LIMIT' : ['CACHE_FORMAT', 'CACHE_LIMIT', 'TIMEOUT', 'CANCELLED', 'SECURITY', 'UNAVAILABLE', 'CACHE_WRITE'].includes(code) ? code : undefined
 const readFailure = (slots, message) => {
@@ -48,7 +48,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       if (size === null) return {slot, kind: 'missing'}
       if (!Number.isSafeInteger(size) || size <= 0 || size > maxBytes) return {slot, kind: 'invalid'}
       const text = await files.read(path, expected)
-      if (typeof text !== 'string' || encoder.encode(text).length > maxBytes) return {slot, kind: 'invalid'}
+      if (typeof text !== 'string' || text.length>maxBytes || text.length>maxBytes/3 && cacheByteLength(text)>maxBytes) return {slot, kind: 'invalid'}
       const envelope = JSON.parse(text)
       jsonValue(envelope, 0, 24, 4 * 1024 * 1024)
       if (!envelope || Array.isArray(envelope) || envelope.version !== 1 || !Number.isSafeInteger(envelope.generation) || envelope.generation <= 0 || Object.keys(envelope).length !== 3 || !Object.hasOwn(envelope, 'value')) return {slot, kind: 'invalid'}
@@ -165,7 +165,7 @@ export function createSlotCache(files, {maxBytes = DEFAULT_MAX_BYTES} = {}) {
       }
       catch { throw failure('The account cache cannot be encoded as JSON.', 'CACHE_FORMAT') }
       if (value === undefined) throw failure('The account cache value is missing.', 'CACHE_FORMAT')
-      if (!writeParts && encoder.encode(text).length > maxBytes) throw failure('The account cache exceeds the device size limit.', 'CACHE_LIMIT')
+      if (!writeParts && text.length>maxBytes/3 && cacheByteLength(text)>maxBytes) throw failure('The account cache exceeds the device size limit.', 'CACHE_LIMIT')
       currentWrite()
       const target = pathFor(key, previous ? 1 - previous.slot : 0)
       let writtenRevision
