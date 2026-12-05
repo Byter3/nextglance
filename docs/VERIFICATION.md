@@ -46,7 +46,25 @@ Use an authorized device, an installed build and a populated test account. Recor
 1. **Cold Calendar.** Select Calendar, wait for a successful refresh, and record which visible dates contain same-day timed events across the weeks you will visit. Leave Calendar selected. Use Home, then `adb shell am force-stop com.nextspace.app` and `adb shell am start -W -n com.nextspace.app/.MainActivity`. Time the first visible saved appointments separately from Activity launch and server verification.
 2. **Fast swipes.** As soon as the saved Calendar appears, make eight nearly screen-wide horizontal swipes starting on empty grid space, then eight back. The measured phone gesture lasted 65 ms per swipe with about 65 ms between swipes. Repeat from a cold open in the opposite direction. Match each date against the settled view. For the release comparison, samples were taken on animation frames at least 72 ms apart. Divide the number of visible date samples with zero expected appointments rendered by the total number with appointments in the settled view. Record the date span and how long the destination takes to fill after the final swipe. Repeat on the warm view while idle and during Refresh. Include a section where the all-day band's height changes. A local WebView Performance trace can supply frame intervals for the gesture. Report the 95th percentile and longest interval as well as the empty-date count.
 3. **Manual refresh.** On a settled account, tap Refresh five times in separate runs. Each run ends when all five sources show a successful check newer than that tap. Capture the individual results and the time until Refresh is available again.
-4. **Closed-app worker.** Enable the desired background sources on the test account and press Home. For a forced Calendar/Tasks check, use `adb shell cmd jobscheduler run -u current -f com.nextspace.app 671201`. The current Deck and Notes job IDs are `671202` and `671208`. Check the worker result and the source's new saved-view publication time. For a natural six-hour check, leave the app in the background with the periodic setting enabled and wait for Android to schedule it. Record actual attempt and publication times and the connectivity and power conditions. The December phone runs used forced jobs. Natural scheduling and the corresponding tablet measurements remain open. [Background sync guide](ANDROID-BACKGROUND-SYNC.md)
+4. **Closed-app worker.** Use the tablet procedure below for Calendar and Tasks. The Deck and Notes job IDs are `671202` and `671208`. The December phone and tablet comparisons used forced jobs. A natural wake remains an independent check. [Background sync guide](ANDROID-BACKGROUND-SYNC.md)
+
+## Editing and creation in 0.6.61
+
+Run `node tests/card-tasks-ui.mjs` to exercise the two directions of dependency creation, task and checklist dialogs, draft preservation and navigation in the shared inspector. Run `node --test tests/card-tasks.test.mjs tests/widgets.test.mjs tests/notes-page.test.mjs` for lost-response recovery, widget colours and Notes categories. Each client also runs the shared vectors. Use the parity ledger for the device and floating-window checks actually performed. [Parity](../specs/FEATURE_PARITY.md)
+
+Use `node android/tests/touch-gestures-ui.mjs --event-hold` for the real Android entry in touch-enabled Chromium. The fixture moves one event on Calendar and Timeline and checks the viewport offsets and confirmed native edit count. The corresponding input timing, coalescing, late release, pinch and cancellation cases run with `node --test tests/calendar-touch-adapter.test.mjs tests/touch-gestures.test.mjs`.
+
+## Tablet background Calendar and Tasks
+
+Use a connected, authorized device with a saved account and background Calendar/Tasks enabled. Let the initial source refresh complete, then send the activity to the background. The following commands invoke the registered Android scheduler job and show its application diagnostics.
+
+```powershell
+adb shell input keyevent KEYCODE_HOME
+adb shell cmd jobscheduler run -u current -f com.nextspace.app 671201
+adb logcat -d -s NextGlanceSync
+```
+
+Record whether the job published, the number of bodies downloaded, elapsed time and local processing time. A zero-body check can reuse the saved view. For the changed-data case, edit an authorized test event from a second client after backgrounding the tablet and verify that the updated item is available there. Running the scheduler command exercises the worker immediately. To test normal Android scheduling, omit the command and observe the next eligible run. Keep raw device output out of source control.
 
 ## Final packages
 

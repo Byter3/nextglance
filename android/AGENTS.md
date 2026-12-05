@@ -4,6 +4,8 @@ Read `/AGENTS.md`, `/specs/BEHAVIOR_SPEC.md` and `/specs/FEATURE_PARITY.md` FIRS
 
 The visible product name is **NextGlance**. Preserve the existing Android application ID, native credential/account-selection keys, package imports and cloud metadata path. Renaming the label must not create a separate installed identity or reset SSO/cache data.
 
+RELEASE-61 targets **0.6.61/build63**. Verify the native scheduler, DAV verification and local publication separately. Record the installed version and whether the job was forced or naturally scheduled. The owner requested a source push and maintainer handoff.
+
 RELEASE-60 packages the Android page performance changes at **0.6.60/versionCode62**. Keep the 0.6.59 APK as the comparison baseline and preserve its signing identity.
 
 For work on saved Calendar windows, start with the shared pan request planner, Android index adapter and native SQLite query listed in the [Android sync guide](../docs/ANDROID-BACKGROUND-SYNC.md#where-to-investigate). The [measurement log](../docs/NOTES-AND-PERFORMANCE-PLAN.md) and [parity ledger](../specs/FEATURE_PARITY.md) distinguish completed phone checks from remaining tablet and scheduler checks.

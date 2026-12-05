@@ -1,3 +1,5 @@
+import {normalizeColor} from './record-presentation.mjs'
+
 /** Native Notes folders and Files tags are independent selections. */
 export function noteFolder(record) {
   if (typeof record.remote?.category === 'string') return record.remote.category
@@ -6,6 +8,64 @@ export function noteFolder(record) {
 
 export function noteExcerpt(record) {
   return (record.body ?? record.noteExcerpt ?? '').slice(0, 512).replace(/\s+/gu, ' ').trim().slice(0, 240)
+}
+
+export function noteFolderPaths(paths) {
+  const root = new Map()
+  for (const path of paths) {
+    let node = root
+    for (const name of path.split('/')) {
+      if (!name) continue
+      if (!node.has(name)) node.set(name,new Map())
+      node = node.get(name)
+    }
+  }
+  const folders = []
+  function visit(parent, children) {
+    for (const name of [...children.keys()].sort((a,b)=>a.localeCompare(b))) {
+      const path = parent ? parent + '/' + name : name
+      folders.push(path)
+      visit(path,children.get(name))
+    }
+  }
+  visit('',root)
+  return folders
+}
+
+export function noteColor(record, workspace) {
+  if (record?.kind !== 'note') return undefined
+  return normalizeColor(workspace?.properties?.[record.id]?.noteColor)
+}
+
+export function withNoteColor(properties,record,value) {
+  if (record?.kind !== 'note' || !record.id) return properties
+  const color=normalizeColor(value)
+  if (value && !color || properties[record.id]?.noteColor === color) return properties
+  const updated={...properties}, entry={...properties[record.id]}
+  if (color) entry.noteColor=color
+  else delete entry.noteColor
+  if (Object.keys(entry).length) updated[record.id]=entry
+  else delete updated[record.id]
+  return updated
+}
+
+/** Index only readable records in the current view. An attachment may be seen from either end. */
+export function noteAttachments(records, relations) {
+  const references = relations.filter(edge => edge.type === 'reference' || edge.type === 'related')
+  if (!references.length) return new Map()
+  const endpoints = new Set(references.flatMap(edge=>[edge.fromId,edge.toId]))
+  const byId = new Map()
+  for (const record of records) if (endpoints.has(record.id)) byId.set(record.id,record)
+  const byNote = new Map()
+  for (const edge of references) {
+    const from = byId.get(edge.fromId), to = byId.get(edge.toId)
+    const [note, item] = from?.kind === 'note' ? [from, to] : [to, from]
+    if (note?.kind !== 'note' || !['task','card','event'].includes(item?.kind)) continue
+    let items = byNote.get(note.id)
+    if (!items) byNote.set(note.id, items = new Map())
+    items.set(item.id, item)
+  }
+  return new Map([...byNote].map(([id,items]) => [id, [...items.values()]]))
 }
 
 export function selectNotes(records, {folder, favorite, tagId, members} = {}) {

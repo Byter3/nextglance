@@ -1,6 +1,59 @@
 import MarkdownIt from 'markdown-it'
+import {installHighlights} from './markdown-highlights.mjs'
 
 const parser=new MarkdownIt({html:false,linkify:true,breaks:true})
+installHighlights(parser)
+
+/** A formatted first line supplies the same readable title as a plain-text quick capture. */
+export function markdownNoteTitle(body) {
+  const firstLine=String(body??'').trimStart().split(/\r?\n/,1)[0].slice(0,2000)
+  if (!firstLine) return ''
+  const inline=parser.parse(firstLine,{}).find(token=>token.type==='inline')
+  return (inline?.children||[]).filter(token=>token.type==='text'||token.type==='code_inline'||token.type==='image')
+    .map(token=>token.content).join('').trim().slice(0,200) || firstLine.trim().slice(0,200)
+}
+
+/** RemoteViews accepts text spans. Only format the bounded preview of visible notes. */
+export function notePreviewRuns(body) {
+  const tokens=parser.parse(String(body??'').slice(0,512),{})
+  const runs=[]
+  let remaining=240
+  function append(text,style={}){
+    if(!text || !remaining)return
+    const part=text.slice(0,remaining)
+    runs.push({text:part,...style})
+    remaining-=part.length
+  }
+  let heading=false
+  for(const token of tokens){
+    if(!remaining)break
+    if(token.type==='heading_open')heading=true
+    if(token.type==='heading_close')heading=false
+    if(token.type==='fence'||token.type==='code_block'){
+      if(runs.length)append('\n')
+      append(token.content.trimEnd(),{code:true})
+    }
+    if(token.type!=='inline')continue
+    if(runs.length)append('\n')
+    let strong=false,em=false,highlight
+    for(const word of token.children||[]){
+      if(!remaining)break
+      switch(word.type){
+        case 'strong_open':strong=true;break
+        case 'strong_close':strong=false;break
+        case 'em_open':em=true;break
+        case 'em_close':em=false;break
+        case 'note_highlight_open':highlight=word.attrGet('data-color');break
+        case 'note_highlight_close':highlight=undefined;break
+        case 'softbreak':case 'hardbreak':append('\n');break
+        case 'text':case 'code_inline':case 'image':
+          append(word.content,{...(heading||strong?{bold:true}:{}),...(em?{italic:true}:{}),...(highlight?{highlight}:{}),...(word.type==='code_inline'?{code:true}:{})})
+          break
+      }
+    }
+  }
+  return runs
+}
 
 /** Positions come from the Markdown block parser, so code examples are never tasks. */
 export function markdownTasks(body){

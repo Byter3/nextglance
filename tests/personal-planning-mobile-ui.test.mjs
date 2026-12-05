@@ -71,7 +71,7 @@ test('Android-capability App keeps personal columns, work blocks and related lin
       await inspector.getByRole('button',{name:/^Remove work session on /}).tap()
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.plans.length===0)
 
-      await inspector.getByRole('tab',{name:'Links',exact:true}).tap()
+      await inspector.getByRole('tab',{name:'Dependencies',exact:true}).tap()
       await inspector.getByRole('button',{name:'Link another item',exact:true}).tap()
       const relation=page.getByRole('dialog',{name:'Link related item',exact:true})
       await relation.getByLabel('Connection type',{exact:true}).selectOption('related')

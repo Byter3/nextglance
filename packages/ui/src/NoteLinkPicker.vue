@@ -111,7 +111,7 @@ async function upload(){
     <form v-if="createVisited" v-show="creating" class="note-create-form" @submit.prevent="create">
       <label>Title<input ref="titleInput" v-model="title" maxlength="500" required :disabled="locked" placeholder="Give your note a title" aria-label="New note title"/></label>
       <label>Save in folder<input v-model="category" list="note-create-categories" maxlength="200" :disabled="locked" placeholder="Default folder" aria-label="New note folder"/><datalist id="note-create-categories"><option v-for="name in categoryChoices" :key="name" :value="name"/></datalist></label>
-      <MarkdownEditor v-model="content" label="New note content" placeholder="Write a brief, checklist or reference…" :rows="7" :disabled="locked"/>
+      <MarkdownEditor allow-highlight v-model="content" label="New note content" placeholder="Write a brief, checklist or reference…" :rows="7" :disabled="locked"/>
       <p class="field-hint">Creates a real Nextcloud note and selects it for linking to {{record.title}}.</p>
       <p v-if="error" class="inline-error" role="alert">{{error}}</p>
       <div class="form-actions"><button type="button" class="button quiet" :disabled="locked" @click="tab='notes'">Back to notes</button><button type="submit" class="button primary" :disabled="locked||!canCreate||!title.trim()"><Plus :size="16"/>{{busy?'Creating…':'Create note'}}</button></div>

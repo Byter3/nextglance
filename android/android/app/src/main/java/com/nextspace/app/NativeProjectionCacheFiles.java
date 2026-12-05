@@ -12,7 +12,7 @@ final class NativeProjectionCacheFiles {
     interface Run { JsonObject evaluate(Map<String,String> selected) throws Exception; }
 
     static JsonObject evaluate(JsonObject input, Map<String,String> revisions, String sourceKey, String launchKey,
-                               Inspect inspect, Run run) throws Exception {
+                               String metadataKey, Inspect inspect, Run run) throws Exception {
         Map<String,String> selected = new LinkedHashMap<>(revisions);
         if (launchKey != null) {
             long[] generations = generations(launchKey, selected, inspect);
@@ -27,18 +27,27 @@ final class NativeProjectionCacheFiles {
                 input.add("launchRotation", rotation);
             }
         }
-        long[] source = generations(sourceKey, selected, inspect);
-        if (source == null || source[0] == 0 || source[1] == 0) return run.evaluate(selected);
-        int newest = source[0] > source[1] ? 0 : 1;
-        String backup = path(sourceKey, 1-newest), savedRevision = selected.remove(backup);
-        input.addProperty("sourceFallbackAvailable", true);
+        return newest(input,selected,sourceKey,"sourceFallbackAvailable","SOURCE_SLOT_REJECTED",inspect,
+                sourceFiles -> newest(input,sourceFiles,metadataKey,"metadataFallbackAvailable","METADATA_SLOT_REJECTED",inspect,run));
+    }
+
+    // Both families validate their own newest generation in the shared worker. The
+    // acknowledged-edit journal always includes both generations, even on a retry.
+    private static JsonObject newest(JsonObject input, Map<String,String> selected, String key, String flag,
+                                     String rejected, Inspect inspect, Run run) throws Exception {
+        long[] values = key == null ? null : generations(key, selected, inspect);
+        if (values == null || values[0] == 0 || values[1] == 0) return run.evaluate(selected);
+        int newest = values[0] > values[1] ? 0 : 1;
+        var files=new LinkedHashMap<>(selected);
+        String backup = path(key, 1-newest), savedRevision = files.remove(backup);
+        input.addProperty(flag, true);
         try {
-            JsonObject result = run.evaluate(selected);
-            if (!"SOURCE_SLOT_REJECTED".equals(NativeWidgetPolicy.text(result, "code", ""))) return result;
-        } finally { input.remove("sourceFallbackAvailable"); }
-        selected.remove(path(sourceKey, newest));
-        selected.put(backup, savedRevision);
-        return run.evaluate(selected);
+            JsonObject result = run.evaluate(files);
+            if (!rejected.equals(NativeWidgetPolicy.text(result, "code", ""))) return result;
+        } finally { input.remove(flag); }
+        files.remove(path(key, newest));
+        files.put(backup, savedRevision);
+        return run.evaluate(files);
     }
 
     private static String path(String key, int slot) { return "cache/"+key+"."+slot+".json"; }

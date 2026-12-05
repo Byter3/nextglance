@@ -6,7 +6,7 @@ Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending
 
 ## 1. Get the server package
 
-Use the local **NextGlance-0.6.60-Nextcloud.tar.gz** archive and its companion checksum from `web/release/`. The GitHub source checkout can also produce this archive with the commands below. The package contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. If you need the earlier 0.6.56 package, its download is on GitHub. [0.6.60 release record and checksum](../docs/RELEASES.md) · [0.6.56 GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+Use the local **NextGlance-0.6.61-Nextcloud.tar.gz** archive and its companion checksum from `web/release/`. The GitHub source checkout can also produce this archive with the commands below. The package contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. If you need the earlier 0.6.56 package, its download is on GitHub. [0.6.61 release record and checksum](../docs/RELEASES.md) · [0.6.56 GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 ### Building from source
 
@@ -37,11 +37,11 @@ The commands below assume a first installation at `/var/www/nextcloud`, a custom
 
 ```bash
 cd /tmp
-sha256sum -c NextGlance-0.6.60-Nextcloud.tar.gz.sha256
-tar -tzf NextGlance-0.6.60-Nextcloud.tar.gz
+sha256sum -c NextGlance-0.6.61-Nextcloud.tar.gz.sha256
+tar -tzf NextGlance-0.6.61-Nextcloud.tar.gz
 # Check that every entry is under nextglance/ before extracting.
 sudo mkdir -p /var/www/nextcloud/custom_apps
-sudo tar -xzf NextGlance-0.6.60-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo tar -xzf NextGlance-0.6.61-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
 sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
 ```

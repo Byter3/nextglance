@@ -32,6 +32,19 @@ const record = (page, id) => page.evaluate(id => window.__snapshot().records.fin
 const hourHeight = page => page.locator('.calendar-view').evaluate(element => Number.parseFloat(getComputedStyle(element).getPropertyValue('--calendar-hour-height')))
 const scrollState = locator => locator.evaluate(element => ({left: element.scrollLeft, top: element.scrollTop, max: element.scrollWidth - element.clientWidth}))
 async function date(page, value = '2026-11-16') { await page.getByLabel('Choose calendar date').fill(value); await page.getByLabel('Choose calendar date').dispatchEvent('change'); await frame(page) }
+async function showView(page, name) {
+  const tab = page.getByRole('tab', {name, exact: true})
+  if (await tab.isVisible()) return tab.click()
+  await page.getByRole('button', {name: /Switch page$/}).click()
+  await page.getByRole('menuitemradio', {name, exact: true}).click()
+}
+async function setRange(page, days) {
+  const range = page.getByLabel('Timeline range')
+  const compact = !(await range.isVisible())
+  if (compact) await page.getByRole('button', {name: /^Page options/}).click()
+  await range.selectOption(String(days))
+  if (compact) await page.getByRole('button', {name: 'Close page options'}).click()
+}
 async function point(locator, rx = .5, ry = .5) {
   const p = await locator.evaluate((element, {rx, ry}) => {
     const b = element.getBoundingClientRect()
@@ -85,6 +98,10 @@ async function fixture(viewport, fullCapture = false) {
     if (fullCapture) delete state.nativeOperations
     const read = async () => structuredClone(state)
     window.__writes = []; window.__snapshot = () => structuredClone(state)
+    window.__setEventAccess = readonly => {
+      state.records.find(record=>record.id==='event').readonly=readonly
+      listener?.(structuredClone(state))
+    }
     window.__revoke = () => { state.nativeOperations = []; listener?.(structuredClone(state)) }
     window.__fixture = {isNative: true, getState: read, refresh: read, syncWorkspace: read, subscribe: fn => { listener = fn; return () => { listener = undefined } }, openExternal: async () => {},
       updateRecordDates: async input => { window.__writes.push(structuredClone(input)); const item = state.records.find(record => record.id === input.id); for (const key of ['start', 'due', 'end', 'allDay']) if (key in input) item[key] = input[key] || undefined; item.etag = '"saved-' + window.__writes.length + '"'; return read() },
@@ -100,10 +117,91 @@ async function fixture(viewport, fullCapture = false) {
   const cdp = await context.newCDPSession(page)
   return {context, page, input: touch(cdp, page)}
 }
-let baseUrl = process.env.ANDROID_PREVIEW_URL
-try {
-  if (!baseUrl) { server = await createServer({root, configFile: false, plugins: [vue()], resolve: {dedupe: ['vue']}, server: {host: '127.0.0.1', port: 0, strictPort: false, hmr: false, fs: {allow: [path.resolve(root, '..')]}}}); await server.listen(); baseUrl = server.resolvedUrls.local[0] }
-  browser = await chromium.launch({headless: true, channel: 'msedge'})
+// Desktop Chromium's context-menu delay is independent of the Android system
+// setting. Keep the contact and all movement real, and inject just that signal
+// at the time Android delivers it on a faster long-press setting.
+async function installShortPlatformHold(page) {
+  await page.evaluate(() => {
+    delete window.__platformHoldArmed
+    document.addEventListener('pointerdown', event => {
+      const target = event.target
+      if (event.pointerType !== 'touch' || !(target instanceof Element)) return
+      setTimeout(() => {
+        const armedBefore = Boolean(target.closest('.touch-edit-armed'))
+        target.dispatchEvent(new PointerEvent('contextmenu', {
+          bubbles: true, cancelable: true, pointerType: 'touch', pointerId: event.pointerId,
+          clientX: event.clientX, clientY: event.clientY,
+        }))
+        window.__platformHoldArmed = !armedBefore && Boolean(target.closest('.touch-edit-armed'))
+      }, 350)
+    }, {once: true, capture: true})
+  })
+}
+
+async function eventBodyGestures() {
+  const {context, page, input} = await fixture({width: 1280, height: 900})
+  try {
+    await page.emulateMedia({reducedMotion: 'reduce'})
+    for (const view of ['Calendar', 'Timeline']) {
+      const calendar = view === 'Calendar'
+      await showView(page, view)
+      await date(page)
+      const event = calendar ? page.locator('.calendar-event[data-record-id="event"]')
+        : page.locator('.timeline-event-chip[data-event-id="event"]:not([inert]):visible').first()
+      const pane = page.locator(calendar ? '.calendar-times-scroll' : '.timeline-scroll')
+      const axis = page.locator(calendar ? '.calendar-day-track' : '.timeline-days>div')
+      const position = async () => ({scroll: await scrollState(pane), day: await page.getByLabel('Choose calendar date').inputValue()})
+
+      let start = await visiblePoint(page, event)
+      const initialView = await position(), initialWrites = (await writes(page)).length
+      await input.swipe(start, calendar ? 0 : -95, calendar ? -80 : -40)
+      await wait(180); await frame(page)
+      assert.notDeepEqual(await position(), initialView, view + ' early swipe should pan')
+      assert.equal((await writes(page)).length, initialWrites)
+      await date(page)
+
+      for (const hold of ['platform','timer','cached']) {
+        const shortPlatformHold=hold==='platform'
+        if(hold==='cached'){
+          await page.evaluate(()=>window.__setEventAccess(true))
+          await event.and(page.locator('.can-move,.can-drag')).waitFor({state:'hidden'})
+        }
+        start = await visiblePoint(page, event)
+        const hit = await event.evaluate((element, p) => element.contains(document.elementFromPoint(p.x, p.y)), start)
+        assert.equal(hit, true, view + ' drag starts on the event body')
+        const beforeView = await position(), before = await record(page, 'event'), beforeWrites = (await writes(page)).length
+        const dx = calendar ? 0 : await axis.first().evaluate(el => el.getBoundingClientRect().width)
+        const dy = calendar ? await hourHeight(page) / 2 : 0
+        if (shortPlatformHold) await installShortPlatformHold(page)
+        await input.down(1, start)
+        if(hold==='cached'){
+          // Source access is restored for the same dates and native version
+          // after the finger lands and before the long-press decision.
+          await page.evaluate(()=>window.__setEventAccess(false))
+          await event.and(page.locator('.can-move,.can-drag')).waitFor({state:'visible'})
+        }
+        if (shortPlatformHold) {
+          await page.waitForFunction(() => typeof window.__platformHoldArmed === 'boolean')
+          assert.equal(await page.evaluate(() => window.__platformHoldArmed), true, view + ' arms synchronously on the platform hold')
+        } else {
+          await wait(580)
+          assert.equal(await event.evaluate(el=>el.classList.contains('touch-edit-armed')), true)
+        }
+        await input.move([[1, {x: start.x + dx, y: start.y + dy}]])
+        assert.deepEqual(await position(), beforeView, view + ' viewport moved during edit')
+        await input.up(1)
+        await page.waitForFunction(n => window.__writes.length >= n, beforeWrites + 1)
+        const after = await record(page, 'event'), expected = calendar ? 1800000 : 86400000
+        assert.equal(Date.parse(after.start) - Date.parse(before.start), expected)
+        assert.equal(Date.parse(after.end) - Date.parse(before.end), expected)
+        assert.equal((await writes(page)).length, beforeWrites + 1)
+        assert.deepEqual(await position(), beforeView, view + ' viewport moved after drop')
+      }
+      checks.push(view + ' event body: quick swipe pans; system, timer and restored-access holds each move once with a stationary viewport')
+    }
+  } finally { await context.close() }
+}
+async function fullGestures() {
   for (const viewport of [{width: 1280, height: 900}, {width: 430, height: 932}]) {
     const {context, page, input} = await fixture(viewport), label = `${viewport.width}px`
     try {
@@ -119,9 +217,9 @@ try {
       assert.equal(await page.locator('.inspector,.modal').count(), 0)
       checks.push(`${label}: real one-finger diagonal Overview pan keeps dates aligned and does not edit/open`)
 
-      await page.getByLabel('Timeline range').selectOption('14'); await date(page); await timeline.evaluate(element => { element.scrollTop = 0 }); await frame(page)
+      await setRange(page, 14); await date(page); await timeline.evaluate(element => { element.scrollTop = 0 }); await frame(page)
       const focal = await point(timeline, .78, .65)
-      const timelineDateAt = () => page.locator('.timeline-days>div').first().evaluate((element, x) => { const b = element.getBoundingClientRect(); return Date.parse(document.querySelector('.timeline-view').dataset.renderAnchor) / 86400000 + (x - b.left) / b.width }, focal.x)
+      const timelineDateAt = () => page.locator('.timeline-days>div').first().evaluate((element, x) => { const b = element.getBoundingClientRect(); return Date.parse(element.dataset.date) / 86400000 + (x - b.left) / b.width }, focal.x)
       const beforeDay = await timelineDateAt(), beforeHours = await hourHeight(page)
       await input.pinch(focal, 30, viewport.width < 600 ? 58 : 85)
       assert.ok(Number(await page.getByLabel('Timeline range').inputValue()) < 14, `${label}: upper pinch changes the shared day range`)
@@ -138,7 +236,7 @@ try {
       await aligned(page); assert.equal((await writes(page)).length, 0)
       checks.push(`${label}: lower Overview pinch changes only hour scale and preserves the shared date axis`)
 
-      await page.getByRole('tab', {name: 'Calendar', exact: true}).click(); await date(page)
+      await showView(page, 'Calendar'); await date(page)
       await page.emulateMedia({reducedMotion:'reduce'})
       const canvasDateAt=()=>hours.evaluate(view=>{const first=view.querySelector('.calendar-day-track'),box=first.getBoundingClientRect();return Date.parse(first.dataset.day)/86400000+(view.getBoundingClientRect().left+53-box.left)/box.width})
       const canvasStart=await canvasDateAt(),widthForPan=await page.locator('.calendar-day-track').first().evaluate(element=>element.getBoundingClientRect().width)
@@ -175,7 +273,12 @@ try {
       checks.push(`${label}: Calendar supports diagonal pan and focal hour-height pinch without writes`)
 
       await input.tap(await point(hours, .9, .8))
-      assert.equal(await page.locator('.modal').count(), 0, 'Touch creation respects the Android host capability gate')
+      const draft = page.getByRole('dialog', {name:'New item', exact:true})
+      if (await draft.isVisible()) {
+        assert.equal(await draft.getByRole('button', {name:'Create event',exact:true}).isDisabled(), true)
+        await draft.getByRole('button',{name:'Cancel',exact:true}).click()
+      }
+      assert.equal((await writes(page)).length, 0, 'Blank-grid taps preserve the host write gate')
 
       await page.locator('.calendar-scale-control').click(); await date(page)
       const event = page.locator('.calendar-event[data-record-id="event"]'), readOnly = page.locator('.calendar-event[data-record-id="readonly-event"]')
@@ -195,7 +298,7 @@ try {
       p = await visiblePoint(page, event)
       await input.down(1, p); await wait(570)
       assert.equal(await page.locator('.touch-edit-armed').count(), 1, 'A deliberate hold has visible edit feedback')
-      await input.move([[1, {x: p.x, y: p.y + 48}]]); await input.up(1)
+      await input.move([[1, {x: p.x, y: p.y + await hourHeight(page)}]]); await input.up(1)
       await page.waitForFunction(() => window.__writes.length === 1)
       assert.equal(+new Date((await record(page, 'event')).start) - +new Date(original.start), 3600000)
       assert.equal(+new Date((await record(page, 'event')).end) - +new Date((await record(page, 'event')).start), 3600000)
@@ -220,7 +323,7 @@ try {
       checks.push(`${label}: real touchcancel, second-finger interruption and third-finger suppression discard previews; subsequent tap still opens`)
       await page.screenshot({path: path.join(output, `calendar-${viewport.width}.png`)})
 
-      await page.getByRole('tab', {name: 'Timeline', exact: true}).click(); await page.getByLabel('Timeline range').selectOption('7'); await date(page)
+      await showView(page, 'Timeline'); await setRange(page, 7); await date(page)
       const bar = page.locator('.timeline-chart-row[data-record-id="task-0"] .timeline-bar')
       p = await visiblePoint(page, bar); const taskBefore = await record(page, 'task-0')
       const dayWidth = await page.locator('.timeline-days>div').first().evaluate(element => element.getBoundingClientRect().width)
@@ -246,11 +349,10 @@ try {
     finally { await context.close() }
   }
 
-  // Android's production host deliberately gates general creation. This
-  // additional mount tests the shared permitted flow without changing that gate.
+  // A second host fixture exposes a writable calendar destination.
   const {context, page, input} = await fixture({width: 1000, height: 900}, true)
   try {
-    await page.getByRole('tab', {name: 'Calendar', exact: true}).click(); await date(page)
+    await showView(page, 'Calendar'); await date(page)
     const hours = page.locator('.calendar-times-scroll')
     await hours.evaluate(element => { element.scrollTop = 8 * 48 }); await frame(page)
     const p = await page.locator('.calendar-day-track[data-day="2026-11-18"]').evaluate(element => { const b = element.getBoundingClientRect(); return {x: b.left + b.width / 2, y: b.top + 9 * 48} })
@@ -261,6 +363,13 @@ try {
     assert.equal((await writes(page)).length, 0)
     checks.push('Permitted shared Calendar blank-grid tap opens contextual creation with selected date/time; no write before confirmation')
   } finally { await context.close() }
+}
+let baseUrl = process.env.ANDROID_PREVIEW_URL
+try {
+  if (!baseUrl) { server = await createServer({root, configFile: false, plugins: [vue()], resolve: {dedupe: ['vue']}, server: {host: '127.0.0.1', port: 0, strictPort: false, hmr: false, fs: {allow: [path.resolve(root, '..')]}}}); await server.listen(); baseUrl = server.resolvedUrls.local[0] }
+  browser = await chromium.launch({headless: true, channel: 'msedge'})
+  await eventBodyGestures()
+  if (!process.argv.includes('--event-hold')) await fullGestures()
   assert.deepEqual(errors, [])
   await writeFile(path.join(output, 'results.json'), JSON.stringify({checks, rendererErrors: errors}, null, 2))
   console.log(JSON.stringify({passed: checks.length, checks, rendererErrors: errors}, null, 2))

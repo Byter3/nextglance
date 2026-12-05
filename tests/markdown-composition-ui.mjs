@@ -22,11 +22,11 @@ const fixture={name:'markdown-composition-fixture',
     createApp({setup:()=>()=>h('main',[
       expanded.value
         ?h(NoteEditorDialog,{kind:expanded.value,modelValue:{id:'fixture',title:'Fictional editor',content:draft.value,category:''},error:'Fixture error',canReview:true})
-        :h(MarkdownEditor,{label:'Description',modelValue:draft.value,pinToolbar:true,'onUpdate:modelValue':value=>{draft.value=value;window.fixtureUpdates.push(value)}}),
+        :h(MarkdownEditor,{label:'Description',allowHighlight:true,modelValue:draft.value,pinToolbar:true,'onUpdate:modelValue':value=>{draft.value=value;window.fixtureUpdates.push(value)}}),
       h('button','Outside editor'),
     ])}).mount('#fixture')`:undefined,
 }
-const server=await createServer({configFile:path.join(root,'win/vite.config.ts'),plugins:[fixture],server:{host:'127.0.0.1',port:0,hmr:false},logLevel:'error',optimizeDeps:{noDiscovery:true}})
+const server=await createServer({configFile:path.join(root,'win/vite.config.ts'),plugins:[fixture],server:{host:'127.0.0.1',port:5183,strictPort:false,hmr:false},logLevel:'error',optimizeDeps:{noDiscovery:true}})
 await server.listen()
 const origin=`http://127.0.0.1:${server.httpServer.address().port}`
 let browser,resumeEditorLoad
@@ -64,35 +64,45 @@ try{
   assert.equal((await updates()).length,1,'formatted editor does not serialize intermediate DOM composition')
   await commit(' béka');await page.waitForFunction(()=>window.fixtureUpdates.length===2)
   assert.equal((await updates())[1],'Starting text árvíz béka')
-  await page.getByRole('tab',{name:'Markdown',exact:true}).click()
+  assert.equal(await page.getByRole('tablist').count(),0)
+  await formatted.focus()
+  await page.keyboard.press('Control+a')
+  await page.getByRole('button',{name:'Text highlighter'}).click()
+  await page.getByRole('button',{name:'Highlight pink',exact:true}).click()
+  const marked='<mark data-color="pink">Starting text árvíz béka</mark>'
+  await page.waitForFunction(value=>window.fixtureUpdates.at(-1)===value,marked)
+  await page.evaluate(value=>window.fixtureSetDraft(value),marked+' and **bold**')
+  await formatted.locator('mark[data-color="pink"]').waitFor()
+  assert.equal(await formatted.locator('strong').innerText(),'bold')
+  await formatted.focus()
+  await page.keyboard.press('Control+a')
+  await page.getByRole('button',{name:'Text highlighter'}).click()
+  await page.getByRole('button',{name:'Remove highlight'}).click()
+  assert.equal(await formatted.locator('mark').count(),0)
+  const unsupported='---\ntitle: Brief\n---\n\nKeep original'
+  await page.evaluate(value=>window.fixtureSetDraft(value),unsupported)
   const markdown=page.getByRole('textbox',{name:'Description',exact:true})
-  await markdown.waitFor();assert.equal(await markdown.getAttribute('autocapitalize'),'off')
+  await markdown.waitFor();assert.equal(await markdown.inputValue(),unsupported)
+  const count=(await updates()).length
   await endOf(markdown)
   await composing(' c');await composing(' cs')
-  assert.equal((await updates()).length,2,'source editor does not publish intermediate composition')
-  await commit(' Csiga');await page.waitForFunction(()=>window.fixtureUpdates.length===3)
-  assert.equal((await updates())[2],'Starting text árvíz béka Csiga')
-
+  assert.equal((await updates()).length,count,'literal fallback preserves unfinished composition')
+  await commit(' recorded')
+  await page.waitForFunction(value=>window.fixtureUpdates.length===value,count+1)
+  assert.equal((await updates()).at(-1),unsupported+' recorded')
+  await page.getByRole('button',{name:'Outside editor'}).focus()
   const longDraft=Array.from({length:80},(_,index)=>`Line ${index+1}`).join('\n\n')
   await page.evaluate(value=>window.fixtureSetDraft(value),longDraft)
   async function verifyPinnedFormatting(){
     const toolbar=page.getByRole('toolbar',{name:'Markdown formatting'})
-    const modes=page.getByRole('tablist',{name:'Description mode'})
-    await page.getByRole('tab',{name:'Formatted',exact:true}).click()
     await page.getByRole('textbox',{name:'Description formatted text'}).waitFor()
     assert.equal((await formatted.textContent()).includes('Line 80'),true)
     const top=(await toolbar.boundingBox()).y
-    const modeTop=(await modes.boundingBox()).y
     const content=page.locator('.markdown-editor-body')
     assert.ok(await content.evaluate(element=>{element.scrollTop=element.scrollHeight;return element.scrollTop}),'the document scrolls within the editing panel')
     assert.equal((await toolbar.boundingBox()).y,top,'formatting stays above scrolling content')
-    assert.equal((await modes.boundingBox()).y,modeTop,'editor modes stay above scrolling content')
     assert.equal(await toolbar.getByRole('button',{name:'Heading',exact:true}).isEnabled(),true)
     assert.equal(await toolbar.getByRole('button',{name:'Task list',exact:true}).isEnabled(),true)
-    await page.getByRole('tab',{name:'Markdown',exact:true}).click()
-    const sourceTop=(await toolbar.boundingBox()).y
-    assert.ok(await markdown.evaluate(element=>{element.scrollTop=element.scrollHeight;return element.scrollTop}),'the Markdown field also scrolls independently')
-    assert.equal((await toolbar.boundingBox()).y,sourceTop,'the toolbar stays in reach while editing Markdown source')
   }
   await verifyPinnedFormatting()
   await page.evaluate(()=>window.fixtureExpand('card'))

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {selectNotes} from '../packages/core/src/notes-view.mjs'
+import {noteFolderPaths,noteAttachments,noteColor,withNoteColor,selectNotes} from '../packages/core/src/notes-view.mjs'
 import {applyViewPreferences,viewPreferencesFromLocal} from '../packages/core/src/view-preferences.mjs'
 import {saveScopePreferences} from '../packages/core/src/scope-preferences.mjs'
 import {workspaceForLegacyPages} from '../packages/core/src/workspace-merge.mjs'
@@ -13,6 +13,18 @@ test('native favorites, Files membership and nested folders have independent fil
   assert.deepEqual(selectNotes([a,b],{folder:'Production/Reviews',favorite:true}),[a])
   assert.deepEqual(selectNotes([a,b],{tagId:'4'}),[b])
   assert.deepEqual(selectNotes([a,b],{tagId:'4',members:new Set(['a'])}),[a])
+})
+test('folder ancestry, explicit note colors and readable attachment identities survive search',()=>{
+  assert.deepEqual(noteFolderPaths(['Briefs/Web','Briefs/Print','Briefs','Briefs 2','','Briefs/Web']),['Briefs','Briefs/Print','Briefs/Web','Briefs 2'])
+  const note={id:'n',kind:'note'},card={id:'c',kind:'card',title:'Review'},task={id:'t',kind:'task'},event={id:'e',kind:'event'}
+  assert.equal(noteColor(note,{properties:{n:{noteColor:'#01ac98'}}}),'#01ac98')
+  assert.equal(noteColor(note,{properties:{n:{noteColor:'url(example)'}}}),undefined)
+  const existing={n:{other:'keep'}}, colored=withNoteColor(existing,note,'#ABC')
+  assert.deepEqual(colored,{n:{other:'keep',noteColor:'#aabbcc'}})
+  assert.deepEqual(withNoteColor(colored,note,''),existing)
+  assert.equal(withNoteColor(colored,note,'transparent'),colored)
+  const edges=[['c','n','reference'],['n','c','related'],['e','n','reference'],['t','n','reference'],['missing','n','reference'],['n','t','depends_on']].map(([fromId,toId,type])=>({fromId,toId,type}))
+  assert.deepEqual(noteAttachments([note,card,task,event],edges).get(note.id),[card,event,task])
 })
 test('an older client can round-trip cloud preferences while Notes stays selected locally',()=>{
   let local=saveScopePreferences(undefined,'all',{view:'list',query:'deadline'})

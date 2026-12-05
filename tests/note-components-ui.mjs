@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** Note picker, native Files tags, and expanded editor contracts on isolated data. */
 import assert from 'node:assert/strict'
 import {chromium} from 'playwright'
@@ -111,8 +112,7 @@ try{
   await page.evaluate(()=>window.noteHarness.scene='editor')
   await page.getByLabel('Note title',{exact:true}).fill('Updated brief')
   assert.equal(await page.getByLabel('Note category',{exact:true}).count(),0)
-  await page.getByRole('tab',{name:'Markdown',exact:true}).click()
-  await page.getByLabel('Note content',{exact:true}).fill('# Updated\n\n- [ ] Review')
+  await markdownField(page).fill('# Updated\n\n- [ ] Review')
   await page.getByRole('button',{name:'Back to side panel',exact:true}).click()
   assert.equal(await page.evaluate(()=>window.noteHarness.collapsed),true)
   assert.deepEqual(await page.evaluate(()=>window.noteHarness.draft),{id:'one',title:'Updated brief',content:'# Updated\n\n- [ ] Review',category:'Research',etag:'v1'})

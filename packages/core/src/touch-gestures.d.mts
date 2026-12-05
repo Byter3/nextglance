@@ -1,7 +1,7 @@
 export interface TouchPoint {id:number;x:number;y:number}
 export interface TouchPinchAxes {xScale:number;yScale:number;xActive:boolean;yActive:boolean}
 export interface TouchGestureState {mode:'idle'|'pending'|'pan'|'pinch'|'armed-edit'|'suppressed';points:TouchPoint[];origin?:TouchPoint;last?:TouchPoint;startedAt?:number;pinch?:{center:{x:number;y:number};distance:number;separation?:{x:number;y:number};axes?:TouchPinchAxes}}
-export type TouchGestureEvent={type:'down'|'move'|'up';id:number;x:number;y:number;now:number}|{type:'hold';now:number;eligible:boolean}|{type:'cancel'}
+export type TouchGestureEvent={type:'down'|'move'|'up';id:number;x:number;y:number;now:number;eligible?:boolean}|{type:'hold';now:number;eligible:boolean;platformConfirmed?:boolean}|{type:'cancel'}
 export type TouchEffect={type:'pan';dx:number;dy:number}|{type:'pinchStart';center:{x:number;y:number}}|{type:'pinch';scale:number;center:{x:number;y:number};axes?:TouchPinchAxes}|{type:'editMove'|'editEnd'|'tap';point:TouchPoint}|{type:'arm'|'panEnd'|'cancelEdit'|'suppressClick'}
 export const TOUCH_SLOP:number
 export const TOUCH_HOLD_MS:number

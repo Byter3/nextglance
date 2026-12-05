@@ -13,12 +13,15 @@ import EventReminders from './EventReminders.vue'
 import EventAttendees from './EventAttendees.vue'
 import NoteTagsEditor from './NoteTagsEditor.vue'
 import MarkdownEditor from './MarkdownEditor.vue'
+import {markdownNoteTitle} from '@nextspace/core/markdown.mjs'
 import CreationTagsField from './CreationTagsField.vue'
 import {validateEventInvitees} from '@nextspace/core/event-scheduling.mjs'
 
 const props=withDefaults(defineProps<{
   collections:Collection[]
   initialType?:CreateItemKind
+  initialDependency?:CreationDependency
+  initialTags?:string[]
   initialRange?:CreateItemRange
   initialFolder?:string
   quickNote?:boolean
@@ -46,7 +49,7 @@ const type=ref<CreateItemKind>(props.availableTypes.includes(props.initialType)?
 const title=ref(''),content=ref(''),validation=ref(''),assignToMe=ref(true)
 const folderInput=ref(props.initialFolder)
 const pickedFileTags=ref<RecordTag[]>([]),availableFileTags=ref<FileTag[]>([]),fileTagEditor=ref<InstanceType<typeof NoteTagsEditor>>()
-const tags=ref({task:[] as string[],event:[] as string[]})
+const tags=ref({task:[...(props.initialTags||[])],event:[] as string[]})
 const eventDetails=ref(newEventDetails()),attendees=ref<EventParticipantInput[]>([]),attendeePending=ref(false)
 const eventCalendar=computed(()=>props.collections.find(c=>c.id===destinations.value.event&&c.source==='calendar'))
 const destinationFor=(kind:CreateItemKind)=>props.destinations[kind]??''
@@ -61,7 +64,7 @@ const folderName=(collection:Collection)=>typeof collection.remote?.category==='
 const folder=computed({get:()=>folderInput.value??(collections.value.find(c=>c.id===collectionId.value)?folderName(collections.value.find(c=>c.id===collectionId.value)!):''),set:(value:string)=>{folderInput.value=value;collectionId.value=collections.value.find(c=>folderName(c)===value)?.id||''}})
 watch(type,async(kind,_,cleanup)=>{let current=true;cleanup(()=>{current=false});if(kind==='note'&&props.listNoteTags)try{const result=await props.listNoteTags();if(current)availableFileTags.value=result}catch{/* New tag names can still be entered. */}},{immediate:true})
 if(type.value==='note'&&props.initialFolder!==undefined&&!props.restrictFolder)folder.value=props.initialFolder
-const captureTitle=computed(()=>title.value.trim()||(type.value==='note'?content.value.trim().split(/\r?\n/,1)[0]?.slice(0,200)||'':''))
+const captureTitle=computed(()=>title.value.trim()||(type.value==='note'?markdownNoteTitle(content.value):''))
 const board=computed(()=>props.collections.find(c=>c.id===destinations.value.card&&c.source==='deck'))
 const stackId=ref(board.value?.stacks?.some(stack=>stack.id===props.initialStackId)?props.initialStackId!:board.value?.stacks?.[0]?.id||'')
 const chosenStack=ref('')
@@ -76,7 +79,7 @@ watch(()=>props.destinations, defaults=>{
 })
 const isWork=computed(()=>type.value==='task'||type.value==='card')
 const RelationPicker=defineAsyncComponent(()=>import('./RelationPicker.vue'))
-const dependencies=ref<{task:CreationDependency[];card:CreationDependency[]}>({task:[],card:[]})
+const dependencies=ref<{task:CreationDependency[];card:CreationDependency[]}>({task:props.initialDependency?[{...props.initialDependency}]:[],card:props.initialDependency?[{...props.initialDependency}]:[]})
 const pickerOpen=ref(false),pickerDirty=ref(false),addDependencyButton=ref<HTMLButtonElement>()
 const links=computed(()=>type.value==='task'||type.value==='card'?dependencies.value[type.value]:[])
 const draftRecord=computed<WorkspaceRecord>(()=>({id:'$creation-draft',title:title.value.trim()||labels[type.value],kind:type.value,source:sourceFor[type.value],collectionId:collectionId.value}))
@@ -135,7 +138,7 @@ async function submit(){
       <fieldset :disabled="busy">
         <label v-if="!quickNote">Item type<select v-model="type" aria-label="Item type"><option v-for="kind in availableTypes" :key="kind" :value="kind">{{labels[kind]}}</option></select></label>
         <label v-if="!quickNote">Title<input id="capture-title" v-model="title" :required="type!=='note'" :maxlength="type==='card'?255:500" placeholder="What needs your attention?"/></label>
-        <label v-if="quickNote">Note<textarea v-model="content" autofocus required rows="6" maxlength="100000" placeholder="Write a note…"></textarea></label>
+        <MarkdownEditor v-if="quickNote" v-model="content" label="Note" allow-highlight autofocus :max-length="100000" placeholder="Write a note…" :disabled="busy" @link="emit('link',$event)"/>
         <template v-if="type==='note'&&!restrictFolder"><label>Folder<input v-model="folder" list="note-capture-folders" placeholder="Notes root" aria-label="Folder"/></label><datalist id="note-capture-folders"><option v-for="entry in collections" :key="entry.id" :value="folderName(entry)"/></datalist></template>
         <label v-else>{{destinationLabels[type]}}<select v-model="collectionId" :aria-label="destinationLabels[type]" :required="type!=='note'"><option value="" :disabled="type!=='note'">{{type==='note'?'Default folder':'Choose a destination'}}</option><option v-for="collection in collections" :key="collection.id" :value="collection.id">{{collection.title}}</option></select></label>
         <NoteTagsEditor v-if="type==='note'" ref="fileTagEditor" :tags="pickedFileTags" :options="availableFileTags" :save-changes="async tags=>{pickedFileTags=tags;return true}"/>
@@ -155,7 +158,7 @@ async function submit(){
           <p v-if="type==='task'&&dates.allDay&&!dates.start&&dates.end" class="field-hint">A one-day task uses a deadline. Add a start for a longer range.</p>
         </template>
         <section v-show="type==='event'" class="creation-event-details"><label>Location<input v-model="eventDetails.location" maxlength="2000"/></label><EventCalendarOptions v-model:busy="eventDetails.busy" v-model:repeat="eventDetails.repeat" :disable-repeat="attendeePending||attendees.length>0" :all-day="dates.allDay"/><EventReminders v-model="eventDetails.reminders" :disabled="busy"/><EventAttendees v-model="attendees" @pending="attendeePending=$event" :disabled="busy||eventDetails.repeat!=='none'||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="eventDetails.repeat!=='none'?'Add attendees to a recurring event in Nextcloud Calendar.':eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/></section>
-<label v-if="type==='event'">Description <small>optional</small><textarea v-model="content" autocapitalize="off" rows="3" maxlength="500000" placeholder="Add context"></textarea></label><MarkdownEditor v-else-if="!quickNote" v-model="content" :label="type==='note'?'Note':'Description'" :disabled="busy" :rows="6" @link="emit('link',$event)"/>
+<MarkdownEditor v-if="!quickNote" :allow-highlight="type==='note'" :max-length="type==='event'?500000:undefined" v-model="content" :label="type==='note'?'Note':'Description'" :disabled="busy" :rows="6" @link="emit('link',$event)"/>
         <section v-if="isWork&&dependencyRecords" class="creation-dependencies" aria-label="Dependencies">
           <header><strong>Dependencies</strong><button ref="addDependencyButton" type="button" class="text-button" @click="pickerOpen=true"><Plus :size="15"/>Add</button></header>
           <ul v-if="links.length"><li v-for="(link,index) in links" :key="link.targetId+link.direction"><span><small>{{link.direction==='incoming'?'Waits for':'Needed by'}}</small>{{dependencyTitles.get(link.targetId)||'Unavailable item'}}</span><button type="button" class="icon-button" :aria-label="'Remove dependency on '+(dependencyTitles.get(link.targetId)||'item')" @click="links.splice(index,1)"><X :size="16"/></button></li></ul>

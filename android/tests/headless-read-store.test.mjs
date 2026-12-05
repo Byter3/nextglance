@@ -46,6 +46,13 @@ test('unattended Notes refresh reads excerpts solely for visible verified tag me
   const unchanged=await prepareHeadlessReadStore({...fixture,planNoteDetails:true})
   assert.deepEqual(unchanged.noteDetailIds,[])
 })
+test('headless selects the older planner generation only after its newest candidate fails validation',async()=>{
+  const fixture=input()
+  fixture.files[slot(metadataKey(account))]=envelope({invalid:true})
+  const rejected=await prepareHeadlessReadStore({...fixture,metadataFallbackAvailable:true})
+  assert.deepEqual(rejected,{complete:false,code:'METADATA_SLOT_REJECTED',writes:[]})
+  await assert.rejects(prepareHeadlessReadStore(fixture),{code:'CACHE_UNREADABLE'})
+})
 test('unchanged complete headless source data keeps the current archive and launch slots',async()=>{
   const fixture=input(),first=await prepareHeadlessReadStore(fixture)
   for(const write of first.writes)fixture.files[write.path]=write.text

@@ -265,14 +265,23 @@ final class NativeResourceCache {
     }
     private int revisionChecks;
     int revisionChecks(){return revisionChecks;}
-    private String resourceRevision(File value){revisionChecks++;return value.isFile()?value.lastModified()+":"+value.length():"missing";}
+    private String resourceRevision(File value)throws java.io.IOException{
+        revisionChecks++;
+        if(android.os.Build.VERSION.SDK_INT < 26)return value.isFile()?value.lastModified()+":"+value.length():"missing";
+        try {
+            var file=java.nio.file.Files.readAttributes(value.toPath(), java.nio.file.attribute.BasicFileAttributes.class);
+            return file.isRegularFile()?file.lastModifiedTime().toMillis()+":"+file.size():"missing";
+        }catch(java.nio.file.NoSuchFileException absent){return "missing";}
+    }
+    private static final java.util.regex.Pattern FILE_REVISION=java.util.regex.Pattern.compile("[0-9]+:[0-9]+");
     private InventoryProof readInventory(File source)throws Exception{
         if(!source.isFile()||source.length()>INVENTORY_BYTES)throw new IllegalArgumentException();
         InventoryProof value;try(InputStreamReader reader=new InputStreamReader(new FileInputStream(source),StandardCharsets.UTF_8)){value=gson.fromJson(reader,InventoryProof.class);}
         if(value==null||value.version()!=1||!value.complete()||value.properties()==null||!value.properties().matches("[a-f0-9]{64}")||!Set.of("sync-token","ctag").contains(value.tokenKind())||value.token()==null||value.token().isBlank()||value.token().length()>4096||value.resources()==null||value.resources().size()>10000||!source.equals(inventoryFile(value.collection())))throw new IllegalArgumentException();
+        String collectionPath=new java.net.URI(value.collection()).getRawPath(); // inventoryFile validated the collection above
         Set<String> seen=new java.util.HashSet<>();for(var resource:value.resources()){
-            NativeSyncPolicy.locator(base,new NativeSyncPolicy.Locator("dav",value.collection(),resource.href()));
-            if(!seen.add(resource.href())||!NativeSyncPolicy.strongEtag(resource.etag())||resource.revision()==null||!resource.revision().matches("[0-9]+:[0-9]+"))throw new IllegalArgumentException();
+            NativeSyncPolicy.checkDavMember(collectionPath,NativeRequestPolicy.checkedTarget(base,resource.href()));
+            if(!seen.add(resource.href())||!NativeSyncPolicy.strongEtag(resource.etag())||resource.revision()==null||!FILE_REVISION.matcher(resource.revision()).matches())throw new IllegalArgumentException();
         }
         return value;
     }
@@ -289,8 +298,16 @@ final class NativeResourceCache {
     InventoryProof verifiedInventory(String collection)throws Exception{
         return locked(()->{
             guard.check();File source=inventoryFile(collection);if(!source.exists())return null;
-            try{InventoryProof value=readInventory(source);if(exactResources(value))return value;}
-            catch(Exception invalid){if(invalid instanceof NativeLoginFlow.Failure known&&"CANCELLED".equals(known.code))throw invalid;}
+              InventoryProof value;
+              try { value=readInventory(source); }
+              catch (RuntimeException | java.net.URISyntaxException invalid) {delete(source);return null;}
+              catch (NativeLoginFlow.Failure invalid) {
+                  if(!Set.of("SECURITY","VALIDATION","FORMAT").contains(invalid.code))throw invalid;
+                  delete(source);return null;
+              }
+              // A deadline or interruption during file checks says nothing about the
+              // proof's validity. Leave it available for the next scheduled attempt.
+              if(exactResources(value))return value;
             delete(source);return null;
         });
     }

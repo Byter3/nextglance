@@ -1,13 +1,13 @@
 # NextGlance for Android
 
-The Android client shares its planner interface, portable core and Nextcloud protocol with Windows and the Nextcloud web client. The signed 0.6.60 debug APK is a local package. GitHub hosts the 0.6.56 APK. [Package checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+The Android client shares its planner interface, portable core and Nextcloud protocol with Windows and the Nextcloud web client. The signed 0.6.61 debug APK is a local package. GitHub hosts the 0.6.56 APK. [Package checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
-The Android client is **0.6.60 / versionCode 62**. Opening or returning to NextGlance shows the saved view while enabled sources and planner files check for changes. On the tested phone, the saved Calendar first appeared in 4.17 and 5.46 seconds after a cold launch. The cloud indicator shows a check in progress or a wait for Wi-Fi. Sources set to **Manual only** wait for **Refresh sources**. [Phone measurements](../docs/NOTES-AND-PERFORMANCE-PLAN.md)
+The Android client is **0.6.61 / versionCode 63**. Opening or returning to NextGlance shows the saved view while enabled sources and planner files check for changes. On the tested phone, the saved Calendar first appeared in 4.17 and 5.46 seconds after a cold launch. The cloud indicator shows a check in progress or a wait for Wi-Fi. Sources set to **Manual only** wait for **Refresh sources**. [Phone measurements](../docs/NOTES-AND-PERFORMANCE-PLAN.md)
 
 The Notes page opens after List in each Space. Choose **Notes** in widget settings for a collection or a pinned note. Scheduled Notes checks run while a Notes widget exists, at the shortest enabled Calendar or Deck interval and with the same Wi-Fi setting. Setting both families to manual disables the Notes job. The launcher can open a note or start a capture in NextGlance. A confirmed note creation keeps its native file ID while outstanding Files tags retry.
 
 
-Open an item to see icons beside its Details, Schedule, Links and Attachments tabs where available. Deck cards also have a **Comments** tab, including on read-only boards. Swipe the tab row sideways on a narrow screen. **Links** shows prerequisites, follow-ups and explicit subtasks. The cloud button shows how many native edits are waiting to upload.
+Open an item to see icons beside its Details, Schedule, Dependencies and Attachments tabs where available. Deck cards also have a **Comments** tab, including on read-only boards. Swipe the tab row sideways on a narrow screen. **Dependencies** lets you create a prerequisite, a dependent item or an explicit Deck subtask. Notes widgets show formatted excerpts, the note colour and readable attachments. The cloud button shows how many native edits are waiting to upload.
 
 An indexed saved view loads the visible Calendar period independently of full source restoration. More dates can be read on demand. An ordinary task can appear after the device saves its upload request while Calendar keeps loading. The default periodic check interval for Calendar, Tasks and Deck is six hours. See [Releases](../docs/RELEASES.md) for packages, signing and remaining device checks.
 

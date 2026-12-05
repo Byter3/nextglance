@@ -1,5 +1,5 @@
 import {onBeforeUnmount,onMounted,ref,watchEffect,type Ref} from 'vue'
-import {reduceTouchGesture,touchGestureState,TOUCH_HOLD_MS,type TouchGestureEvent,type TouchPinchAxes} from '@nextspace/core/touch-gestures.mjs'
+import {reduceTouchGesture,touchGestureState,TOUCH_HOLD_MS,TOUCH_SLOP,type TouchGestureEvent,type TouchPinchAxes} from '@nextspace/core/touch-gestures.mjs'
 import {touchCoastStep} from '@nextspace/core/date-canvas.mjs'
 
 type Point={x:number;y:number}
@@ -52,7 +52,15 @@ export function usePlannerTouch(root:Ref<HTMLElement|undefined>,options:Options)
     if(state.mode==='pan'||state.mode==='pinch')for(const point of state.points){try{root.value?.setPointerCapture(point.id);captured.add(point.id)}catch{}}
     if(state.mode==='idle'){clearHold();release();candidate=undefined;tap=undefined;initialEvent=undefined;if(activeOwner===owner)activeOwner=null}
   }
-  function cancel(){clearHold();stopCoast();if(frame!==undefined)cancelAnimationFrame(frame);frame=undefined;pendingX=0;pendingY=0;pendingPinch=undefined;markArmed(false);candidate?.cancel();options.cancel?.();state=touchGestureState();mode.value='idle';release();candidate=undefined;tap=undefined;initialEvent=undefined;suppressUntil=Date.now()+700;if(activeOwner===owner)activeOwner=null}
+  function cancel(){
+    // Suppress the click from a cancelled finger gesture. Navigating to a
+    // different Space also resets the surface while a mouse can already use it.
+    if(activeOwner===owner&&state.mode!=='idle')suppressUntil=Date.now()+700
+    clearHold();stopCoast();if(frame!==undefined)cancelAnimationFrame(frame);frame=undefined
+    pendingX=0;pendingY=0;pendingPinch=undefined;markArmed(false);candidate?.cancel();options.cancel?.()
+    state=touchGestureState();mode.value='idle';release();candidate=undefined;tap=undefined;initialEvent=undefined
+    if(activeOwner===owner)activeOwner=null
+  }
   function down(event:PointerEvent){
     if(event.pointerType!=='touch'||!(event.target instanceof Element)||!root.value)return
     stopCoast()
@@ -71,8 +79,28 @@ export function usePlannerTouch(root:Ref<HTMLElement|undefined>,options:Options)
     apply({type:'down',id:event.pointerId,x:event.clientX,y:event.clientY,now:Date.now()})
     hold=setTimeout(()=>apply({type:'hold',now:Date.now(),eligible:Boolean(candidate?.eligible())}),TOUCH_HOLD_MS)
   }
-  function move(event:PointerEvent){if(activeOwner===owner&&state.points.some(point=>point.id===event.pointerId))apply({type:'move',id:event.pointerId,x:event.clientX,y:event.clientY,now:Date.now()},event)}
-  function up(event:PointerEvent){if(activeOwner===owner&&state.points.some(point=>point.id===event.pointerId)){flush();apply({type:'up',id:event.pointerId,x:event.clientX,y:event.clientY,now:Date.now()},event)}}
+  function move(event:PointerEvent){
+    if(activeOwner!==owner||!state.points.some(point=>point.id===event.pointerId))return
+    // A busy WebView may deliver several samples together, before its hold timer fires.
+    // Classify the first real movement using its input time; render just the latest position.
+    const down=initialEvent
+    const started=state.startedAt??Date.now()
+    const first=down&&state.mode==='pending'?event.getCoalescedEvents?.().find(sample=>
+      Math.hypot(sample.clientX-down.clientX,sample.clientY-down.clientY)>TOUCH_SLOP):undefined
+    const elapsed=down?(first??event).timeStamp-down.timeStamp:0
+    if(first&&elapsed<TOUCH_HOLD_MS&&(first.clientX!==event.clientX||first.clientY!==event.clientY)){
+      apply({type:'move',id:event.pointerId,x:first.clientX,y:first.clientY,now:started+elapsed},event)
+    }
+    const eligible=state.mode==='pending'&&elapsed>=TOUCH_HOLD_MS&&Boolean(candidate?.eligible())
+    apply({type:'move',id:event.pointerId,x:event.clientX,y:event.clientY,now:started+elapsed,eligible},event)
+  }
+  function up(event:PointerEvent){
+    if(activeOwner!==owner||!state.points.some(point=>point.id===event.pointerId))return
+    flush()
+    const elapsed=initialEvent?event.timeStamp-initialEvent.timeStamp:0
+    const eligible=state.mode==='pending'&&elapsed>=TOUCH_HOLD_MS&&Boolean(candidate?.eligible())
+    apply({type:'up',id:event.pointerId,x:event.clientX,y:event.clientY,now:(state.startedAt??Date.now())+elapsed,eligible},event)
+  }
   function cancelled(event:PointerEvent){if(activeOwner===owner&&state.points.some(point=>point.id===event.pointerId))cancel()}
   function lost(event:PointerEvent){
     if(activeOwner!==owner||!state.points.some(point=>point.id===event.pointerId))return
@@ -82,7 +110,14 @@ export function usePlannerTouch(root:Ref<HTMLElement|undefined>,options:Options)
     cancelled(event)
   }
   function click(event:MouseEvent){if(event.detail&&Date.now()<suppressUntil&&root.value?.contains(event.target as Node)){event.preventDefault();event.stopImmediatePropagation()}}
-  function menu(event:Event){if(activeOwner===owner&&scope?.contains(event.target as Node))event.preventDefault()}
+  function menu(event:Event){
+    if(activeOwner!==owner||!scope?.contains(event.target as Node))return
+    event.preventDefault()
+    const source=(event as PointerEvent).pointerType
+    if(state.mode==='pending'&&(!source||source==='touch')&&candidate?.target.contains(event.target as Node)){
+      apply({type:'hold',now:Date.now(),eligible:candidate.eligible(),platformConfirmed:true})
+    }
+  }
   watchEffect(()=>{if(mode.value==='armed-edit'&&candidate&&!candidate.eligible())cancel()})
   onMounted(()=>{
     if(root.value){root.value.dataset.plannerTouchSurface='';surfaces.set(root.value,options)}

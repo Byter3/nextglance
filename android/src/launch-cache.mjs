@@ -12,16 +12,21 @@ export function launchRecord({remote, identity, description, content, body, ...r
 }
 
 /** Disposable public presentation only. Never restore authorization or write bases. */
-export function launchCheckpoint(state, accountKey) {
+export function launchCheckpoint(state, accountKey, {readOnly = false} = {}) {
   const {workspace, revision, records, collections, statuses, theme, deviceState, storage} = state
-  return omitUndefined({version: 1, accountKey, state: {
-    workspace, revision,
-    // First paint needs geometry, labels and relationships, not potentially large
-    // repeated note/checklist bodies or private native edit baselines.
-    records: records.map(launchRecord),
-    collections: collections.map(({remote, ...collection}) => collection), statuses,
-    ...(theme ? {theme} : {}), deviceState, storage,
-  }})
+  const saved = omitUndefined({workspace,revision,statuses,...(theme?{theme}:{}),deviceState,storage})
+  // Strip bodies and private locators before copying. The background reader
+  // always constructs a read-only launch view, including its collections.
+  saved.records=records.map(record=>{
+    const row=launchRecord(record)
+    if(readOnly)row.readonly=true
+    return row
+  })
+  saved.collections=collections.map(({remote, ...collection})=>{
+    if(readOnly)collection.readonly=true
+    return omitUndefined(collection)
+  })
+  return {version:1,accountKey,state:saved}
 }
 
 export function checkedLaunchCheckpoint(input, accountKey) {

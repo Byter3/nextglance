@@ -43,9 +43,11 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 5. Require each client agent to report changed paths, exact verification commands/results, artifacts and outstanding ambiguities. Independently inspect the results before claiming completion.
 6. Update parity only for evidence actually obtained. Tests using fixtures, native compilation, emulator checks and physical-device checks are different evidence levels.
 
-For the 0.6.60 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence.
+For the 0.6.61 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence.
 
 ## Current owner decisions
+
+- RELEASE-61 covers shared formatted editing, note organization and appearance, independent subtask and dependency creation, Windows floating editors and tablet background CalDAV. The owner requested all three 0.6.61/build63 packages after verification and a source push with detailed release and handoff notes. Preserve older packages and refresh the stable Windows portable.
 
 - RELEASE-60 packages the measured page performance improvements for Android, Windows and the installed Nextcloud app at 0.6.60/build62. Preserve the 0.6.59 packages for comparison and refresh the stable Windows portable. On 4 December 2026 the owner requested a GitHub source update with the changes since v0.6.56 and documentation for the next maintainer. The 0.6.60 packages are local.
 

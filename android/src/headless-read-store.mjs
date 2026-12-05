@@ -6,7 +6,7 @@ import {createSlotCache} from './cache.mjs'
 import {cacheByteLength} from './cache-byte-length.mjs'
 import {createMetadataStore} from './metadata.mjs'
 import {createSourceEdits} from './source-edits.mjs'
-import {checkedAccount, sourceCacheValidator, compactSourceCache, sameSourceArchive, publicSnapshot, validRecord} from './foundation.mjs'
+import {checkedAccount, sourceCacheValidator, compactSourceCache, sameSourceArchive, validRecord} from './foundation.mjs'
 import {launchCheckpoint,checkedLaunchCheckpoint} from './launch-cache.mjs'
 import {cacheKey, metadataKey, launchKey, sourceEditsKey, syncSettingsKey} from './account-cache-keys.mjs'
 import {calendarPreferences} from './calendar-history.mjs'
@@ -62,15 +62,20 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
   const metadata = createMetadataStore({cache,key:metadataKey(account),client:{},now:()=>input.now,makeId})
   let verifiedCompact
   const rejectedSource=Symbol('rejected source')
+  const rejectedMetadata=Symbol('rejected metadata')
   const [archive,planner, ,preferences] = await Promise.all([
     input.kind==='widgets'&&input.widgetIndex ? undefined : cache.load(key,sourceCacheValidator(key,account.serverUrl,
       compact=>{verifiedCompact=compact})).catch(error=>{
         if(input.sourceFallbackAvailable===true&&error?.code==='CACHE_UNREADABLE')return rejectedSource
         throw error
       }),
-    metadata.load(),edits.load(),cache.load(syncSettingsKey(account))
+    metadata.load().catch(error=>{
+      if(input.metadataFallbackAvailable===true&&error?.code==='CACHE_UNREADABLE')return rejectedMetadata
+      throw error
+    }),edits.load(),cache.load(syncSettingsKey(account))
   ])
   if(archive===rejectedSource)return {complete:false,code:'SOURCE_SLOT_REJECTED',writes:[]}
+  if(planner===rejectedMetadata)return {complete:false,code:'METADATA_SLOT_REJECTED',writes:[]}
   const calendarHistoryDays=calendarPreferences(preferences).calendarHistoryDays
   const widgets=(saved,workspace=planner)=>{
     if(!Array.isArray(input.widgetConfigs)||!Number.isSafeInteger(input.configRevision)||input.configRevision<0)return {}
@@ -109,7 +114,7 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
     if (!['AUTH','PERMISSION'].includes(code) || collection !== null && typeof collection !== 'string') throw new Error('Invalid background denial.')
     const selected=code==='AUTH'?['tasks','calendar','deck','notes','collectives']:input.kind==='dav'?['tasks','calendar']:[input.kind]
     const saved=applyReadDenials(previous,selected.map(source=>({source,code,collection:code==='AUTH'?null:collection})),account.serverUrl)
-    const compact=compactSourceCache(saved,verifiedCompact),launch=launchCheckpoint(publicSnapshot({...planner,...saved,nativeWriteSources:[],deviceState:planner.deviceState}),key)
+    const compact=compactSourceCache(saved,verifiedCompact),launch=launchCheckpoint({...planner,...saved},key,{readOnly:true})
     // Both read generations lose revoked content; drafts, planner and native-edit overlay stay untouched.
     await cache.save(key,compact);await cache.save(key,compact)
     await cache.save(launchKey(account),launch);await cache.save(launchKey(account),launch)
@@ -151,7 +156,7 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
     await cache.save(key,compact,segmented?{writeParts:async({slot,generation})=>{
       archiveParts=headlessArchiveParts(compact,generation,slot,input.segmentedSlots[1-slot]?verifiedCompact:undefined)
     }}:{})
-    await cache.save(launchKey(account),launchCheckpoint(publicSnapshot({...reconciled,...saved,nativeWriteSources:[],deviceState:reconciled.deviceState}),key))
+    await cache.save(launchKey(account),launchCheckpoint({...reconciled,...saved},key,{readOnly:true}))
   }
   return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...optionalWidgets(saved,reconciled)}
 }

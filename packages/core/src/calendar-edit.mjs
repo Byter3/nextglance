@@ -3,6 +3,19 @@ import {shiftTimelineDate} from './timeline-edit.mjs'
 const isDate = value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
 const parse = value => new Date(isDate(value) ? `${value}T00:00:00` : value)
 
+/** A cached item can gain write authority while a finger is held. Keep the
+ * dates the user saw and any native identity/version already available. */
+export function matchesDragRecord(pressed, current) {
+  return Boolean(current && ['id','source','kind','collectionId','start','end','due','allDay'].every(field=>pressed[field]===current[field])
+    && (!pressed.identity?.key || pressed.identity.key===current.identity?.key)
+    && (!pressed.etag || pressed.etag===current.etag)
+    && (!pressed.updatedAt || pressed.updatedAt===current.updatedAt))
+}
+
+export function matchesDragPlan(pressed, current) {
+  return Boolean(current && pressed && ['id','recordId','start','end'].every(field=>pressed[field]===current[field]))
+}
+
 /** Display geometry can include a minimum height or an implicit end for a point. */
 export function calendarCanResize(record) {
   if (!record || !['event', 'task', 'card'].includes(record.kind)) return false

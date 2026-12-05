@@ -6,8 +6,8 @@ This is an **early development project**, licensed **AGPL-3.0-or-later** for pro
 
 - **Using the app:** [short illustrated guide](docs/GETTING-STARTED.md).
 - **Android home screen:** [illustrated widget examples](docs/WIDGET-EXAMPLES.md).
-- **Current source is 0.6.60.** This includes Notes, typed item windows, Android resume checks and faster planner pages. [Changes since 0.6.56](docs/RELEASE-NOTES-0.6.60.md) · [Maintainer handoff](docs/MAINTAINER-HANDOFF.md)
-- **Packages.** The 0.6.60 builds are local. GitHub hosts the 0.6.56 Windows portable, Android debug APK and installable Nextcloud archive. [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Package checksums](docs/RELEASES.md)
+- **Current source is 0.6.61.** Browse Notes by folder, format text in place, create work from either side of a dependency and compose items from a Windows floating window. [Changes since 0.6.60](docs/RELEASE-NOTES-0.6.61.md) · [Maintainer handoff](docs/MAINTAINER-HANDOFF.md)
+- **Packages.** The 0.6.61 builds are local. GitHub hosts the 0.6.56 Windows portable, Android debug APK and installable Nextcloud archive. [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Package checksums](docs/RELEASES.md)
 - **Development:** [architecture](docs/PLATFORM-ARCHITECTURE.md), [verification](docs/VERIFICATION.md), [Windows](win/README.md), [Android](android/README.md), [Nextcloud app](web/README.md), [manual server installation](web/DEPLOYMENT.md).
 - **Behavior authority:** [specification](specs/BEHAVIOR_SPEC.md), [feature parity](specs/FEATURE_PARITY.md), [shared test vectors](specs/TEST_VECTORS.json). Read [AGENTS.md](AGENTS.md) before changing clients.
 

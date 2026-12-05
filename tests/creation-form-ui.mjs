@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** Native creation UI against an isolated bridge; never accesses a real account. */
 import assert from 'node:assert/strict'
 import {mkdir,writeFile} from 'node:fs/promises'
@@ -66,6 +67,11 @@ async function stagedDependencyCases(){
   await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
   const beforeLinks=(await calls()).length
   await create('task')
+  await page.waitForFunction(async()=>{
+    const state=await window.workspaceApi.getState()
+    const id=state.records.find(record=>record.title==='Task with staged dependencies')?.id
+    return id&&state.workspace.relations.some(edge=>edge.fromId===id)
+  })
   const after=(await read()),newTask=after.records.find(item=>item.title==='Task with staged dependencies')
   assert.equal((await calls()).length,beforeLinks+1)
   assert.ok(after.workspace.relations.some(edge=>edge.type==='depends_on'&&edge.fromId===newTask.id&&edge.toId==='task-today'))
@@ -90,7 +96,7 @@ async function stagedDependencyCases(){
 }
 
 try{
-  await page.goto('http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
+  await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
   await selectScope(page,'Freelance',{kind:'space'})
   await stagedDependencyCases()
   if(!process.argv.includes('--dependencies')){
@@ -137,8 +143,7 @@ try{
   await form().getByLabel('Deck stack',{exact:true}).selectOption('stack-progress')
   await fillTitle('Created Deck checklist')
   await form().getByLabel('Start',{exact:true}).fill('2026-11-04');await form().getByLabel('Deadline',{exact:true}).fill('2026-11-04')
-  await form().getByRole('tab',{name:'Markdown',exact:true}).click()
-  await form().getByRole('textbox',{name:'Description',exact:true}).fill('- [ ] First step\n- [ ] Second step')
+  await markdownField(form()).fill('- [ ] First step\n- [ ] Second step')
   await page.screenshot({path:'artifacts/creation-card-form.png'})
   await create('card')
   sent=(await calls()).at(-1);assert.equal(sent.type,'card');assert.equal(sent.input.stackId,'stack-progress');assert.equal(sent.input.assignToMe,true);assert.equal(sent.input.start,'2026-11-04');assert.equal(sent.input.due,'2026-11-04');assert.match(sent.input.description,/First step/)
@@ -149,8 +154,18 @@ try{
   await dialog().getByRole('button',{name:'Cancel',exact:true}).click()
   await selectScope(page,'My overview');await page.getByRole('tab',{name:'Overview',exact:true}).click();await anchor()
   const personalLabel=page.locator('.timeline-row-label[data-record-id="task-personal"]');await personalLabel.scrollIntoViewIfNeeded()
-  const personalRow=page.locator('.timeline-chart-row[data-record-id="task-personal"]'),personalBox=await personalRow.boundingBox()
-  await page.mouse.click(personalBox.x+12,personalBox.y+personalBox.height/2)
+  const personalRow=page.locator('.timeline-chart-row[data-record-id="task-personal"]')
+  // The timeline renders date columns beyond the visible horizontal viewport.
+  // Click empty chart space in this row, using the visible plot as the hit target.
+  const clickPoint=await personalRow.evaluate(row=>{
+    const bounds=row.getBoundingClientRect(),y=bounds.top+bounds.height/2
+    for(let x=Math.max(0,Math.ceil(bounds.left))+4;x<Math.min(innerWidth,bounds.right);x+=8){
+      if(document.elementFromPoint(x,y)?.closest('.timeline-plot')===row.closest('.timeline-plot')&&!document.elementFromPoint(x,y)?.closest('button'))return{x,y}
+    }
+    return null
+  })
+  assert.ok(clickPoint,'The visible task row has empty space for contextual creation')
+  await page.mouse.click(clickPoint.x,clickPoint.y)
   await dialog().waitFor();assert.equal(await form().getByRole('combobox',{name:'Task list',exact:true}).inputValue(),'tasks-personal');assert.equal(await form().locator('.creation-context').count(),0,'An Overview row provides its native destination without inheriting a matching Space')
   await dialog().getByRole('button',{name:'Cancel',exact:true}).click();await selectScope(page,'Freelance',{kind:'space'})
   checks.push('Explicit Spaces never suggest unrelated boards, and Overview rows prefill native destinations without inheriting a Space or project')
@@ -170,15 +185,16 @@ try{
   await form().getByLabel('Item type',{exact:true}).selectOption('note')
   assert.equal(await form().getByLabel('Start',{exact:true}).count(),0)
   await form().getByText('Notes have no scheduled dates. The selected range will not be saved.',{exact:true}).waitFor()
-  await form().getByLabel('Folder',{exact:true}).selectOption('notes-real-uncategorized')
-  await fillTitle('A note from the timeline');await form().getByRole('tab',{name:'Markdown',exact:true}).click();await form().getByRole('textbox',{name:'Note',exact:true}).fill('Reference material')
+  await form().getByLabel('Folder',{exact:true}).fill('Uncategorized')
+  await fillTitle('A note from the timeline');await markdownField(form()).fill('Reference material')
   await create('note')
-  sent=(await calls()).at(-1);assert.equal(sent.input.collectionId,'notes-real-uncategorized');assert.equal(sent.input.content,'Reference material');assert.equal('start' in sent.input,false)
+  sent=(await calls()).at(-1);assert.equal(sent.input.collectionId,'notes-real-uncategorized');assert.equal(sent.input.category,'Uncategorized');assert.equal(sent.input.content,'Reference material');assert.equal('start' in sent.input,false)
   checks.push('Timeline selection pre-fills each item type correctly, makes one-day tasks deadline-only, and keeps Note category identity without inventing dates')
 
   await closeDetails();await page.getByRole('tab',{name:'Calendar',exact:true}).click();await anchor()
   const track=page.locator('.calendar-day-track[data-day="2026-11-02"]')
-  const hourHeight=await page.locator('.calendar-hour-line').first().evaluate(e=>e.getBoundingClientRect().height)
+  await track.scrollIntoViewIfNeeded()
+  const hourHeight=await track.evaluate(element=>element.getBoundingClientRect().height/24)
   await page.locator('.calendar-times-scroll').evaluate((e,h)=>{e.scrollTop=7*h},hourHeight)
   const bounds=await track.boundingBox(),x=bounds.x+bounds.width/2
   await page.mouse.move(x,bounds.y+8*hourHeight);await page.mouse.down();await page.mouse.move(x,bounds.y+9.5*hourHeight,{steps:12});await page.mouse.up()

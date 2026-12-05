@@ -21,6 +21,7 @@ import { canAddRelation } from '@nextspace/core/planner.mjs'
 import { timelineLinkPath } from '@nextspace/core/timeline-link.mjs'
 import { horizontalWheelDelta } from '@nextspace/core/date-wheel.mjs'
 import { creationSelection, type CreationRange, type CreationSelection } from '@nextspace/core/range-selection.mjs'
+import {matchesDragRecord,matchesDragPlan} from '@nextspace/core/calendar-edit.mjs'
 import {touchTimelineZoom} from '@nextspace/core/touch-gestures.mjs'
 import {usePlannerTouch} from './usePlannerTouch'
 import {useDateCanvas} from './useDateCanvas'
@@ -449,13 +450,26 @@ function editable(record:WorkspaceRecord){return !props.saving&&!record.readonly
 function openRecord(record:WorkspaceRecord){if(Date.now()>=suppressClickUntil)emit('open',record)}
 function captureClick(event:MouseEvent){reorder.captureClick(event);if(Date.now()<suppressClickUntil){suppressClickUntil=0;event.preventDefault();event.stopImmediatePropagation()}}
 function beginInteraction(event:PointerEvent,record:WorkspaceRecord,kind:DragState['kind'],mode:EditMode='move',plan?:PlanSession,rowId?:string,touchTarget?:HTMLElement){
-  if(event.button!==0||props.saving||drag.value||!plot.value)return
-  if(kind==='record'&&!editable(record)||kind==='plan'&&!props.canEditPlans||kind==='link'&&!props.canLink)return
-  const bounds=plot.value.getBoundingClientRect(),target=touchTarget||event.currentTarget as HTMLElement
-  if(event.pointerType==='touch'&&!touchTarget){touch.edit(event,{target,eligible:()=>{const latest=recordsById.value.get(record.id);return Boolean(latest&&!props.saving&&(kind==='record'?editable(latest):kind==='plan'?props.canEditPlans&&props.plans.some(item=>item.id===plan?.id):props.canLink))},arm:()=>beginInteraction(event,record,kind,mode,plan,rowId,target),move:moveInteraction,end:finishInteraction,cancel:cancelDrag});return}
+  if(event.button!==0||drag.value||!plot.value)return
+  const target=touchTarget||event.currentTarget as HTMLElement
+  if(event.pointerType==='touch'&&!touchTarget){
+    const pressed={...record},pressedPlan=plan&&{...plan}
+    const currentRecord=()=>{
+      const latest=recordsById.value.get(pressed.id)
+      if(props.saving||!matchesDragRecord(pressed,latest))return
+      if(kind==='record'&&!editable(latest)||kind==='link'&&!props.canLink)return
+      if(kind==='plan'&&(!props.canEditPlans||!matchesDragPlan(pressedPlan,props.plans.find(item=>item.id===pressedPlan?.id))))return
+      return latest
+    }
+    touch.edit(event,{target,eligible:()=>Boolean(currentRecord()),arm:()=>{const latest=currentRecord();if(latest)beginInteraction(event,latest,kind,mode,pressedPlan,rowId,target)},move:moveInteraction,end:finishInteraction,cancel:cancelDrag})
+    return
+  }
+  if(props.saving||kind==='record'&&!editable(record)||kind==='plan'&&!props.canEditPlans||kind==='link'&&!props.canLink)return
+  const bounds=plot.value.getBoundingClientRect()
   event.preventDefault();event.stopPropagation()
-  drag.value={kind,record:{...record},plan:plan?{...plan}:undefined,mode,rowId:rowId||(record.kind!=='event'?record.id:undefined),pointerId:event.pointerId,target,originX:event.clientX,originY:event.clientY,originOffset:(event.clientX-bounds.left)/(bounds.width/dayCount.value),clientX:event.clientX,clientY:event.clientY,moved:false,valid:false,delta:0}
-  target.setPointerCapture(event.pointerId)
+  const captureTarget=event.pointerType==='touch'&&scroller.value?scroller.value:target
+  drag.value={kind,record:{...record},plan:plan?{...plan}:undefined,mode,rowId:rowId||(record.kind!=='event'?record.id:undefined),pointerId:event.pointerId,target:captureTarget,originX:event.clientX,originY:event.clientY,originOffset:(event.clientX-bounds.left)/(bounds.width/dayCount.value),clientX:event.clientX,clientY:event.clientY,moved:false,valid:false,delta:0}
+  captureTarget.setPointerCapture(event.pointerId)
 }
 function recordDrag(event:PointerEvent,record:WorkspaceRecord,mode:EditMode='move',rowId?:string){beginInteraction(event,record,'record',mode,undefined,rowId)}
 function planDrag(event:PointerEvent,record:WorkspaceRecord,plan:PlanSession,mode:'move'|'start'|'end'='move'){beginInteraction(event,record,'plan',mode,plan)}
@@ -508,8 +522,8 @@ function finishInteraction(event:PointerEvent){
   event.preventDefault();event.stopPropagation();suppressClickUntil=Date.now()+400
   if(!current.valid||props.saving)return
   const latest=recordsById.value.get(current.record.id)
-  if(current.kind==='record'&&latest&&editable(latest)&&current.dateEdit)emit('dateEdit',current.dateEdit)
-  else if(current.kind==='plan'&&props.canEditPlans&&current.planEdit&&props.plans.some(plan=>plan.id===current.planEdit!.id))emit('planEdit',current.planEdit)
+  if(current.kind==='record'&&matchesDragRecord(current.record,latest)&&editable(latest)&&current.dateEdit)emit('dateEdit',current.dateEdit)
+  else if(current.kind==='plan'&&props.canEditPlans&&current.planEdit&&matchesDragPlan(current.plan,props.plans.find(plan=>plan.id===current.planEdit!.id)))emit('planEdit',current.planEdit)
   else if(current.kind==='link'&&props.canLink&&current.targetId&&props.canLinkRecords?.(current.record.id,current.targetId)!==false&&canAddRelation(props.relations,current.targetId,current.record.id,'depends_on').ok)emit('link',{fromId:current.record.id,toId:current.targetId})
 }
 let touchZoom:Parameters<typeof touchTimelineZoom>[0]|undefined
@@ -526,7 +540,7 @@ const touch=usePlannerTouch(scroller,{
   pinchStart:center=>{if(!scroller.value)return;const {width,pixel}=touchViewport(center.x);touchZoom={anchor:renderAnchor.value,days:visibleDayCount.value,scale:1,dayAtCenter:(scroller.value.scrollLeft+pixel)/(plotWidth.value/dayCount.value),centerPixel:pixel,viewportWidth:width,minimumDayWidth:props.minimumDayWidth}},
   pinch:(scale,center)=>{if(!touchZoom||!scroller.value)return;const range=touchTimelineZoom({...touchZoom,scale,centerPixel:touchViewport(center.x).pixel});if(props.axis)emit('touchRangeChange',range);else{emit('rangeChange',{anchor:range.anchor,days:range.days});void nextTick(()=>canvas.position(range.scrollLeft))}},
 })
-watch(()=>props.scopeId,()=>touch.cancel())
+watch([()=>props.scopeId,()=>props.preferenceKey],()=>{touch.cancel();cancelDrag()})
 watch(floatingMode,()=>{touch.cancel();floatingIds.value=new Set()})
 watch(()=>props.anchor.getTime(),()=>touch.stopCoast())
 function dragKeydown(event:KeyboardEvent){if(event.key==='Escape'&&(drag.value||newRange.value)){event.preventDefault();event.stopPropagation();cancelDrag()}}

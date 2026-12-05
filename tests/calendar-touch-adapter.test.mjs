@@ -53,7 +53,7 @@ function fixture(t){
   const renderer=createRenderer({insert(){},remove(){},patchProp(){},createElement:()=>({}),createText:()=>({}),createComment:()=>({}),setText(){},setElementText(){},parentNode:()=>null,nextSibling:()=>null})
   const app=renderer.createApp({setup(){hook=usePlannerTouch(shallowRef(root),{eligible:calendarTouchEligible,start:event=>{vertical=event.target.closest('.calendar-all-day-viewport')?allDay:timed},pan:(dx,dy)=>{panCalendarVertical(vertical,allDay,timed,dy);pans.push([dx,dy])},pinchStart:()=>pinches.push('start'),pinch:()=>pinches.push('change')});return()=>null}})
   app.mount({});t.after(()=>{app.unmount();Object.assign(globalThis,saved)})
-  function event(type,target=blank,{id=1,x=100,y=100}={}){const value=new Event(type,{cancelable:true});for(const [name,data] of Object.entries({pointerType:'touch',pointerId:id,clientX:x,clientY:y,button:0,target,detail:1}))Object.defineProperty(value,name,{value:data});return value}
+  function event(type,target=blank,{id=1,x=100,y=100,pointerType='touch',timeStamp=Date.now(),samples=[]}={}){const value=new Event(type,{cancelable:true});for(const [name,data] of Object.entries({pointerType,pointerId:id,clientX:x,clientY:y,button:0,target,detail:1,timeStamp,getCoalescedEvents:()=>samples}))Object.defineProperty(value,name,{value:data});return value}
   const send=(type,target,point)=>{const value=event(type,target,point);document.dispatchEvent(value);return value}
   const flush=()=>{const callbacks=[...frames.values()];frames.clear();callbacks.forEach(callback=>callback(performance.now()+16))}
   function editable(down){hook.edit(down,{target:item,eligible:()=>true,arm:()=>edits.push('arm'),move:()=>edits.push('move'),end:()=>edits.push('end'),cancel:()=>edits.push('cancel')})}
@@ -82,4 +82,52 @@ test('all-day editable item keeps tap, long press and second-finger pinch arbitr
   f.send('pointerdown',f.blank,{id:2,x:200,y:100});assert.equal(f.hook.mode.value,'pinch');assert.ok(f.edits.includes('cancel'))
   f.send('pointermove',f.blank,{id:2,x:240,y:100});f.flush();assert.deepEqual(f.pinches,['start','change'])
   f.send('pointerup',f.blank,{id:2,x:240,y:100});f.send('pointerup',f.item);assert.ok(!f.edits.includes('end'))
+})
+
+test('resetting an idle surface on a Space switch accepts the next mouse click immediately',t=>{
+  const f=fixture(t)
+  f.hook.cancel()
+  f.send('pointerdown',f.item,{pointerType:'mouse'})
+  f.send('pointerup',f.item,{pointerType:'mouse'})
+  assert.equal(f.send('click',f.item,{pointerType:'mouse'}).defaultPrevented,false)
+
+  f.send('pointerdown',f.blank)
+  f.send('pointermove',f.blank,{x:160})
+  f.hook.cancel()
+  assert.equal(f.send('click',f.blank).defaultPrevented,true,'A cancelled touch drag still suppresses its trailing click')
+})
+
+test('only the touched editable item accepts the platform hold and consumes the final drag position',t=>{
+  const f=fixture(t)
+  f.editable(f.send('pointerdown',f.item))
+  f.send('contextmenu',f.blank)
+  f.send('contextmenu',f.item,{pointerType:'mouse'})
+  assert.deepEqual(f.edits,[])
+  f.tick(350)
+  assert.equal(f.send('contextmenu',f.item).defaultPrevented,true)
+  f.send('pointermove',f.item,{x:160})
+  f.send('pointerup',f.item,{x:190})
+  f.flush()
+  assert.deepEqual(f.edits,['arm','move','move','end'])
+  assert.deepEqual(f.pans,[])
+})
+
+test('late timer delivery respects the first actual movement in a coalesced swipe',t=>{
+  const f=fixture(t)
+  f.editable(f.send('pointerdown',f.item,{timeStamp:20}))
+  f.send('pointermove',f.item,{x:160,timeStamp:650})
+  assert.equal(f.hook.mode.value,'armed-edit')
+  f.send('pointerup',f.item,{x:160,timeStamp:680})
+  assert.deepEqual(f.edits,['arm','move','end'])
+  f.editable(f.send('pointerdown',f.item,{timeStamp:1000}))
+  f.send('pointermove',f.item,{x:102,timeStamp:1600,samples:[{clientX:140,clientY:100,timeStamp:1050}]})
+  assert.equal(f.hook.mode.value,'pan','An early swipe remains a pan even if the latest sample returned near its origin')
+})
+
+test('a late release can supply the only drag position after holding an eligible item',t=>{
+  const f=fixture(t)
+  f.editable(f.send('pointerdown',f.item,{timeStamp:250}))
+  f.send('pointerup',f.item,{x:190,timeStamp:900})
+  assert.deepEqual(f.edits,['arm','move','end'])
+  assert.deepEqual(f.pans,[])
 })

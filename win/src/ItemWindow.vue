@@ -1,9 +1,15 @@
 <script setup lang="ts">
-import {computed,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
-import {BookOpen,CalendarDays,Check,CheckCheck,ChevronRight,Circle,Clock,ExternalLink,FileText,Folder,FolderKanban,MapPin,Pin,PinOff,X} from 'lucide-vue-next'
+import {computed,defineAsyncComponent,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
+import {BookOpen,CalendarDays,Check,CheckCheck,ChevronRight,Circle,Clock,ExternalLink,FileText,Folder,FolderKanban,MapPin,Pencil,Pin,PinOff,Plus,X} from 'lucide-vue-next'
 import type {ItemData,StickyNote} from './item-window-types'
 import type {RecordTag} from '@nextspace/contracts'
 
+const MarkdownEditor=defineAsyncComponent(()=>import('@nextspace/ui/components/MarkdownEditor.vue'))
+const MarkdownContent=defineAsyncComponent(()=>import('@nextspace/ui/components/MarkdownContent.vue'))
+const FloatingCapture=defineAsyncComponent(()=>import('./FloatingCapture.vue'))
+const captureOpen=ref(false),capture=ref<InstanceType<typeof FloatingCapture>>(),notice=ref('')
+const description=ref(''),descriptionBase=shallowRef<{id:string;body:string;etag?:string}>()
+const descriptionDirty=computed(()=>Boolean(descriptionBase.value && description.value!==descriptionBase.value.body))
 const port=window.itemWindow!
 const data=shallowRef<ItemData>(), error=ref(''), item=computed(()=>data.value?.record)
 const base=shallowRef<StickyNote>(), title=ref(''), content=ref(''),category=ref(''),working=ref(false)
@@ -45,9 +51,28 @@ async function save() {
   } catch(reason){error.value=reason instanceof Error?reason.message:'The note could not be saved.'}
   finally{working.value=false;scheduleSave()}
 }
-function beforeClose(event:BeforeUnloadEvent){if(dirty.value){event.preventDefault();event.returnValue=''}}
+function editDescription(){
+  if(!item.value?.descriptionEditable)return
+  description.value=item.value.body||''
+  descriptionBase.value={id:item.value.id,body:description.value,etag:item.value.etag}
+}
+async function saveDescription(){
+  const original=descriptionBase.value
+  if(!original||working.value||original.id!==item.value?.id)return
+  working.value=true
+  try {
+    await port.saveDescription({id:original.id,baseDescription:original.body,etag:original.etag,description:description.value})
+    descriptionBase.value=undefined;error.value=''
+  } catch(reason){error.value=reason instanceof Error?reason.message:'The description could not be saved.'}
+  finally{working.value=false}
+}
+function endDescription(){
+  if(descriptionDirty.value && !window.confirm('Discard this description draft?'))return false
+  descriptionBase.value=undefined;return true
+}
+function beforeClose(event:BeforeUnloadEvent){if(dirty.value||descriptionDirty.value){event.preventDefault();event.returnValue=''}}
 async function close(){
-  if(working.value)return
+  if(working.value || captureOpen.value && !capture.value?.cancel() || !endDescription())return
   if(dirty.value)await save()
   if(!dirty.value || window.confirm('Close this note and discard your unsaved changes?')){base.value=undefined;void act(()=>port.close())}
 }
@@ -68,7 +93,9 @@ function formatDate(value:string) {
 async function act(job:()=>Promise<void>){try{await job();error.value=''}catch(reason){error.value=reason instanceof Error?reason.message:'Could not open this item.'}}
 function open(id:string){void act(()=>port.openInPlanner(id))}
 function themeChanged(){systemDark.value=system.matches}
-function receive(value:ItemData){data.value=value;document.title=(value.record?.title||'Item unavailable')+' — NextGlance'}
+function receive(value:ItemData){
+  if(item.value?.id!==value.record?.id){descriptionBase.value=undefined;description.value='';captureOpen.value=false}
+  data.value=value;document.title=(value.record?.title||'Item unavailable')+' — NextGlance'}
 let unsubscribe:(()=>void)|undefined, stopClose:(()=>void)|undefined
 onMounted(async()=>{
   system.addEventListener('change',themeChanged)
@@ -86,17 +113,20 @@ onBeforeUnmount(()=>{request++;clearTimeout(autoSave);unsubscribe?.();stopClose?
       <template v-if="item"><component :is="kinds[item.kind][1]" :style="{color:item.kind==='note'?'var(--note-accent)':item.color}"/><span class="identity">{{kinds[item.kind][0]}}</span></template>
       <span v-else class="identity">NextGlance</span>
       <nav aria-label="Item window">
+        <button v-if="item && !captureOpen" aria-label="New item" title="New item" @click="captureOpen=true;notice=''"><Plus/></button>
         <button :title="data?.pinned?'Unpin window':'Pin window on top'" :aria-label="data?.pinned?'Unpin window':'Pin window on top'" :aria-pressed="data?.pinned" @click="act(()=>port.setPinned(!data?.pinned))"><component :is="data?.pinned?Pin:PinOff"/></button>
         <button v-if="item" title="Open in NextGlance" aria-label="Open in NextGlance" @click="open(item.id)"><ExternalLink/></button>
         <button title="Close item window" aria-label="Close item window" @click="close"><X/></button>
       </nav>
     </header>
-    <article v-if="item?.kind==='note'" class="sticky">
+    <p v-if="notice" class="notice" role="status">{{notice}} <button aria-label="Dismiss" @click="notice=''"><X/></button></p>
+    <FloatingCapture v-if="captureOpen" ref="capture" :port="port" :kind="item?.kind==='page'?'note':item?.kind" :generation="0" @close="captureOpen=false" @saved="message=>{notice=message;captureOpen=false}"/>
+    <article v-else-if="item?.kind==='note'" class="sticky">
       <template v-if="base && !base.readonly && item.editable">
         <input v-model="title" class="note-title" aria-label="Note title" maxlength="500">
-        <textarea v-model="content" class="note-text" aria-label="Note text" maxlength="500000" @keydown.ctrl.enter.prevent="save"/>
+        <MarkdownEditor v-model="content" class="note-text" label="Note text" :max-length="500000" allow-highlight pin-toolbar @link="url=>act(()=>port.external(url,0))" @keydown.capture.ctrl.enter.stop.prevent="save"/>
       </template>
-      <template v-else><h1>{{item.title}}</h1><p class="body">{{base?.content??item.body}}</p></template>
+      <template v-else><h1>{{item.title}}</h1><MarkdownContent class="body" :body="base?.content??item.body??''" @link="url=>act(()=>port.external(url,0))"/></template>
       <div v-if="(assignedTags??item.tags).length" class="chips"><span v-for="tag in assignedTags??item.tags" :key="tag.id">{{tag.title}}</span></div>
       <footer v-if="base && !base.readonly && item.editable">
         <label title="Note folder"><Folder aria-hidden="true"/><input v-model="category" aria-label="Note folder" maxlength="200" placeholder="Notes root"></label>
@@ -117,14 +147,20 @@ onBeforeUnmount(()=>{request++;clearTimeout(autoSave);unsubscribe?.();stopClose?
         <template v-if="item.due"><dt>Due</dt><dd>{{formatDate(item.due)}}</dd></template>
         <template v-if="item.location"><dt><MapPin/>Location</dt><dd>{{item.location}}</dd></template>
       </dl>
-      <details v-if="item.kind==='card' && item.body"><summary>Description</summary><p class="body">{{item.body}}</p></details>
-      <p v-else-if="item.body" class="body">{{item.body}}</p>
+      <section v-if="item.body || item.descriptionEditable" aria-label="Description" class="item-description">
+        <div class="description-heading"><h2>Description</h2><button v-if="item.descriptionEditable && !descriptionBase" @click="editDescription"><Pencil/> Edit</button></div>
+        <template v-if="descriptionBase">
+          <MarkdownEditor v-model="description" label="Description" :disabled="working" pin-toolbar @link="url=>act(()=>port.external(url,0))"/>
+          <div class="description-actions"><button :disabled="working" @click="endDescription">Cancel</button><button :disabled="working||!descriptionDirty||!item.descriptionEditable" @click="saveDescription">Save</button></div>
+        </template>
+        <MarkdownContent v-else-if="item.body" class="body" :body="item.body" @link="url=>act(()=>port.external(url,0))"/>
+      </section>
       <section v-if="item.kind==='card' && (item.subtasks.length||item.pending?.length)" aria-label="Subtasks">
         <h2>Subtasks <small>{{item.subtasks.length+(item.pending?.length||0)}}</small></h2>
-        <button v-for="task in item.subtasks" :key="task.id" class="task" @click="open(task.id)">
-          <component :is="task.completed?Check:Circle"/><span :class="{done:task.completed}">{{task.title}}</span><ChevronRight/>
+        <button v-for="task in item.subtasks" :key="task.id" class="task subtask" :style="{'--child-color':task.color}" @click="open(task.id)">
+          <component :is="task.completed?Check:Circle"/><span><strong :class="{done:task.completed}">{{task.title}}</strong><small>{{[task.status,task.sourceTitle,task.due?formatDate(task.due):null].filter(Boolean).join(' � ')}}</small></span><ChevronRight/>
         </button>
-        <div v-for="row in item.pending" :key="row.key" class="task"><Clock/><span>{{row.title}}</span><small>{{row.review?'Review':'Pending'}}</small></div>
+        <div v-for="row in item.pending" :key="row.key" class="task subtask pending"><Clock/><span>{{row.title}}</span><small>{{row.review?'Review':'Pending'}}</small></div>
       </section>
       <details v-if="item.checklist?.length"><summary>Checklist · {{item.checklist.filter(row=>row.checked).length}} / {{item.checklist.length}}</summary>
         <label v-for="row in item.checklist" :key="row.offset" class="task"><input type="checkbox" :checked="row.checked" :disabled="!item.editable"
@@ -159,14 +195,14 @@ h2{font-size:14px;margin-bottom:6px}.task{width:100%;padding:7px 4px;border:0;bo
 .detail-card,.detail-event{margin:12px;padding:14px;border:1px solid var(--line);border-radius:8px;border-inline-start:4px solid var(--item);background:color-mix(in srgb,var(--item) 10%,var(--surface))}
 .detail-event dl{padding-block:14px;border-block:1px solid var(--line)}dt svg,.task svg{width:16px;height:16px;flex-shrink:0}details{margin-top:12px}summary{cursor:pointer;font-weight:600}.task span{min-width:0;overflow-wrap:anywhere}
 .float.note {
-  --note-accent:color-mix(in srgb,#9a702c 75%,var(--muted));
-  --writing-surface:color-mix(in srgb,var(--surface) 88%,#f0cb78);
+  --note-accent:var(--item,var(--accent));
+  --writing-surface:color-mix(in srgb,var(--surface) 88%,var(--note-accent));
   background:var(--writing-surface);
   box-shadow:none;
 }
 .float.note.night {
-  --note-accent:color-mix(in srgb,#dfbc7d 75%,var(--muted));
-  --writing-surface:color-mix(in srgb,var(--surface) 92%,#e4be72);
+  --note-accent:var(--item,var(--accent));
+  --writing-surface:color-mix(in srgb,var(--surface) 92%,var(--note-accent));
 }
 .float.note.glass {background:color-mix(in srgb,var(--writing-surface) var(--coverage),transparent)}
 @media(forced-colors:active),(prefers-reduced-transparency:reduce){.float.note.glass{background:var(--writing-surface)}}
@@ -174,11 +210,17 @@ h2{font-size:14px;margin-bottom:6px}.task{width:100%;padding:7px 4px;border:0;bo
 .note header .identity {font-size:12px;font-weight:550}
 .note header nav button {width:30px;height:28px}
 .note header nav [aria-pressed=true] {color:var(--note-accent);background:transparent}
-.sticky {display:flex;flex-direction:column;gap:12px;min-height:0;padding:10px 19px 12px;color:var(--text)}
+.sticky {background:var(--writing-surface);display:flex;flex-direction:column;gap:12px;min-height:0;padding:10px 19px 12px;color:var(--text)}
 .sticky :is(input,textarea) {font:inherit;color:inherit;background:transparent;border:0;padding:0;box-sizing:border-box}
 .sticky :is(.note-title,h1) {width:100%;margin:0;font-size:20px;font-weight:650;line-height:1.35;letter-spacing:-.02em}
 .sticky :is(.note-text,.body) {flex:1;min-height:45px;margin:0;font-size:14px;line-height:1.6}
-.sticky .note-text {resize:none}
+.sticky .note-text {min-height:110px}
+.subtask {margin-block:6px;padding:8px 10px;border:1px solid var(--line);border-inline-start:3px solid var(--child-color,var(--item));border-radius:7px;background:var(--surface)}
+.subtask strong,.subtask small {display:block}.subtask small{margin-top:3px;font-size:11px}.subtask.pending{border-inline-start-style:dashed}
+.description-heading,.description-actions{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.description-heading button,.description-actions button{background:var(--surface);color:var(--accent);border:1px solid var(--line);border-radius:5px;padding:4px 8px}
+.description-actions{justify-content:flex-end;margin-top:8px}
+.description-heading svg{width:13px;height:13px}
 .sticky .chips {gap:7px;flex-wrap:wrap;margin:0}
 .sticky .chips span {padding:2px 6px;border:0;border-radius:4px;color:var(--muted);background:color-mix(in srgb,var(--text) 6%,transparent);font-size:11px}
 .sticky footer {flex-wrap:wrap;gap:6px;justify-content:space-between;margin-top:auto;padding-top:8px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}

@@ -42,7 +42,7 @@ async function launch() {
 async function panelFor(title) {
   for(let i=0;i<150;i++){
     for (const page of app.windows().filter(page=>page.url().includes('item.html'))) {
-      if(await page.getByRole('heading',{name:title,exact:true}).isVisible())return page
+      if((await page.locator('.headline>h1,.sticky>h1').allTextContents()).includes(title))return page
     }
     await pause(80)
   }
@@ -63,7 +63,7 @@ try {
   })
   await main.keyboard.press('Escape')
   for(const record of records) {
-    await main.evaluate(([id,account])=>window.workspaceApi.openItemWindow(id,account),[record.id,account])
+    await main.evaluate(([id,account,scope])=>window.workspaceApi.openItemWindow(id,account,scope),[record.id,account,record.kind==='card'?'space-work':undefined])
     const page=await panelFor(record.title)
     assert.equal(await page.evaluate(()=>typeof window.workspaceApi),'undefined')
     assert.equal(await page.evaluate(()=>typeof window.require),'undefined')
@@ -85,7 +85,8 @@ try {
   const readSession=async()=>JSON.parse(await readFile(sessionFile,'utf8')).windows
   for(let i=0;i<50 && (await readSession()).length!==4;i++)await pause(60)
   assert.equal((await readSession()).length,4)
-  assert.ok((await readSession()).every(row=>Object.keys(row).every(key=>['id','bounds','pinned'].includes(key))))
+  assert.ok((await readSession()).every(row=>Object.keys(row).every(key=>['id','bounds','pinned','scopeId'].includes(key))))
+  assert.equal((await readSession()).find(row=>row.id===records.find(record=>record.kind==='card').id).scopeId,'space-work')
   assert.deepEqual(await main.evaluate(()=>window.workspaceApi.listFloatingWindows()),[])
   await app.close();app=undefined
   await launch()

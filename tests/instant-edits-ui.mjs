@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** Deliberately unresolved fixture requests prove UI response is independent of network latency. */
 import assert from 'node:assert/strict'
 import {mkdir} from 'node:fs/promises'
@@ -19,7 +20,7 @@ await page.addInitScript(initial=>{
     window.__writes.push({method,input:structuredClone(input)})
     if(window.__hold)await new Promise((resolve,reject)=>window.__held.push({resolve,reject}))
     if(window.__reject){window.__reject=false;throw new Error('Fixture connection interrupted')}
-    if(method==='body')record.body=input.description
+    if(method==='body'){record.body=input.description;window.__confirmedBody=input.description}
     else for(const key of ['start','due','end'])if(key in input)record[key]=input[key]
     record.etag=`card-v${window.__writes.length+1}`
     return read()
@@ -38,7 +39,7 @@ async function drag(locator,dx){
   await page.mouse.move(x,y);await page.mouse.down();await page.mouse.move(x+dx,y,{steps:5});await page.mouse.up()
 }
 try{
-  await page.goto('http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
+  await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
   await page.getByLabel('Choose calendar date').fill('2026-11-02');await page.getByLabel('Choose calendar date').dispatchEvent('change')
   await page.locator('.timeline-row-label[data-record-id="card-mine"]').click()
   await checkboxes().first().click();await checkboxes().nth(1).click()
@@ -85,22 +86,20 @@ try{
   checks.push('Failed saves restore server-confirmed data and retain a working retry draft')
 
   await page.getByRole('tab',{name:'List',exact:true}).click()
-  await page.getByLabel('Search this view',{exact:true}).fill('Edit the opening sequence')
+  await page.getByRole('textbox',{name:'Search this view',exact:true}).fill('Edit the opening sequence')
   await page.locator('.list-table-row').filter({hasText:'Edit the opening sequence'}).click()
   const description=page.locator('.description-section'),editor=description.locator('.markdown-editor')
   for(const body of ['Earlier draft','Latest draft']){
     await description.getByRole('button',{name:'Edit',exact:true}).click()
-    await editor.getByRole('tab',{name:'Markdown',exact:true}).click()
-    await editor.getByLabel('Markdown',{exact:true}).fill(body)
+    await markdownField(editor).fill(body)
     await description.getByRole('button',{name:'Save description',exact:true}).click()
     await editor.waitFor({state:'hidden'})
   }
   await page.evaluate(()=>window.__reject=true);await release()
-  await editor.waitFor();await editor.getByRole('tab',{name:'Markdown',exact:true}).click()
-  assert.equal(await editor.getByLabel('Markdown',{exact:true}).inputValue(),'Latest draft','A failed batch must reopen the newest description, not the earlier draft')
+  await editor.waitFor();assert.equal(await markdownField(editor).inputValue(),'Latest draft','A failed batch must reopen the newest description, not the earlier draft')
   await page.evaluate(()=>window.__hold=false)
-  await description.getByRole('button',{name:'Save description',exact:true}).click()
-  await page.locator('.source-save-status').waitFor({state:'hidden'})
+  await page.getByRole('button',{name:'Retry edit',exact:true}).click()
+  await page.waitForFunction(()=>window.__confirmedBody==='Latest draft')
   assert.equal((await backend()).records.find(item=>item.id==='card-mine').body,'Latest draft')
   checks.push('Two fast description saves retain the newest editable draft when an earlier request fails')
   await page.screenshot({path:'artifacts/instant-edits-description.png',fullPage:true})

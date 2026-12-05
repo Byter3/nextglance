@@ -883,6 +883,13 @@ else {
           const saved=findRecord(id,'notes')
           sendWorkspaceUpdate()
           return {id,title:saved.title,content:saved.body,category:saved.remote.category,etag:saved.etag,readonly:Boolean(saved.readonly)}
+        } else if (action==='saveDescription') {
+          const originalMatches=record.source==='deck'?deckDescriptionMatches(input.baseDescription,record.body):(record.body??'')===input.baseDescription
+          if(record.readonly || !originalMatches || record.source!=='deck'&&(!input.etag||record.etag!==input.etag) ||
+            record.source==='calendar' && record.eventAccess && !record.eventAccess.editDetails)
+            throw Error('This description changed while you were editing. Your draft is kept.')
+          if(record.source==='calendar')await handlers.updateEvent({id,description:input.description,etag:input.etag})
+          else await handlers.updateDescription({id,description:input.description,etag:input.etag,...(record.source==='deck'?{baseDescription:input.baseDescription,requireRemote:false}:{})})
         } else if (action==='completeTask') {
           if (!input.etag || record?.etag!==input.etag) throw Error('This task changed. Review it before changing completion.')
           await handlers.setTaskCompleted({id,completed:input.completed})
@@ -894,10 +901,31 @@ else {
         }
         sendWorkspaceUpdate()
       })
+      const {saveFloatingCapture}=await import('./floating-capture.mjs')
+      const captureOperation=(action,input,current)=>operations.run(async()=>{
+        if(action==='captureTags'){
+          const {availableTypes}=current()
+          if(!availableTypes.includes('note'))throw Error('Notes are unavailable in this window.')
+          const tags=await handlers.listNoteTags()
+          current()
+          return tags
+        }
+        if(action==='captureRetryTags'){
+          const {freeFolder,collections}=current(),note=findRecord(input.id,'notes')
+          if(!note || !freeFolder&&!collections.some(c=>c.id===note.collectionId && c.source==='notes' && !c.readonly))throw Error('This note is unavailable.')
+          await handlers.addNoteTags({id:input.id,...input.selection})
+          sendWorkspaceUpdate()
+          return
+        }
+        if(action==='external'){current();return handlers.openExternal(input.url)}
+        const result=await saveFloatingCapture(input.draft,{current,handlers,getState:state})
+        sendWorkspaceUpdate()
+        return result
+      })
       const {createNoteWindowPreviews}=await import('./note-previews.mjs')
       const {hydrateWidgetNotes}=await import('@nextspace/nextcloud-client/widget-notes.mjs')
       notePreviews=createNoteWindowPreviews({getClient:()=>client,getStore:()=>store,hydrate:hydrateWidgetNotes,changed:sendWorkspaceUpdate})
-      desktopWindows = installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain:()=>window,getEntryUrl:()=>entryUrl,getStore:()=>store,getState:state,writeJson:atomicWriteJson,itemOperation,hydrateNotes:notePreviews.prepare})
+      desktopWindows = installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain:()=>window,getEntryUrl:()=>entryUrl,getStore:()=>store,getState:state,writeJson:atomicWriteJson,itemOperation,captureOperation,hydrateNotes:notePreviews.prepare})
     }
     const opening = createWindow()
     desktopWindows?.activate(store)

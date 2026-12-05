@@ -8,9 +8,10 @@ import {timelineSubtasks} from './subtasks.mjs'
 import {groupTimelineSubtaskRows} from './timeline-context.mjs'
 import {widgetCalendarGrid} from './widget-calendar.mjs'
 import {unscheduledRecords} from './unscheduled.mjs'
-import {sourceColor} from './record-presentation.mjs'
+import {itemColor,sourceColor} from './record-presentation.mjs'
 import {widgetAppearance} from './theme-cache.mjs'
-import {noteExcerpt,noteFolder,selectNotes} from './notes-view.mjs'
+import {notePreviewRuns} from './markdown.mjs'
+import {noteAttachments,noteColor,noteExcerpt,noteFolder,selectNotes} from './notes-view.mjs'
 import {listDueGroups} from './list-groups.mjs'
 import {calendarDateContext as dates,validDay} from './calendar-date-context.mjs'
 
@@ -252,7 +253,7 @@ function row(record,context,extras={}) {
   const offset=range?.start?(Date.parse(`${range.start}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000:0
   const end=range?.end?(Date.parse(`${range.end}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000+1:offset+1
   const timeline={offset:Math.max(0,Math.min(100,offset/horizon*100)),length:range?.start?Math.max(0,Math.min(horizon,end)-Math.max(0,offset))/horizon*100:0}
-  return {type:'item',id:`record:${record.id}`,recordId:record.id,title:text(record.title,500),subtitle,color:sourceColor(record,collections),kind:record.kind,source:record.source,collectionId:record.collectionId,completed:record.completed===true,depth:0,dateLabel,...rowPresentation(record,context,range,sourceTitle),...(dateKey?{dateKey}:{}),
+  return {type:'item',id:`record:${record.id}`,recordId:record.id,title:text(record.title,500),subtitle,color:itemColor(record,collections),kind:record.kind,source:record.source,collectionId:record.collectionId,completed:record.completed===true,depth:0,dateLabel,...rowPresentation(record,context,range,sourceTitle),...(dateKey?{dateKey}:{}),
     ...(typeof record.start==='string'?{start:record.start}:{}),...(typeof record.end==='string'?{end:record.end}:{}),...(typeof record.due==='string'?{due:record.due}:{}),...(record.allDay?{allDay:true}:{}),...(status?{statusId:status.id,statusLabel:status.title}:{}),...(range?.start?{rangeStartDay:range.start,rangeEndDay:range.end||range.start}:{}),...(['timeline','overview'].includes(context.config.page)?{timeline}:{}),...extras}
 }
 function nativeBoardStatuses(context) {
@@ -484,7 +485,15 @@ function snapshot(index,input,options,date,desktop=false) {
   if(!context.ok)base.message=context.message
   else if(config.page==='notes') {
     const visible=context.records.slice(0,desktop?400:25)
-    base.rows=visible.map(record=>({type:'item',kind:'note',source:'notes',id:'record:'+record.id,recordId:record.id,collectionId:record.collectionId,title:text(record.title),subtitle:noteFolder(record),summary:noteExcerpt(record)}))
+    const selectedSources=config.sourceMode==='selected'?new Set(config.collectionIds):null
+    const linked=noteAttachments(index.records.filter(record=>index.scope.recordIds.has(record.id)&&(!selectedSources||selectedSources.has(record.collectionId))),context.relations)
+    base.rows=visible.map(record=>{
+      const color=noteColor(record,context.workspace),attachments=linked.get(record.id)||[]
+      const attachmentLabel=attachments.length?'Attached · '+attachments.slice(0,2).map(item=>text(item.title,80)).join(', ')+(attachments.length>2?' +'+(attachments.length-2):''):''
+      const summary=noteExcerpt(record)
+      return {type:'item',kind:'note',source:'notes',id:'record:'+record.id,recordId:record.id,collectionId:record.collectionId,title:text(record.title),subtitle:noteFolder(record),summary,
+        ...(!desktop && summary?{noteRuns:notePreviewRuns(record.body||record.noteExcerpt)}:{}),...(attachmentLabel?{attachmentLabel,...(desktop?{attachmentIds:attachments.slice(0,2).map(item=>item.id)}:{})}:{}),...(color?{color}:{})}
+    })
     base.truncated=context.records.length>visible.length
     base.contextLabel=context.scopeTitle
     if(!base.rows.length)base.message='No notes match this widget.'

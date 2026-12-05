@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** Test-only browser bridge. The shipping app has no fixture/demo mode. */
 import assert from 'node:assert/strict'
 import {chromium} from 'playwright'
@@ -104,7 +105,7 @@ const replaceTheme = async theme => {
   await settled()
 }
 try {
-  await page.goto('http://127.0.0.1:5173')
+  await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173')
   await page.getByRole('heading', {name: 'My overview', exact: true}).waitFor()
   await page.getByRole('button', {name: 'Refresh Nextcloud sources', exact: true}).waitFor({state: 'visible'})
   await checkNativePalette('light') // The server's light choice overrides the test OS's dark preference.
@@ -253,13 +254,12 @@ try {
   checked.push('personal workflow stays separate from completion; native stack movement routes to Deck')
 
   await tab('List')
-  await page.getByLabel('Search this view', {exact: true}).fill('Client brief')
+  await page.getByRole('textbox',{name:'Search this view',exact:true}).fill('Client brief')
   await page.locator('.list-table-row').filter({hasText: 'Client brief'}).click()
   assert.equal(await details().locator('.markdown-content script').count(), 0)
   assert.equal(await page.evaluate(() => window.fixtureXss), undefined)
   await details().getByRole('button', {name: 'Edit', exact: true}).click()
-  await details().getByRole('tab', {name: 'Markdown', exact: true}).click()
-  await details().getByLabel('Markdown', {exact: true}).fill('# Updated brief\n\nSaved through Notes.')
+  await markdownField(details()).fill('# Updated brief\n\nSaved through Notes.')
   await details().getByRole('button', {name: 'Save note', exact: true}).click()
   await details().locator('.markdown-content h1').filter({hasText: 'Updated brief'}).waitFor()
   checked.push('Notes editing and sanitized Markdown')
@@ -317,7 +317,7 @@ try {
 
   const emptyContext = await browser.newContext({viewport: {width: 1200, height: 850}})
   const empty = await emptyContext.newPage()
-  await empty.goto('http://127.0.0.1:5173')
+  await empty.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173')
   await empty.getByRole('heading', {name: /Your life has different parts/}).waitFor()
   assert.equal(await empty.locator('.item-row').count(), 0)
   assert.equal(await empty.locator('.spaces-nav .space-nav').count(), 0)

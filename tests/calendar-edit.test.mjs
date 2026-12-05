@@ -1,6 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {calendarMoveEdit,calendarPlanMove} from '@nextspace/core/calendar-edit.mjs'
+import {calendarMoveEdit,calendarPlanMove,matchesDragRecord,matchesDragPlan} from '@nextspace/core/calendar-edit.mjs'
+
+test('a held cached item can gain authority only for the same native identity, dates and known version',()=>{
+  const cached={id:'a',source:'calendar',kind:'event',collectionId:'work',start:'2026-11-02',end:'2026-11-03',allDay:true,readonly:true}
+  const live={...cached,readonly:false,etag:'v1',updatedAt:'2026-11-01',identity:{source:'calendar',key:'event-a'}}
+  assert.ok(matchesDragRecord(cached,live))
+  for(const changed of [{etag:'v2'},{identity:{key:'other'}},{updatedAt:'2026-11-02'},{end:'2026-11-04'},{collectionId:'other'}]){
+    assert.equal(matchesDragRecord(live,{...live,...changed}),false)
+  }
+  assert.equal(matchesDragRecord(live,undefined),false)
+  const slot={id:'work-session',recordId:'a',start:cached.start,end:cached.end}
+  assert.ok(matchesDragPlan(slot,{...slot}))
+  assert.equal(matchesDragPlan(slot,{...slot,recordId:'b'}),false)
+  assert.equal(matchesDragPlan(slot,{...slot,start:'2026-11-01'}),false)
+})
 
 test('all-day moves preserve exclusive event ends and inclusive work deadlines',()=>{
   assert.deepEqual(calendarMoveEdit({id:'e',kind:'event',start:'2026-11-02',end:'2026-11-05',allDay:true,etag:'v2'},2,90),{id:'e',etag:'v2',start:'2026-11-04',end:'2026-11-07',allDay:true})

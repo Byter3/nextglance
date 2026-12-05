@@ -10,7 +10,7 @@ export function readCardTaskEntry(workspace:Workspace,id:string,key:string):Card
 type CardTaskLookup = {tasks:Map<string,{record:WorkspaceRecord;key?:string;parentId?:string}>;byIdentity:Set<string>;neighbors:Map<string,Set<string>>}
 export function createCardTaskLookup(workspace:Workspace,records:WorkspaceRecord[],relations?:Relation[]):CardTaskLookup
 export function checklistTaskCandidates(input:{card:WorkspaceRecord;workspace:Workspace;records:WorkspaceRecord[];relations?:Relation[];pendingEdits?:State['pendingNativeEdits'];lookup?:CardTaskLookup}):Promise<ChecklistTaskCandidate[]>
-export function prepareCardTask(input:{card:WorkspaceRecord;workspace:Workspace;collectionId:string;title?:string;description?:string;start?:string;due?:string;tags?:string[];completed?:boolean;candidate?:ChecklistTaskCandidate;requestId?:string}):Promise<CardTaskEntry>
+export function prepareCardTask(input:{card:WorkspaceRecord;workspace:Workspace;collectionId:string;title?:string;description?:string;start?:string;due?:string;tags?:string[];completed?:boolean;candidate?:ChecklistTaskCandidate;requestId?:string;subtask?:boolean}):Promise<CardTaskEntry>
 export function prepareCardTaskBatch(state:Pick<State,'connection'|'workspace'|'records'>,cardId:string,entries:CardTaskEntry[],expectedAccount?:{serverUrl:string;username:string}):Promise<{workspace:Workspace;cardId:string;cardKey:string;entries:CardTaskEntry[];added:number}>
 export function completeCardTaskReceipt(workspace:Workspace,records:WorkspaceRecord[],cardId:string,entry:CardTaskEntry,task:WorkspaceRecord):{workspace:Workspace;linked:boolean}
 export function sameCardTaskReservation(a:CardTaskEntry,b:CardTaskEntry):boolean

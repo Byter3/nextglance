@@ -25,7 +25,7 @@ import CalendarAllDayDivider from './CalendarAllDayDivider.vue'
 import './calendar-density.css'
 import { creationSelection, type CreationRange, type CreationSelection } from '@nextspace/core/range-selection.mjs'
 import CalendarResizeGrips from './CalendarResizeGrips.vue'
-import { calendarCanResize, calendarMoveEdit, calendarPlanMove, type CalendarDragEdge } from '@nextspace/core/calendar-edit.mjs'
+import {matchesDragRecord,matchesDragPlan, calendarCanResize, calendarMoveEdit, calendarPlanMove, type CalendarDragEdge } from '@nextspace/core/calendar-edit.mjs'
 import type {TimelineDateEdit} from '@nextspace/core/timeline-edit.mjs'
 const isWeekend=useIsWeekend()
 const props=withDefaults(defineProps<{prefetchSavedDates?:boolean;resizeIntervals?:boolean;preferenceKey?:string;persistPresentation?:boolean;mode?:'day'|'week'|'month';contextCollapsed?:boolean;contextRecordIds?:string[];scopeId?:string;records:WorkspaceRecord[];plans:PlanSession[];days:Date[];anchor?:Date;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;embedded?:boolean;relatedIds?:string[];axis?:OverviewAxis;focusId?:string;contextTitle?:string;contextDetail?:string;activeDay?:string;hoveredId?:string|null;highlightedIds?:string[];relations?:Relation[]}>(),{mode:'week',scopeId:'all',embedded:false,relatedIds:()=>[],highlightedIds:()=>[],relations:()=>[]})
@@ -140,8 +140,21 @@ let suppressClickUntil=0
 function canMoveItem(item:CalendarItem){return item.planned?Boolean(props.canEditPlans&&props.plans.some(plan=>plan.id===item.id)):!item.record.readonly&&Boolean(props.canEditRecord?.(item.record))}
 function canResizeItem(item:CalendarItem){return props.resizeIntervals&&canMoveItem(item)&&(item.planned||calendarCanResize(item.record))}
 function beginMove(event:PointerEvent,item:CalendarItem,edge:CalendarDragEdge='move',armed=false){
-  if(event.button!==0||drag.value||newRange.value||!root.value||!canMoveItem(item))return
-  if(event.pointerType==='touch'&&!armed){touch.edit(event,{target:event.currentTarget as HTMLElement,eligible:()=>{const latest=props.records.find(record=>record.id===item.record.id);return Boolean(latest&&canMoveItem({...item,record:latest}))},arm:()=>beginMove(event,item,edge,true),move:moveItem,end:finishMove,cancel:cancelDrag});return}
+  if(event.button!==0||drag.value||newRange.value||!root.value)return
+  if(event.pointerType==='touch'&&!armed){
+    const pressed={...item.record}
+    const savedPlan=item.planned?props.plans.find(plan=>plan.id===item.id):undefined
+    const pressedPlan=savedPlan&&{...savedPlan}
+    const currentItem=()=>{
+      const latest=props.records.find(record=>record.id===pressed.id)
+      if(!matchesDragRecord(pressed,latest)||item.planned&&!matchesDragPlan(pressedPlan,props.plans.find(plan=>plan.id===item.id)))return
+      const current={...item,record:latest}
+      return canMoveItem(current)?current:undefined
+    }
+    touch.edit(event,{target:event.currentTarget as HTMLElement,eligible:()=>Boolean(currentItem()),arm:()=>{const current=currentItem();if(current)beginMove(event,current,edge,true)},move:moveItem,end:finishMove,cancel:cancelDrag})
+    return
+  }
+  if(!canMoveItem(item))return
   const first=root.value.querySelector<HTMLElement>(item.allDay?'.all-day-cell':'.calendar-day-track')
   if(!first)return
   const plan=item.planned?props.plans.find(plan=>plan.id===item.id):undefined
@@ -179,8 +192,8 @@ function finishMove(event:PointerEvent){
   if(!current.valid)return
   const latest=props.records.find(record=>record.id===current.item.record.id)
   const latestPlan=current.plan&&props.plans.find(plan=>plan.id===current.plan!.id)
-  if(current.planEdit&&props.canEditPlans&&latestPlan&&latestPlan.start===current.plan?.start&&latestPlan.end===current.plan?.end)emit('planEdit',current.planEdit)
-  else if(current.dateEdit&&latest&&!latest.readonly&&props.canEditRecord?.(latest)&&['etag','start','due','end','allDay'].every(field=>latest[field as keyof WorkspaceRecord]===current.item.record[field as keyof WorkspaceRecord]))emit('dateEdit',current.dateEdit)
+  if(current.planEdit&&props.canEditPlans&&matchesDragPlan(current.plan,latestPlan))emit('planEdit',current.planEdit)
+  else if(current.dateEdit&&matchesDragRecord(current.item.record,latest)&&!latest.readonly&&props.canEditRecord?.(latest))emit('dateEdit',current.dateEdit)
 }
 function movePointer(event:PointerEvent){if(drag.value)moveItem(event);else moveCreation(event)}
 function finishPointer(event:PointerEvent){if(drag.value)finishMove(event);else finishCreation(event)}
@@ -397,7 +410,7 @@ watch([()=>props.axis?.scrollLeft??canvas.scrollLeft.value,()=>days.value[0]?.ge
 watch(()=>props.focusId,id=>{if(id)void revealRecord(id)})
 watch(()=>[days.value[0]?.getTime(),days.value.length,props.canCreate],cancelCreation)
 watch(()=>[days.value[0]?.getTime(),days.value.length],()=>{cancelDrag();pointerId.value=null;focusId.value=null;emit('hover',null)})
-watch(()=>props.scopeId,()=>{touch.cancel();horizontalZoomWidth.value=undefined;allDayResize.reset()})
+watch([()=>props.scopeId,()=>props.preferenceKey],()=>{touch.cancel();cancelPointer();horizontalZoomWidth.value=undefined;allDayResize.reset()})
 watch(()=>props.mode,()=>{touch.cancel();horizontalZoomWidth.value=undefined;allDayResize.reset()})
 watch(()=>props.anchor?.getTime(),()=>touch.stopCoast())
 watch(renderedAllDayItems,()=>pinnedLabels.itemsChanged(allDayScroller.value),{flush:'post'})

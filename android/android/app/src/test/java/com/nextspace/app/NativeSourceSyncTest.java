@@ -297,6 +297,20 @@ public class NativeSourceSyncTest {
         assertNull(cache.prepareInventory(calendar,"a".repeat(64),"sync-token","one",List.of(new NativeResourceCache.Metadata(item.href(),"\"other\""))));
         assertNotNull(cache.prepareInventory(calendar,"a".repeat(64),"sync-token","one",List.of(new NativeResourceCache.Metadata(item.href(),item.etag()))));
     }
+    @Test public void deadlineWhileVerifyingLocalFilesPreservesTheLastCalendarToken()throws Exception{
+        var saved=cache();String properties="a".repeat(64);
+        var item=entry("dav",calendar,calendar+"event.ics","\"one\"","body");
+        saved.put(item);
+        saved.commitInventory(saved.prepareInventory(calendar,properties,"sync-token","token",
+                List.of(new NativeResourceCache.Metadata(item.href(),item.etag()))));
+        var checks=new AtomicLong();
+        var interrupted=new NativeResourceCache(temporary.getRoot(),"account",base,()->{
+            if(checks.incrementAndGet()==3)throw NativeSyncPolicy.failure("TIMEOUT","Test deadline.");
+        });
+        assertEquals("TIMEOUT",assertThrows(NativeLoginFlow.Failure.class,()->interrupted.verifiedInventory(calendar)).code);
+        assertNotNull(saved.reuseInventory(calendar,properties,"sync-token","token"));
+    }
+
     @Test public void denialCorruptResourceAndAccountReplacementInvalidateInventoryReuse()throws Exception{
         NativeResourceCache cache=cache();var item=entry("dav",calendar,calendar+"a.ics","\"a\"","body");cache.put(item);String properties="a".repeat(64);
         var proof=cache.prepareInventory(calendar,properties,"sync-token","one",List.of(new NativeResourceCache.Metadata(item.href(),item.etag())));cache.commitInventory(proof);assertNotNull(cache.reuseInventory(calendar,properties,"sync-token","one"));

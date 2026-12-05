@@ -1,6 +1,6 @@
 import {calendarItemWithClock,calendarTimedItems,calendarAllDayLayout} from './calendar-items.mjs'
 import {calendarTimedLayout} from './calendar-rendering.mjs'
-import {sourceColor} from './record-presentation.mjs'
+import {itemColor} from './record-presentation.mjs'
 
 const dateOnly=value=>typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)
 const addDay=(value,count)=>new Date(Date.parse(`${value}T12:00:00Z`)+count*86400000).toISOString().slice(0,10)
@@ -35,7 +35,7 @@ export function widgetCalendarGrid(records,plans,{today,timeZone='UTC',locale='e
   const native=records.map(record=>calendarItemWithClock(record,clock)).filter(Boolean)
   const allDay=calendarAllDayLayout(native,days,clock)
   const layout=calendarTimedLayout(calendarTimedItems(records,plans,native,clock),days,{clock})
-  const common=item=>({id:item.id,recordId:item.record.id,title:String(item.record.title||'').slice(0,500),color:sourceColor(item.record,collections),kind:item.record.kind})
+  const common=item=>({id:item.id,recordId:item.record.id,title:String(item.record.title||'').slice(0,500),color:itemColor(item.record,collections),kind:item.record.kind})
   // A repeated-hour interval can end earlier on the wall clock while its real
   // epoch duration stays positive. Show the shared clamped start as a marker.
   const timed=days.flatMap((day,dayIndex)=>(layout.get(+day)||[]).map(item=>({...common(item),dayIndex,startMinute:item.from,endMinute:item.to,lane:item.lane,laneCount:item.lanes,point:item.point||item.to===item.from,planned:item.planned})))

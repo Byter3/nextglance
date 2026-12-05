@@ -27,7 +27,7 @@ const sendXml=(res,body)=>send(res,xml(body),207,{'Content-Type':'application/xm
 const server=createServer(async(req,res)=>{
   try{
     const route=new URL(req.url,'http://localhost').pathname,method=req.method
-    if(route==='/fixture')return send(res,'<!doctype html><meta charset="utf-8"><title>Task IPC fixture</title><p>Isolated host fixture</p>',200,{'Content-Type':'text/html'})
+    if(['/fixture','/floating.html','/item.html'].includes(route))return send(res,'<!doctype html><meta charset="utf-8"><title>Task IPC fixture</title><p>Isolated host fixture</p>',200,{'Content-Type':'text/html'})
     const chunks=[];for await(const chunk of req)chunks.push(chunk)
     const body=Buffer.concat(chunks).toString('utf8');requests.push({route,method,body,headers:req.headers})
     assert.equal(req.headers.authorization,`Basic ${Buffer.from('fixture-login:fixture-password').toString('base64')}`)
@@ -57,9 +57,16 @@ const server=createServer(async(req,res)=>{
     if(method==='PROPFIND'){
       if(route==='/remote.php/dav/')return sendXml(res,row(route,`<d:current-user-principal><d:href>/remote.php/dav/principals/users/${user}/</d:href></d:current-user-principal>`))
       if(route===`/remote.php/dav/principals/users/${user}/`)return sendXml(res,row(route,`<c:calendar-home-set><d:href>${home}</d:href></c:calendar-home-set>`))
-      if(route===home||route===taskList)return sendXml(res,row(taskList,`${collectionProps}<cs:getctag>fixture-${taskRevision}</cs:getctag>`))
+      if(route===home||route===taskList){
+        const members=route===taskList && req.headers.depth==='1'?[...tasks].map(([href,value])=>row(href,`<d:resourcetype/><d:getcontenttype>text/calendar</d:getcontenttype><d:getetag>"task-${value.version}"</d:getetag>`)).join(''):''
+        return sendXml(res,row(taskList,`${collectionProps}<cs:getctag>fixture-${taskRevision}</cs:getctag>`)+members)
+      }
     }
-    if(method==='REPORT'&&route===taskList)return sendXml(res,[...tasks].map(([href,value])=>row(href,`<d:getetag>"task-${value.version}"</d:getetag><c:calendar-data>${xmlEscape(value.raw)}</c:calendar-data>`)).join(''))
+    if(method==='REPORT'&&route===taskList) {
+      const requested=Array.from(body.matchAll(/<(?:[\w-]+:)?href>([^<]+)<\/(?:[\w-]+:)?href>/g),match=>new URL(match[1],serverUrl).pathname)
+      const listed=requested.length?[...tasks].filter(([href])=>requested.includes(href)):[...tasks]
+      return sendXml(res,listed.map(([href,value])=>row(href,`<d:getetag>"task-${value.version}"</d:getetag><c:calendar-data>${xmlEscape(value.raw)}</c:calendar-data>`)).join(''))
+    }
     if(route.startsWith(taskList)&&route.endsWith('.ics')){
       const existing=tasks.get(route),etag=existing?`"task-${existing.version}"`:null
       if(method==='GET')return send(res,existing?.raw||'',existing?200:404,existing?{ETag:etag,'Content-Type':'text/calendar'}:{})
@@ -163,8 +170,26 @@ try{
   assert.equal(queuedTodo.getFirstPropertyValue('x-nextspace-request'),queuedId)
   assert.equal(queuedTodo.getFirstPropertyValue('description'),queued.description)
   assert.equal(queuedTodo.getFirstPropertyValue('categories'),'Studio')
+  // The actual child preload can create a task while the main window stays in the tray.
+  await invoke('refresh')
+  await invoke('createFloatingWindow',{title:'Fixture tasks',page:'list',scopeId:'all',options:{sourceMode:'selected',collectionIds:[collection.id],kinds:['task']}})
+  const child=app.windows().find(w=>w.url().endsWith('/floating.html'))??await app.waitForEvent('window',{predicate:w=>w!==page})
+  await child.waitForFunction(()=>window.floatingView)
+  await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/fixture')).hide())
+  const context=await child.evaluate(async()=>{const {config}=await window.floatingView.read();return window.floatingView.captureOptions(config.generation)})
+  assert.ok(context.records.some(record=>record.id===firstId))
+  assert.ok(context.remoteTypes.includes('task'))
+  const floated=await child.evaluate(async({collectionId,targetId})=>{
+    const port=window.floatingView,{config}=await port.read(),draft={type:'task',title:'Task from floating composer',content:'**Inline Markdown**',collectionId,tags:['Float'],dependencies:[{targetId,direction:'incoming'}]}
+    return port.captureSave(config.generation,draft)
+  },{collectionId:collection.id,targetId:firstId})
+  assert.ok(floated.createdRecordId);assert.equal(floated.warning,'')
+  assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/fixture')).isVisible()),false)
+  const afterFloating=await invoke('getState')
+  assert.ok(afterFloating.workspace.relations.some(edge=>edge.fromId===floated.createdRecordId && edge.toId===firstId && edge.type==='depends_on'))
+  assert.equal(tasks.size,4)
   assert.deepEqual(failures,[]);assert.deepEqual(errors,[])
-  console.log('PASS: Windows preload/IPC scopes Timeline checks and refresh, guards the active account, publishes compact queue progress, and restores a local task after restart without creating a duplicate. No UI build or live account used.')
+  console.log('PASS: Windows preload/IPC scopes Timeline checks and refresh, guards the active account, publishes compact queue progress, restores a local task after restart without a duplicate, and creates a tagged task with an incoming dependency from a floating window while the main window stays hidden. No UI build or live account used.')
 }finally{
   await app?.close().catch(()=>{})
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve))

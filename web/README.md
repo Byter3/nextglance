@@ -4,11 +4,11 @@ NextGlance is an app in Nextcloud's own navigation, using the account already si
 
 The illustrated guide covers Spaces, source groups, pages and platform differences. [Getting started](../docs/GETTING-STARTED.md)
 
-The 0.6.60 installable package is local at `web/release/NextGlance-0.6.60-Nextcloud.tar.gz`. The GitHub release with a downloadable server package is 0.6.56. Nextcloud 34.x and 35.x are the targets. Installation and live-session checks are pending on both versions. [Installation, update and rollback](DEPLOYMENT.md) · [Package checksums](../docs/RELEASES.md) · [0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+The 0.6.61 installable package is local at `web/release/NextGlance-0.6.61-Nextcloud.tar.gz`. The GitHub release with a downloadable server package is 0.6.56. Nextcloud 34.x and 35.x are the targets. Installation and live-session checks are pending on both versions. [Installation, update and rollback](DEPLOYMENT.md) · [Package checksums](../docs/RELEASES.md) · [0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 In 0.6.60 the Board renders long columns in windows as you scroll. Saving an existing note reuses the other displayed items. Browser fixture results and the remaining live-server checks are recorded in the [parity ledger](../specs/FEATURE_PARITY.md).
 
-Open **Notes** after **List**. Use **Quick note** to save directly to Nextcloud Notes. Enter a folder such as `Projects/Reviews` to file it in a nested category. You can apply Nextcloud Files tags during creation and filter the page by folder, favorite or tag. Opening a note loads its current text. If assigning tags fails after a note was created, retry the tags on the saved note.
+Open **Notes** after **List**. Use **Quick note** to save directly to Nextcloud Notes. Enter a folder such as `Projects/Reviews` to file it in a nested category. You can apply Nextcloud Files tags during creation and filter the page by folder, favorite or tag. The folder pane includes parent folders. Each opaque note tile shows its chosen colour and readable attached work. Opening a note loads its current text into the same formatted editor used elsewhere, with coloured highlighting for notes. If assigning tags fails after a note was created, retry the tags on the saved note.
 
 ## Architecture
 
@@ -23,9 +23,9 @@ You can add incoming and outgoing dependencies when creating a Task or Deck card
 
 Calendar supports Busy and Free availability and daily, weekly, monthly and yearly repeat presets. An editable series opens with its original start and end dates, even when you select a later occurrence.
 
-The item side panel uses labeled icons for **Details**, **Schedule**, **Links** and **Attachments** when available. Open a Deck card’s **Comments** tab to read its discussion, including on read-only boards. **Load older comments** shows the next page. **Refresh** checks for new comments.
+The item side panel uses labeled icons for **Details**, **Schedule**, **Dependencies** and **Attachments** when available. Open a Deck card’s **Comments** tab to read its discussion, including on read-only boards. **Load older comments** shows the next page. **Refresh** checks for new comments.
 
-On Timeline, a task created from a card checklist appears under its parent. Use **Links** to manage subtasks and dependencies independently. For example, an external approval can block the card and keep its own row. The List page groups work by due date. Select a group heading to fold or expand it.
+On Timeline, a task created from a card checklist appears under its parent. Use **Dependencies** to manage subtasks and dependencies independently. For example, an external approval can block the card and keep its own row. The List page groups work by due date. Select a group heading to fold or expand it.
 
 Calendar starts with the recent period. Navigating to older or later dates loads that period on demand, including the edges of a month grid. These requests read Calendar only; they do not reload Tasks or Deck or download the intervening years. The page retains its recent data and one additional date range in memory. A failed or incomplete read remains retryable. Refresh and session expiry invalidate that extra coverage.
 

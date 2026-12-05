@@ -7,6 +7,8 @@ import {inTimelineWindow,preserveTimelineScroll,timelineManualRefreshAvailable,t
 import {linkedNavigation} from '@nextspace/core/linked-navigation.mjs'
 import {dependencyGroups} from '@nextspace/core/dependency-groups.mjs'
 import {timelineSubtasks} from '@nextspace/core/subtasks.mjs'
+import {creationPeerDependency} from '@nextspace/core/relation-picker.mjs'
+import {noteFolderPaths} from '@nextspace/core/notes-view.mjs'
 import {inspectorTabs} from '@nextspace/core/inspector-navigation.mjs'
 import {canReadCardComments} from '@nextspace/core/card-comments.mjs'
 import {calendarDateWindow,calendarLaneWindow} from '@nextspace/core/calendar-rendering.mjs'
@@ -100,6 +102,8 @@ const operations = new Map([
     return output(view.rows.map(row=>({type:row.type,title:row.title,...(row.statusLabel?{status:row.statusLabel}:{})})))
   }}],
   ['widget.appearance',{fields:[],run:state=>output(widgetAppearance(state))}],
+  ['dependency.createPeer',{fields:[],run:state=>output(creationPeerDependency(state.id,state.side))}],
+  ['notes.folderPaths',{fields:[],run:state=>output(noteFolderPaths(state.paths))}],
   ['inspector.tabs',{fields:[],run:state=>output(inspectorTabs(state.kind))}],
   ['inspector.canReadComments',{fields:[],run:state=>output(canReadCardComments(state,state.card))}],
   ['timeline.subtaskParents',{fields:[],run:state=>output(Object.fromEntries(timelineSubtasks(state.groups,state.relations).parentByTask))}],

@@ -30,6 +30,25 @@ public class NativeWidgetPresentationTest {
         throw new AssertionError("Missing widget view: "+id);
     }
     private int dp(Element e,String key){return Integer.parseInt(attr(e,key).replace("dp",""));}
+    @Test public void stickyUsesItsOpaqueNoteColorAndReadableTextInEitherTheme(){
+        var dark=NativeWidgetPresentation.noteColors(object("{\"color\":\"#101010\"}"),false);
+        assertEquals(0xff101010,dark.surface());
+        assertEquals(0xffffffff,dark.title());
+        assertEquals(0xffffffff,dark.excerpt());
+        var light=NativeWidgetPresentation.noteColors(object("{\"color\":\"#fffbf0\"}"),true);
+        assertEquals(0xfffffbf0,light.surface());
+        assertEquals(0xff000000,light.title());
+        assertEquals(NativeWidgetPresentation.noteColors(object("{}"),false),
+                NativeWidgetPresentation.noteColors(object("{\"color\":\"transparent\"}"),false));
+    }
+    @Test public void noteRunsKeepInlineStylesAndBoundThePreviewFromOldAndNewSnapshots(){
+        var row=object("{\"noteRuns\":[{\"text\":\"Review\",\"bold\":true,\"highlight\":\"green\"},{\"text\":\" next\",\"italic\":true,\"code\":true}]}");
+        var runs=NativeWidgetPresentation.noteRuns(row);
+        assertEquals(new NativeWidgetPresentation.NoteRun("Review",true,false,false,0xffa9e3b4),runs.get(0));
+        assertEquals(new NativeWidgetPresentation.NoteRun(" next",false,true,true,0),runs.get(1));
+        var old=new JsonObject();old.addProperty("summary","x".repeat(239)+"\ud83d\udcc5");
+        assertEquals(239,NativeWidgetPresentation.noteRuns(old).get(0).text().length());
+    }
     @Test public void pageAndKindChooseDistinctPresentationWithoutChangingRows(){
         JsonObject event=object("{\"type\":\"item\",\"kind\":\"event\",\"title\":\"Review\"}");
         assertEquals(NativeWidgetPresentation.Style.BOOKING,NativeWidgetPresentation.row(event,"calendar").style());

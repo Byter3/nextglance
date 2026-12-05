@@ -21,7 +21,7 @@ export function reduceTouchGesture(previous,event){
   const effects=[]
   if(event.type==='cancel')return {state:touchGestureState(),effects:[{type:'cancelEdit'},{type:'suppressClick'}]}
   if(event.type==='hold'){
-    if(state.mode==='pending'&&event.eligible&&event.now-state.startedAt>=TOUCH_HOLD_MS){state.mode='armed-edit';effects.push({type:'arm'})}
+    if(state.mode==='pending'&&event.eligible&&(event.platformConfirmed||event.now-state.startedAt>=TOUCH_HOLD_MS)){state.mode='armed-edit';effects.push({type:'arm'})}
     return {state,effects}
   }
   const point={id:event.id,x:event.x,y:event.y}
@@ -40,8 +40,14 @@ export function reduceTouchGesture(previous,event){
   }
   if(index<0)return {state,effects}
   state.points[index]=point
+  const beyondSlop=state.mode==='pending'&&Math.hypot(point.x-state.origin.x,point.y-state.origin.y)>TOUCH_SLOP
+  if(state.mode==='pending'&&event.eligible&&event.now-state.startedAt>=TOUCH_HOLD_MS&&
+      (event.type==='move'||(event.type==='up'&&beyondSlop))){
+    state.mode='armed-edit'
+    effects.push({type:'arm'})
+  }
   if(event.type==='move'){
-    if(state.mode==='pending'&&Math.hypot(point.x-state.origin.x,point.y-state.origin.y)>TOUCH_SLOP){state.mode='pan';state.last=state.origin}
+    if(state.mode==='pending'&&beyondSlop){state.mode='pan';state.last=state.origin}
     if(state.mode==='pan')effects.push({type:'pan',dx:point.x-state.last.x,dy:point.y-state.last.y},{type:'suppressClick'})
     if(state.mode==='pinch'){
       const axes=touchPinchAxes(state.pinch.separation||{x:0,y:0},separation(state.points),state.pinch.axes)
@@ -59,7 +65,10 @@ export function reduceTouchGesture(previous,event){
       }else effects.push({type:'tap',point})
     }
     if(state.mode==='pan')effects.push({type:'panEnd'},{type:'suppressClick'})
-    if(state.mode==='armed-edit')effects.push({type:'editEnd',point},{type:'suppressClick'})
+    if(state.mode==='armed-edit'){
+      if(point.x!==state.last.x||point.y!==state.last.y)effects.push({type:'editMove',point})
+      effects.push({type:'editEnd',point},{type:'suppressClick'})
+    }
     if(state.mode==='pinch'||state.mode==='suppressed')effects.push({type:'suppressClick'})
     state.points.splice(index,1)
     state=state.points.length?{...state,mode:'suppressed'}:touchGestureState()

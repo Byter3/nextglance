@@ -52,7 +52,22 @@ final class NativeHeadlessProjector implements AutoCloseable {
         if(Build.VERSION.SDK_INT<26){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
         // Download jobs can overlap. The projection must read the previous
         // source family's committed archive before replacing the shared cache.
-        return NativeSyncRuntime.projectBackgroundSources(guard, () -> projectSources(kind,engine));
+        try {
+            return NativeSyncRuntime.projectBackgroundSources(guard, () -> projectSources(kind,engine));
+        } catch (Exception failure) {
+            throw projectionFailure(failure);
+        }
+    }
+
+    static NativeLoginFlow.Failure projectionFailure(Exception failure) {
+        Throwable cause=failure;
+        while(cause instanceof java.util.concurrent.ExecutionException && cause.getCause()!=null)cause=cause.getCause();
+        if(cause instanceof NativeLoginFlow.Failure known)return known;
+        if(cause instanceof java.util.concurrent.TimeoutException)
+            return NativeSyncPolicy.failure("TIMEOUT","Processing the downloaded records reached the background time limit. Saved downloads are kept for the next check.");
+        if(cause instanceof InterruptedException || cause instanceof java.util.concurrent.CancellationException)
+            return NativeSyncPolicy.failure("CANCELLED","The background check was interrupted while preparing the saved view.");
+        return NativeSyncPolicy.failure("PROJECTION_FAILED","Android could not prepare the saved view from its local data. The previous view is available and the background check will retry.");
     }
 
     boolean useForegroundDav(String discovery,int collections) throws Exception {
@@ -153,7 +168,11 @@ final class NativeHeadlessProjector implements AutoCloseable {
                     result=evaluate(active,script,input,cache,revisions,kind,key,engine.missingDavBodies(missing),null);
                 }
             }
-            if(!result.get("complete").getAsBoolean()){NativeSyncRuntime.projection(session,kind,"incomplete",null);return false;}
+            if(!result.get("complete").getAsBoolean()){
+                if("CACHE_MISSING".equals(NativeWidgetPolicy.text(result,"code","")))
+                    throw NativeSyncPolicy.failure("CACHE_MISSING","Open NextGlance to finish saving the first source view on this device.");
+                throw NativeSyncPolicy.failure("PROJECTION_FAILED","The downloaded records could not yet form a complete saved view. The previous view is available and the background check will retry.");
+            }
             final JsonObject publication=result;
             if(planNotes){
                 if(!key.equals(result.get("accountKey").getAsString()))throw NativeSyncPolicy.failure("SECURITY","Notes scope changed.");
@@ -191,7 +210,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
         } finally {close();}
     }
     private JsonObject evaluate(NativeJavascriptRuntime active,String script,JsonObject input,NativeCacheFile cache,Map<String,String> revisions,String kind,String key,List<NativeSyncPolicy.Locator> bodies,NativeSyncEngine verifiedDeck)throws Exception{
-        return NativeProjectionCacheFiles.evaluate(input,revisions,key,NativeLoginFlow.digest("launch\0"+key),
+        return NativeProjectionCacheFiles.evaluate(input,revisions,key,NativeLoginFlow.digest("launch\0"+key),NativeLoginFlow.digest("metadata\0"+key),
                 path->cache.stat(path,guard::check),selected->{
             String output=NativeProjectionPayload.evaluate(session.context().getCacheDir(),input,
                     slots -> localInputBytes+=NativeProjectionCacheFiles.write(slots,cache,selected,guard::check),

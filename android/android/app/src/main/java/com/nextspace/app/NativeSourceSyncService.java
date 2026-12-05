@@ -90,7 +90,7 @@ public final class NativeSourceSyncService extends JobService {
                     String collection=engine!=null&&engine.deniedCollection()!=null?engine.deniedCollection():deniedCollection;
                     try{projector.deny(kind,denied.code,"AUTH".equals(denied.code)?null:collection);}catch(Exception purgeFailure){/* Launch invalidation precedes projection; original denial remains visible. */}
                 }
-                retry=!cancelled.get()&&(!(error instanceof NativeLoginFlow.Failure known)||java.util.Set.of("TIMEOUT","NETWORK","NEXTCLOUD","CONFLICT").contains(known.code));
+                retry=!cancelled.get()&&(!(error instanceof NativeLoginFlow.Failure known)||java.util.Set.of("TIMEOUT","NETWORK","NEXTCLOUD","CONFLICT","PROJECTION_FAILED").contains(known.code));
                 if (session != null && !cancelled.get()) try { NativeSyncRuntime.finished(session, kind, error); } catch (Exception stale) { /* A replaced account must not receive the old job's state. */ }
             } finally {
                 if(attempt!=null && java.util.Set.of("dav","deck","notes").contains(kind)) {
@@ -115,7 +115,7 @@ public final class NativeSourceSyncService extends JobService {
     }
     static String logOutcome(Exception error) {
         return error instanceof NativeLoginFlow.Failure failure && failure.code != null && java.util.Set.of("AUTH","PERMISSION","NEXTCLOUD","NETWORK",
-                "TIMEOUT","CANCELLED","CONFLICT","FORMAT","LIMIT","VALIDATION","CACHE_READ","CACHE_WRITE","HEADLESS_UNAVAILABLE").contains(failure.code)
+                "TIMEOUT","CANCELLED","CONFLICT","FORMAT","LIMIT","VALIDATION","CACHE_READ","CACHE_WRITE","CACHE_MISSING","PROJECTION_FAILED","HEADLESS_UNAVAILABLE").contains(failure.code)
                         ? failure.code : "ERROR";
     }
     @Override public boolean onStartJob(JobParameters parameters) {

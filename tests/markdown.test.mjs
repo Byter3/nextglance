@@ -1,6 +1,20 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {markdownTasks,toggleMarkdownTask,markdownVisualIssue,markdownEquivalent} from '@nextspace/core/markdown.mjs'
+import {markdownTasks,toggleMarkdownTask,markdownVisualIssue,markdownEquivalent,markdownNoteTitle} from '@nextspace/core/markdown.mjs'
+import {readHighlight} from '@nextspace/core/markdown-highlights.mjs'
+
+test('named inline highlights retain nested formatting and reject custom HTML attributes',()=>{
+  const body='<mark data-color="green">**Review**</mark>'
+  assert.equal(readHighlight(body).color,'green')
+  assert.equal(markdownVisualIssue(body),'')
+  assert.equal(markdownEquivalent(body,'<mark data-color="green">__Review__</mark>'),true)
+  assert.equal(markdownEquivalent(body,body.replace('green','pink')),false)
+  assert.equal(markdownNoteTitle('# '+body+' checklist\nNext line'),'Review checklist')
+  for(const other of ['<mark data-color="chartreuse">x</mark>','<mark style="background:red">x</mark>','<mark data-color="pink" onclick="x">x</mark>']){
+    assert.equal(readHighlight(other),undefined)
+    assert.ok(markdownVisualIssue(other))
+  }
+})
 
 test('checklist toggles change only the selected character, preserving CRLF and duplicate labels',()=>{
   const body='# Work\r\n\r\n- [ ] Same\r\n- [X] Same\r\n'

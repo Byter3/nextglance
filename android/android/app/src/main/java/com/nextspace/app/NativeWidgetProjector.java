@@ -87,7 +87,7 @@ final class NativeWidgetProjector {
             Map<String,String> filesUsed=new LinkedHashMap<>(revisions);
             filesUsed.keySet().removeIf(path->path.startsWith(launch)||indexed&&path.startsWith(archive));
             NativeProjectionPayload.Fields rows = indexed ? (writer, count) -> NativeWidgetIndex.write(index, saved, writer, count) : null;
-            JsonObject result = NativeProjectionCacheFiles.evaluate(input,filesUsed,key,null,path->cache.stat(path,guard::check),selected->
+            JsonObject result = NativeProjectionCacheFiles.evaluate(input,filesUsed,key,null,NativeLoginFlow.digest("metadata\0"+key),path->cache.stat(path,guard::check),selected->
                 NativeProjectionPayload.evaluate(context.getCacheDir(), input,
                 slots -> NativeProjectionCacheFiles.write(slots, cache, selected, guard::check), rows, stream -> {
                     NativeJavascriptRuntime.Remaining remaining = () -> { guard.check(); return deadline-SystemClock.elapsedRealtime(); };

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue'
-import { Bold, Italic, Heading2, List, ListOrdered, ListTodo, Quote, Code2, Link, Table2, Undo2, Redo2 } from 'lucide-vue-next'
+import { Highlighter, Bold, Italic, Heading2, List, ListOrdered, ListTodo, Quote, Code2, Link, Table2, Undo2, Redo2 } from 'lucide-vue-next'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from '@tiptap/markdown'
@@ -9,16 +9,18 @@ import TaskItem from '@tiptap/extension-task-item'
 import { TableKit } from '@tiptap/extension-table'
 import DOMPurify from 'dompurify'
 import { markdownEquivalent, markdownVisualIssue } from '@nextspace/core/markdown.mjs'
-import MarkdownContent from './MarkdownContent.vue'
+import {highlightColors} from '@nextspace/core/markdown-highlights.mjs'
+import {NoteHighlight} from './note-highlight'
+import './markdown-highlights.css'
 
-const props=withDefaults(defineProps<{modelValue:string;label?:string;disabled?:boolean;placeholder?:string;rows?:number;pinToolbar?:boolean}>(),{label:'Markdown',disabled:false,placeholder:'Write a description…',rows:12})
+const props=withDefaults(defineProps<{modelValue:string;label?:string;disabled?:boolean;placeholder?:string;rows?:number;pinToolbar?:boolean;allowHighlight?:boolean;maxLength?:number;autofocus?:boolean}>(),{label:'Markdown',disabled:false,placeholder:'Write a description…',rows:12})
 const emit=defineEmits<{'update:modelValue':[value:string];link:[url:string]}>()
-type Mode='visual'|'source'|'preview'
 type Action='bold'|'italic'|'heading'|'bullet'|'numbered'|'task'|'quote'|'code'|'link'|'table'|'undo'|'redo'
-const textarea=ref<HTMLTextAreaElement>(),mode=ref<Mode>('visual'),visualIssue=ref('')
+const visualIssue=ref(''),lengthNotice=ref(''),paletteOpen=ref(false)
+const literalFocused=ref(false),showLiteral=computed(()=>Boolean(visualIssue.value)||literalFocused.value)
 const sourceBody=computed({get:()=>props.modelValue,set:value=>emit('update:modelValue',value)})
 const linkOpen=ref(false),linkUrl=ref(''),linkError=ref('')
-const id=useId(),inputId=`markdown-input-${id}`,visualId=`markdown-visual-${id}`,sourceId=`markdown-source-${id}`,previewId=`markdown-preview-${id}`
+const id=useId(),inputId=`markdown-input-${id}`,visualId=`markdown-visual-${id}`,paletteId=`markdown-colors-${id}`
 let loading=false,lastVisualEmission:string|undefined,originalBody='',originalDocument:Editor['state']['doc']|undefined
 let compositionChanged=false,modelDuringComposition:string|undefined
 function safePastedHTML(html:string){
@@ -27,8 +29,8 @@ function safePastedHTML(html:string){
   return DOMPurify.sanitize(defanged,{USE_PROFILES:{html:true},FORBID_TAGS:['img','iframe','video','audio','source','object','embed','link','script','style'],FORBID_ATTR:['style','src','srcset','poster','background']})
 }
 const richEditor=useEditor({
-  extensions:[StarterKit.configure({underline:false,trailingNode:false,link:{openOnClick:false,autolink:false,linkOnPaste:false}}),TaskList,TaskItem.configure({nested:true,HTMLAttributes:{'data-type':'taskItem'}}),TableKit.configure({table:{resizable:false}}),Markdown.configure({markedOptions:{gfm:true,breaks:true}})],
-  content:'',editable:!props.disabled,
+  extensions:[NoteHighlight,StarterKit.configure({underline:false,trailingNode:false,link:{openOnClick:false,autolink:false,linkOnPaste:false}}),TaskList,TaskItem.configure({nested:true,HTMLAttributes:{'data-type':'taskItem'}}),TableKit.configure({table:{resizable:false}}),Markdown.configure({markedOptions:{gfm:true,breaks:true}})],
+  content:'',editable:!props.disabled,autofocus:props.autofocus?'end':false,
   editorProps:{
     attributes:{class:'markdown-rich-text',role:'textbox','aria-label':`${props.label} formatted text`,'aria-multiline':'true',spellcheck:'true',autocapitalize:'off'},
     transformPastedHTML:safePastedHTML,
@@ -50,7 +52,7 @@ const richEditor=useEditor({
     },
   },
   onUpdate:({editor,transaction})=>{
-    if(loading||props.disabled||mode.value!=='visual'||!transaction.docChanged)return
+    if(loading||props.disabled||showLiteral.value||!transaction.docChanged)return
     if(editor.view.composing){compositionChanged=true;return}
     compositionChanged=false;modelDuringComposition=undefined
     publishVisual(editor)
@@ -58,6 +60,12 @@ const richEditor=useEditor({
 })
 function publishVisual(editor:Pick<Editor,'state'|'getMarkdown'>){
   const value=originalDocument&&editor.state.doc.eq(originalDocument)?originalBody:editor.getMarkdown()
+  if(props.maxLength && value.length>Math.max(props.maxLength,props.modelValue.length)){
+    lengthNotice.value=`The text limit is ${props.maxLength.toLocaleString()} characters.`
+    loadVisual(props.modelValue)
+    return
+  }
+  lengthNotice.value=''
   if(value===(lastVisualEmission??props.modelValue))return
   lastVisualEmission=value;emit('update:modelValue',value)
 }
@@ -73,73 +81,19 @@ function loadVisual(body:string){
       originalDocument=editor.state.doc
     }
     originalBody=body;visualIssue.value=issue
-    if(issue&&mode.value==='visual')mode.value='source'
     editor.setEditable(!props.disabled&&!issue,false)
   }catch{
     visualIssue.value='This description needs Markdown source to preserve its formatting.'
-    mode.value='source';editor.setEditable(false,false)
+    editor.setEditable(false,false)
   }finally{loading=false}
 }
 watch([richEditor,()=>props.modelValue],([editor,body])=>{
   if(!editor)return
   if(body===lastVisualEmission){lastVisualEmission=undefined;return}
-  if(editor.view.composing&&mode.value==='visual'){modelDuringComposition=body;return}
+  if(editor.view.composing&&!visualIssue.value){modelDuringComposition=body;return}
   loadVisual(body)
 },{immediate:true,flush:'post'})
 watch(()=>props.disabled,value=>richEditor.value?.setEditable(!value&&!visualIssue.value,false))
-function selection(){
-  const input=textarea.value,value=input?.value??props.modelValue
-  return {value,start:input?.selectionStart??value.length,end:input?.selectionEnd??value.length}
-}
-async function edit(start:number,end:number,replacement:string,selectStart=start+replacement.length,selectEnd=selectStart){
-  if(props.disabled)return
-  const value=textarea.value?.value??props.modelValue
-  emit('update:modelValue',value.slice(0,start)+replacement+value.slice(end))
-  await nextTick()
-  textarea.value?.focus()
-  textarea.value?.setSelectionRange(selectStart,selectEnd)
-}
-function wrap(marker:string,placeholder:string){
-  const {value,start,end}=selection(),chosen=value.slice(start,end)
-  const exactMarker=(part:string)=>part.startsWith(marker)&&part.endsWith(marker)&&part.length>=marker.length*2&&(marker!=='*'||!part.startsWith('**')&&!part.endsWith('**'))
-  if(exactMarker(chosen)){
-    const text=chosen.slice(marker.length,-marker.length)
-    void edit(start,end,text,start,start+text.length)
-  }else if(value.slice(start-marker.length,start)===marker&&value.slice(end,end+marker.length)===marker&&(marker!=='*'||value[start-2]!=='*'&&value[end+1]!=='*')){
-    void edit(start-marker.length,end+marker.length,chosen,start-marker.length,end-marker.length)
-  }else{
-    const text=chosen||placeholder
-    void edit(start,end,marker+text+marker,start+marker.length,start+marker.length+text.length)
-  }
-}
-function prefixLines(kind:'heading'|'bullet'|'numbered'|'task'|'quote'){
-  const {value,start,end}=selection(),lineStart=start===0?0:value.lastIndexOf('\n',start-1)+1
-  const edge=end>start&&value[end-1]==='\n'?end-1:end,nextBreak=value.indexOf('\n',edge),lineEnd=nextBreak<0?value.length:nextBreak
-  const lines=value.slice(lineStart,lineEnd).split('\n')
-  const marker={heading:/^##\s+/,bullet:/^[-*+]\s+(?!\[[ xX]\]\s)/,numbered:/^\d+[.)]\s+/,task:/^[-*+]\s+\[[ xX]\]\s+/,quote:/^>\s?/}[kind]
-  const remove=lines.every(line=>marker.test(line.trimStart()))
-  const changed=lines.map((line,index)=>{
-    const indent=/^\s*/.exec(line)?.[0]||'',text=line.slice(indent.length)
-    if(remove)return indent+text.replace(marker,'')
-    const clean=kind==='heading'?text.replace(/^#{1,6}\s+/,''):kind==='quote'?text:text.replace(/^(?:[-*+]|\d+[.)])\s+(?:\[[ xX]\]\s+)?/,'')
-    const prefix={heading:'## ',bullet:'- ',numbered:`${index+1}. `,task:'- [ ] ',quote:'> '}[kind]
-    return indent+prefix+clean
-  }).join('\n')
-  void edit(lineStart,lineEnd,changed,start===end?lineStart+changed.length:lineStart,lineStart+changed.length)
-}
-function codeBlock(){
-  const {value,start,end}=selection(),text=value.slice(start,end)||'code'
-  const longest=Math.max(0,...(text.match(/`+/g)||[]).map(run=>run.length)),fence='`'.repeat(Math.max(3,longest+1))
-  const before=start>0&&value[start-1]!=='\n'?'\n':'',after=end<value.length&&value[end]!=='\n'?'\n':''
-  const replacement=`${before}${fence}\n${text}\n${fence}${after}`,contentStart=start+before.length+fence.length+1
-  void edit(start,end,replacement,contentStart,contentStart+text.length)
-}
-function insertLink(){
-  const {value,start,end}=selection(),chosen=value.slice(start,end),isUrl=/^https?:\/\/\S+$/i.test(chosen)
-  const text=isUrl?'link text':chosen.replace(/\n/g,' ').replace(/]/g,'\\]')||'link text',url=isUrl?chosen:'https://'
-  const replacement=`[${text}](${url})`,selectionStart=isUrl?start+1:start+text.length+3
-  void edit(start,end,replacement,selectionStart,selectionStart+(isUrl?text.length:url.length))
-}
 const tools:{label:string;icon:typeof Bold;action:Action}[]=[
   {label:'Bold',icon:Bold,action:'bold'},{label:'Italic',icon:Italic,action:'italic'},
   {label:'Heading',icon:Heading2,action:'heading'},{label:'Bulleted list',icon:List,action:'bullet'},
@@ -150,19 +104,10 @@ const tools:{label:string;icon:typeof Bold;action:Action}[]=[
 ]
 function active(action:Action){
   const names:Partial<Record<Action,string>>={bold:'bold',italic:'italic',heading:'heading',bullet:'bulletList',numbered:'orderedList',task:'taskList',quote:'blockquote',code:'codeBlock',link:'link',table:'table'}
-  return mode.value==='visual'&&Boolean(names[action]&&richEditor.value?.isActive(names[action]!))
+  return !visualIssue.value&&Boolean(names[action]&&richEditor.value?.isActive(names[action]!))
 }
 function run(action:Action){
-  if(props.disabled||mode.value==='preview')return
-  if(mode.value==='source'){
-    if(action==='bold')wrap('**','bold text')
-    else if(action==='italic')wrap('*','italic text')
-    else if(action==='code')codeBlock()
-    else if(action==='link')insertLink()
-    else if(action==='table'){const {start,end}=selection();void edit(start,end,'\n| Column 1 | Column 2 |\n| --- | --- |\n| Content | Content |\n')}
-    else if(action!=='undo'&&action!=='redo')prefixLines(action)
-    return
-  }
+  if(props.disabled)return
   const editor=richEditor.value
   if(!editor||visualIssue.value)return
   const chain=editor.chain().focus()
@@ -186,55 +131,46 @@ function applyLink(){
   if(href)chain?.setLink({href}).run();else chain?.unsetLink().run()
   linkOpen.value=false
 }
-function shortcuts(event:KeyboardEvent){
-  if(props.disabled||event.altKey||!event.ctrlKey&&!event.metaKey)return
-  if(event.key.toLowerCase()==='b'){event.preventDefault();wrap('**','bold text')}
-  if(event.key.toLowerCase()==='i'){event.preventDefault();wrap('*','italic text')}
-}
-function tabKeys(event:KeyboardEvent){
-  if(!['ArrowLeft','ArrowRight','Home','End'].includes(event.key))return
-  event.preventDefault()
-  const modes:Mode[]=visualIssue.value?['source','preview']:['visual','source','preview'],index=modes.indexOf(mode.value)
-  mode.value=event.key==='Home'?modes[0]!:event.key==='End'?'preview':modes[(index+(event.key==='ArrowRight'?1:-1)+modes.length)%modes.length]!
-  const tabs=event.currentTarget as HTMLElement
-  void nextTick(()=>tabs.querySelector<HTMLButtonElement>(`[data-mode="${mode.value}"]`)?.focus())
+function highlight(color?:typeof highlightColors[number]){
+  if(props.disabled||visualIssue.value)return
+  const chain=richEditor.value?.chain().focus()
+  if(color)chain?.setMark('noteHighlight',{color}).run()
+  else chain?.unsetMark('noteHighlight').run()
+  paletteOpen.value=false
 }
 </script>
 
 <template>
   <section class="markdown-editor" :class="{'is-disabled':disabled,'markdown-editor-pinned':pinToolbar}">
     <header class="markdown-editor-header">
-      <label :for="mode==='source'?inputId:undefined">{{label}}</label>
-      <div class="markdown-editor-tabs" role="tablist" :aria-label="`${label} mode`" @keydown="tabKeys">
-        <button type="button" role="tab" data-mode="visual" :aria-selected="mode==='visual'" :aria-controls="visualId" :tabindex="mode==='visual'?0:-1" :disabled="Boolean(visualIssue)" @click="mode='visual'">Formatted</button>
-        <button type="button" role="tab" data-mode="source" :aria-selected="mode==='source'" :aria-controls="sourceId" :tabindex="mode==='source'?0:-1" @click="mode='source'">Markdown</button>
-        <button type="button" role="tab" data-mode="preview" :aria-selected="mode==='preview'" :aria-controls="previewId" :tabindex="mode==='preview'?0:-1" @click="mode='preview'">Preview</button>
-      </div>
+      <label :for="showLiteral?inputId:visualId">{{label}}</label>
     </header>
-    <p v-if="visualIssue" class="markdown-editor-notice">{{visualIssue}} Your original text is unchanged until you edit it.</p>
-    <div class="markdown-editor-toolbar" role="toolbar" aria-label="Markdown formatting">
-      <button v-for="tool in tools" :key="tool.label" type="button" :aria-label="tool.label" :aria-controls="mode==='visual'?visualId:inputId" :aria-pressed="active(tool.action)" :title="tool.label" :disabled="disabled||mode==='preview'||mode==='source'&&(tool.action==='undo'||tool.action==='redo')" @mousedown.prevent @click="run(tool.action)"><component :is="tool.icon" :size="17" aria-hidden="true"/></button>
+    <p v-if="lengthNotice" role="alert" class="markdown-editor-notice">{{lengthNotice}}</p>
+    <p v-if="showLiteral" class="markdown-editor-notice">This text uses formatting the editor cannot represent. You can edit the original Markdown here.</p>
+    <div v-else class="markdown-editor-toolbar" role="toolbar" aria-label="Markdown formatting">
+      <button v-for="tool in tools" :key="tool.label" type="button" :aria-label="tool.label" :aria-controls="visualId" :aria-pressed="active(tool.action)" :title="tool.label" :disabled="disabled" @mousedown.prevent @click="run(tool.action)"><component :is="tool.icon" :size="17" aria-hidden="true"/></button>
+      <button v-if="allowHighlight" type="button" aria-label="Text highlighter" title="Text highlighter" :aria-expanded="paletteOpen" :aria-controls="paletteId" :disabled="disabled" @mousedown.prevent @click="paletteOpen=!paletteOpen"><Highlighter :size="17"/></button>
+      <div v-if="allowHighlight&&paletteOpen" :id="paletteId" class="highlight-palette" role="group" aria-label="Highlight color">
+        <button v-for="color in highlightColors" :key="color" type="button" :aria-label="'Highlight '+color" :title="color" :data-color="color" :aria-pressed="richEditor?.isActive('noteHighlight',{color})" @mousedown.prevent @click="highlight(color)"><span/></button>
+        <button type="button" class="clear-highlight" @mousedown.prevent @click="highlight()">Remove highlight</button>
+      </div>
     </div>
-    <div v-if="linkOpen&&mode==='visual'" class="markdown-link-form">
+    <div v-if="linkOpen&&!visualIssue" class="markdown-link-form">
       <label>Link URL<input v-model="linkUrl" type="text" inputmode="url" aria-label="Link URL" :disabled="disabled" @keydown.enter.prevent="applyLink" @keydown.esc="linkOpen=false"/></label>
       <button type="button" class="button small" :disabled="disabled" @click="applyLink">Apply link</button><button type="button" class="text-button" @click="linkOpen=false">Cancel</button>
       <p v-if="linkError" role="alert">{{linkError}}</p>
     </div>
-    <div v-if="mode==='visual'&&richEditor?.isFocused&&richEditor.isActive('table')" class="markdown-table-tools">
+    <div v-if="!visualIssue&&richEditor?.isFocused&&richEditor.isActive('table')" class="markdown-table-tools">
       <button type="button" :disabled="disabled" @mousedown.prevent @click="richEditor?.chain().focus().addRowAfter().run()">Add row</button>
       <button type="button" :disabled="disabled" @mousedown.prevent @click="richEditor?.chain().focus().addColumnAfter().run()">Add column</button>
       <button type="button" :disabled="disabled" @mousedown.prevent @click="richEditor?.chain().focus().deleteTable().run()">Remove table</button>
     </div>
     <div class="markdown-editor-body">
-      <div v-show="mode==='visual'" :id="visualId" class="markdown-editor-visual" role="tabpanel" :aria-label="`${label} formatted editor`">
+      <div v-show="!showLiteral" :id="visualId" class="markdown-editor-visual">
         <EditorContent :editor="richEditor"/>
       </div>
-      <div v-show="mode==='source'" :id="sourceId" class="markdown-editor-source" role="tabpanel" :aria-label="`${label} source editor`">
-        <textarea :id="inputId" ref="textarea" v-model="sourceBody" :aria-label="label" :rows="rows" :placeholder="placeholder" :disabled="disabled" autocapitalize="off" spellcheck="true" @keydown="shortcuts"></textarea>
-      </div>
-      <div v-show="mode==='preview'" :id="previewId" class="markdown-editor-preview" role="tabpanel" :aria-label="`${label} preview`">
-        <MarkdownContent v-if="mode==='preview'&&modelValue.trim()" :body="modelValue" @link="emit('link',$event)"/>
-        <p v-else class="markdown-editor-empty">Nothing to preview yet.</p>
+      <div v-if="showLiteral" class="markdown-editor-source">
+        <textarea :id="inputId" v-model="sourceBody" @focus="literalFocused=true" @blur="literalFocused=false" :aria-label="label" :maxlength="maxLength" :rows="rows" :placeholder="placeholder" :disabled="disabled" autocapitalize="off" spellcheck="true"></textarea>
       </div>
     </div>
   </section>
@@ -246,22 +182,16 @@ function tabKeys(event:KeyboardEvent){
 .markdown-editor-pinned> :not(.markdown-editor-body){flex:none}
 .markdown-editor-pinned .markdown-editor-body{flex:1;min-block-size:0;max-block-size:var(--markdown-body-limit,min(50dvh,26rem));overflow:auto;overscroll-behavior:contain}
 .markdown-editor-pinned .markdown-editor-source textarea{height:var(--markdown-source-height,min(50dvh,26rem));min-height:0;resize:none;overscroll-behavior:contain}
-.markdown-editor-pinned .markdown-editor-preview :deep(.markdown-content){max-height:none;overflow:visible}
 .markdown-editor-header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:9px 11px;border-bottom:1px solid var(--border)}
 .markdown-editor-header>label{font-size:13px;font-weight:550;color:var(--text)}
-.markdown-editor-tabs{display:flex;gap:3px;border-radius:6px;background:var(--canvas);padding:3px}
-.markdown-editor-tabs button{font-size:12px;padding:5px 10px;border-radius:4px;color:var(--muted)}
-.markdown-editor-tabs button[aria-selected=true]{background:var(--primary-soft);color:var(--primary-soft-text,var(--primary));font-weight:550}
 .markdown-editor-toolbar{display:flex;gap:2px;flex-wrap:wrap;padding:5px 7px;border-bottom:1px solid var(--border);background:var(--canvas)}
 .markdown-editor-toolbar button{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;border-radius:5px;color:var(--text)}
 .markdown-editor-toolbar button:hover:not(:disabled){background:var(--hover);color:var(--primary)}
 .markdown-editor-toolbar button[aria-pressed=true]{background:var(--primary-soft);color:var(--primary-soft-text,var(--primary))}
-.markdown-editor-toolbar button:focus-visible,.markdown-editor-tabs button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+.markdown-editor-toolbar button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
 .markdown-editor-source textarea{display:block;width:100%;min-height:240px;resize:vertical;border:0;border-radius:0;margin:0;padding:14px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:15px;line-height:1.65;background:var(--surface);color:var(--text);tab-size:2}
 .markdown-editor-source textarea:focus{outline:2px solid var(--primary);outline-offset:-2px;box-shadow:none}
 .markdown-editor-source textarea:disabled{opacity:.7}
-.markdown-editor-preview{min-height:240px;min-width:0;padding:16px}
-.markdown-editor-empty{font-size:14px;line-height:1.65;color:var(--muted);margin:0}
 .markdown-editor-notice{padding:10px 12px;margin:0;font-size:12px;line-height:1.5;color:var(--muted);background:var(--canvas);border-bottom:1px solid var(--border)}
 .markdown-editor-visual :deep(.markdown-rich-text){min-height:260px;min-width:0;padding:16px;outline:0;font-size:15.5px;line-height:1.65;overflow-wrap:anywhere}
 .markdown-editor-visual :deep(.markdown-rich-text:focus){box-shadow:inset 0 0 0 2px var(--primary)}
@@ -292,4 +222,5 @@ function tabKeys(event:KeyboardEvent){
 .markdown-link-form label{flex:1;min-width:150px;font-size:12px}.markdown-link-form input{font-size:13px}.markdown-link-form p{width:100%;font-size:12px;color:var(--red)}
 .markdown-table-tools{display:flex;gap:12px;flex-wrap:wrap;padding:8px 12px;background:var(--canvas);border-bottom:1px solid var(--border)}
 .markdown-table-tools button{font-size:12px;color:var(--primary);padding:2px 0}
+.highlight-palette{display:flex;align-items:center;gap:2px}.highlight-palette span{background:var(--highlight-fill);border:1px solid var(--border-strong);border-radius:50%;width:17px;height:17px}.markdown-editor-toolbar .clear-highlight{width:auto;padding:0 6px;font-size:12px}
 </style>

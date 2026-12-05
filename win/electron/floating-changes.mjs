@@ -41,6 +41,7 @@ export function floatingNeedsContent(change,child,page) {
   if (change.structure) return true
   if (page==='notes') {
     const config=child.data.config
+    if(child.data.view?.rows.some(row=>row.attachmentIds?.some(id=>change.ids.has(id))))return true
     if (!change.sources.has('notes'))return false
     if (config?.noteId)return change.ids.has(config.noteId)
     if (config?.sourceMode==='selected')return config.collectionIds.some(id=>change.noteFolders.has(id))

@@ -9,6 +9,8 @@ h1,h2,p{margin:0}
   --accent:#007cb8;--surface:#f6fafc;--text:#142e40;--muted:#465e6a;--border:#b8cbd4;
   --line:color-mix(in srgb,var(--border) 66%,transparent);--panel:color-mix(in srgb,var(--surface) 17%,transparent);
   --card:color-mix(in srgb,var(--surface) 51%,transparent);--label-width:clamp(132px,34%,285px);
+  --primary:var(--accent);--primary-soft:color-mix(in srgb,var(--accent) 15%,var(--surface));--primary-soft-text:var(--text);--on-primary:var(--surface);
+  --canvas:var(--surface);--heading:var(--text);--border-strong:var(--muted);--hover:color-mix(in srgb,var(--text) 9%,var(--surface));--red:#ce564c;--green:#448659;
   --hour:60px;height:100%;display:flex;flex-direction:column;overflow:hidden;color:var(--text);background:var(--surface);
   border:1px solid var(--line);border-radius:8px;box-shadow:inset 0 1px 0 #ffffff35;font-size:13px;
 }

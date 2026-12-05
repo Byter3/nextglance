@@ -4,7 +4,7 @@ import {chromium} from 'playwright'
 import {createServer} from 'vite'
 import {plannerFixture} from './fixtures.mjs'
 
-const expected = ['Details', 'Schedule', 'Links', 'Attachments', 'Comments']
+const expected = ['Details', 'Schedule', 'Dependencies', 'Attachments', 'Comments']
 const server = await createServer({
   configFile: fileURLToPath(new URL('../win/vite.config.ts', import.meta.url)),
   server: {host: '127.0.0.1', port: 0},
@@ -69,8 +69,8 @@ try {
       await selected('Comments').waitFor()
       await page.keyboard.press('Home')
       await selected('Details').waitFor()
-      await tabs.getByRole('tab', {name: 'Links', exact: true}).click()
-      await page.getByRole('tabpanel', {name: 'Links', exact: true}).waitFor()
+      await tabs.getByRole('tab', {name: 'Dependencies', exact: true}).click()
+      await page.getByRole('tabpanel', {name: 'Dependencies', exact: true}).waitFor()
       console.log('Inspector tabs verified at %d px (%s, %s)', width, theme, touch ? 'touch' : 'mouse')
     } finally {
       await page.close()

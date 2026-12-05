@@ -12,6 +12,45 @@ final class NativeWidgetPresentation {
     static final int COMPACT_TIMELINE_AXIS_HEIGHT = 22;
     static final int COMPACT_TIMELINE_BAR_HEIGHT = 12;
     enum Style { SECTION, BOOKING, CARD, TASK, TIMELINE }
+    record NoteColors(int surface, int title, int excerpt) {}
+    record NoteRun(String text, boolean bold, boolean italic, boolean code, int highlight) {}
+
+    static NoteColors noteColors(JsonObject row, boolean dark) {
+        int surface = NativeWidgetSettings.rgb(row, "color", dark ? 0xff403c2d : 0xfffff2b3);
+        return new NoteColors(surface, NativeWidgetSettings.readable(dark ? 0xfffff4c3 : 0xff312c20, surface),
+                NativeWidgetSettings.readable(dark ? 0xffeee6c9 : 0xff493f2a, surface));
+    }
+
+    static List<NoteRun> noteRuns(JsonObject row) {
+        List<NoteRun> result=new ArrayList<>();
+        JsonArray runs=NativeWidgetPolicy.array(row,"noteRuns");
+        int remaining=240;
+        for(int i=0;i<Math.min(240,runs.size()) && remaining>0;i++){
+            if(!runs.get(i).isJsonObject())continue;
+            var run=runs.get(i).getAsJsonObject();
+            String text=boundedNoteText(NativeWidgetPolicy.text(run,"text",""),remaining);
+            if(text.isEmpty())continue;
+            int highlight=switch (NativeWidgetPolicy.text(run,"highlight","")) {
+                case "yellow" -> 0xffffe48b;
+                case "green" -> 0xffa9e3b4;
+                case "blue" -> 0xffadd6fb;
+                case "pink" -> 0xffffbfda;
+                default -> 0;
+            };
+            result.add(new NoteRun(text,NativeWidgetPolicy.flag(run,"bold",false),NativeWidgetPolicy.flag(run,"italic",false),
+                    NativeWidgetPolicy.flag(run,"code",false),highlight));
+            remaining-=text.length();
+        }
+        if(result.isEmpty())result.add(new NoteRun(boundedNoteText(NativeWidgetPolicy.text(row,"summary",""),240),false,false,false,0));
+        return result;
+    }
+
+    static String boundedNoteText(String text,int limit) {
+        if(text.length()<=limit)return text;
+        int end=limit;
+        if(end>0&&Character.isHighSurrogate(text.charAt(end-1)))end--;
+        return text.substring(0,end);
+    }
     record Layout(boolean narrow, boolean compact, boolean context, boolean overview, boolean timeline, int width) {}
     record Row(Style style, String title, String secondary, String leading, String trailing,
                boolean completed, boolean linked, String color, String accessible) {}

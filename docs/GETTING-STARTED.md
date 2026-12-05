@@ -1,6 +1,6 @@
 # NextGlance: a practical guide
 
-Updated for **NextGlance 0.6.60** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Public 0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+Updated for **NextGlance 0.6.61** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Public 0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
 
 ## Start here
 
@@ -50,7 +50,7 @@ Standalone tasks use a compact row with the title, source list and due date. The
 
 Enable **Group linked tasks** in the Board toolbar (or its menu on smaller screens). Tasks the card waits for appear above it, such as **Gather reference images**; tasks that need the card appear below it, such as **Share design summary**.
 
-An explicit subtask belongs to its parent card. Choose **Links → Add subtask** or **From checklist** to set that relationship. A task connected only by a dependency keeps its own Timeline row even when Board shows the two items together.
+An explicit subtask belongs to its parent card. In the card’s **Dependencies** tab, choose **Create subtask** to make a new task, **Link existing task** to assign one you already have, or **From checklist** to convert checklist entries. To record a work dependency, choose **Create prerequisite** under **Waits for**, or **Create dependent item** under **Needed by**. A task connected only by a dependency keeps its own Timeline row even when Board shows the two items together.
 
 Under **Board → Filters → Completed items**, choose how long completed tasks and cards stay visible. The default is 14 days. You can set another number of days, hide completed items, or show them all.
 
@@ -64,13 +64,17 @@ Tasks peek out from behind the card until you hover or select it; the stack then
 
 Open **Notes** after **List** in My overview or a Space. Choose a folder, a Files tag or **Favorites** to narrow the collection. Open a note to read or edit its Markdown. **Quick note** uses the first line as the title when you leave the title empty. Type a nested folder such as `Production/Reviews`, choose tags, then save. Nextcloud Notes holds the text and folder. Nextcloud Files holds the tags.
 
-On Android, add a NextGlance home widget, choose **Notes** and select a folder or a single note. Tap a sticky to open it. On Windows, use **Floating windows** in the main menu for a collection. It shows a title and excerpt for each note. Select one to open its own editable sticky, or use **Quick note** to add to the collection. Both windows share the other widgets’ frosted glass when Windows transparency is available.
+The folder pane includes the parent folders of nested categories. Select a folder before choosing **Quick note** to start a note there. A note tile shows its attached tasks, cards and events when they are readable in the current Space. Open the note to select a colour or restore its default. In the formatted editor, select text to apply or remove a coloured highlight. A note's overall colour and its highlighted text are independent.
+
+On Android, add a NextGlance home widget, choose **Notes** and select a folder or a single note. Tap a sticky to open it. On Windows, use **Floating windows** in the main menu for a collection. It shows a title and excerpt for each note. Select one to open its own editable sticky, or use **Quick note** to add to the collection. The window frame uses frosted glass when Windows transparency is available. The notes in a collection use opaque surfaces. Use the creation button in any floating view or popped-out item to open the full item form in that window. The available destinations follow the window’s account and Space.
 
 ## Everyday planning
 
 **Adjust a Calendar item on Windows.** To finish a booking at 16:00 while keeping its start at 14:00, drag its bottom edge to 16:00 and release. Drag its top edge to adjust the start. In the all-day lane or Month view, use the left and right edges to change dates. Drag the middle to move the whole interval. Press Escape before releasing to cancel. A single-date deadline has no duration to resize.
 
-**Find information about an item.** Open it and choose a tab by its icon and name. **Details** shows the item's fields, **Schedule** covers dates and bookings, **Links** shows relationships, and **Attachments** lists attached files where supported. Open **Comments** on a Deck card to read its discussion. On narrow screens you can scroll the tabs horizontally.
+**Move an event on a touchscreen.** In Calendar or Timeline, hold the editable event until its outline appears, then drag. Lift your finger to save the new position. A short swipe scrolls through dates. A second finger cancels the edit and lets you pinch the view.
+
+**Find information about an item.** Open it and choose a tab by its icon and name. **Details** shows the item's fields, **Schedule** covers dates and bookings, **Dependencies** shows parents, subtasks and the order of work, and **Attachments** lists attached files where supported. Open **Comments** on a Deck card to read its discussion. On narrow screens you can scroll the tabs horizontally.
 
 **Organize tasks.** In Timeline, expand a card to see its explicit subtasks. Use **From checklist** to create subtasks from selected checklist entries. Use **Waits for** or **Needed by** when an item depends on another stage, such as a client approval. A dependency can connect items anywhere on the Timeline. In List, group items by due date and collapse any group by selecting its heading.
 

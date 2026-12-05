@@ -2,6 +2,18 @@
 
 Versioned builds are kept in `win/release/`, `android/release/` and `web/release/`. Checksums identify the packages built from each release. Published packages are also available as [GitHub release downloads](https://github.com/Byter3/nextglance/releases).
 
+## 0.6.61 — Notes, floating editors and tablet event dragging
+
+This release adds folder navigation, visible attachments, note colours and highlighting, creation from Windows floating windows, and separate actions for creating subtasks, prerequisites and dependent items. On Android it corrects held event drags and reduces the work required to publish a background Calendar and Tasks sync. [Changes since 0.6.60](RELEASE-NOTES-0.6.61.md) · [Maintainer handoff](MAINTAINER-HANDOFF.md)
+
+Local packages built on **2026-12-05**. The signed Android APK is versionCode 63. The Windows portable has file version 0.6.61.63.
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Windows portable | 101,394,154 | `61c82f3338b137174a0f364b8622254f9bed9ca6f6b3bc6765ca9f61f801f72d` |
+| Android APK | 13,745,143 | `729687f529bdcfefa88f09b308c0852c57fc9aa1fae90e0857386d716dc71089` |
+| Installed Nextcloud app | 2,339,173 | `3839b4adb090f26e33dacb2393538658f3fa250e285908c9036e91f1a2904e9e` |
+
 ## 0.6.60 — Faster pages and item confirmation
 
 The GitHub source update covers 0.6.57 through 0.6.60. [Changes since v0.6.56](RELEASE-NOTES-0.6.60.md) · [Maintainer handoff](MAINTAINER-HANDOFF.md)

@@ -133,7 +133,7 @@ final class NativeWidgetSettings {
         return (b + .05) / .05 >= 1.05 / (b + .05) ? 0xff000000 : 0xffffffff;
     }
 
-    private static int rgb(JsonObject values, String key, int fallback) {
+    static int rgb(JsonObject values, String key, int fallback) {
         String color = NativeWidgetPolicy.text(values, key, "");
         return color.matches("#[0-9a-fA-F]{6}") ? 0xff000000 | Integer.parseInt(color.substring(1), 16) : fallback;
     }

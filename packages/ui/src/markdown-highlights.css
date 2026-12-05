@@ -1,0 +1,5 @@
+:is(.markdown-content,.markdown-rich-text,.markdown-editor-toolbar) [data-color="yellow"]{--highlight-fill:#ffe48b}
+:is(.markdown-content,.markdown-rich-text,.markdown-editor-toolbar) [data-color="green"]{--highlight-fill:#a9e3b4}
+:is(.markdown-content,.markdown-rich-text,.markdown-editor-toolbar) [data-color="blue"]{--highlight-fill:#add6fb}
+:is(.markdown-content,.markdown-rich-text,.markdown-editor-toolbar) [data-color="pink"]{--highlight-fill:#ffbfda}
+:is(.markdown-content,.markdown-rich-text) mark[data-color]{background:var(--highlight-fill);color:#171717;border-radius:2px;box-decoration-break:clone}

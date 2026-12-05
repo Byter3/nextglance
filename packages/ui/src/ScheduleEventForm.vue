@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import MarkdownEditor from './MarkdownEditor.vue'
 import { CalendarDays, Link2, Search, AlertCircle } from 'lucide-vue-next'
 import type { Collection, Relation, ScheduleRequest, Workspace, WorkspaceRecord } from '@nextspace/contracts'
 import { defaultCalendarForRecord, eventConflicts } from '@nextspace/core/scheduling.mjs'
@@ -75,7 +76,7 @@ function emitSchedule(request:ScheduleRequest){
           <div class="schedule-week-intro"><p>Choose time with your week in view.</p><label class="check-label"><input v-model="draft.allDay" type="checkbox" @change="toggleAllDay"/>All day</label></div>
           <SchedulingWeek :context-key="`${record.id}:${scopeId||'all'}`" :records="records" :collections="collections" :plans="workspace.plans" :calendar-colors="workspace.appearance.calendarColors" :tags-for="record=>recordTags(record,workspace)" :start="draft.start" :end="draft.end" :all-day="draft.allDay" :disabled="busy||frozen" @change="chooseSlot"/>
           <details class="schedule-exact"><summary>Exact dates</summary><div class="form-two"><label>Start<input :key="`${draft.allDay}-start`" v-model="draft.start" :type="draft.allDay?'date':'datetime-local'" required/></label><label>End<input :key="`${draft.allDay}-end`" v-model="draft.end" :type="draft.allDay?'date':'datetime-local'" required/></label></div><p v-if="draft.allDay" class="field-hint">The end is the first day after the event.</p></details>
-          <label class="schedule-description">Description <span class="muted">optional</span><textarea v-model="draft.description" autocapitalize="off" rows="3" maxlength="500000"></textarea></label>
+          <MarkdownEditor class="schedule-description" v-model="draft.description" label="Description" :rows="3" :max-length="500000" :disabled="busy||frozen"/>
           <EventReminders v-model="draft.reminders" :disabled="busy||frozen"/><EventAttendees v-model="draft.attendees" @pending="attendeePending=$event" :disabled="busy||frozen||draft.repeat!=='none'||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="draft.repeat!=='none'?'Add attendees to a recurring event in Nextcloud Calendar.':eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/>
         </fieldset>
       </template>

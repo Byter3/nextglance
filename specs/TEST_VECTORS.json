@@ -72,8 +72,11 @@
     {"id":"unmarked-checklist-dependencies-stay-independent","behavior":"A card waits for client approval and is needed by delivery. Even the original checklist conversion receipt and matching dependency do not parent either task.","specRef":"VIEW-22","initialState":{"workspace":{"properties":{"stage":{"cardTasks":{"checklist-2809885918cb1e30782059731c8accac199f7789f76701e389ccc4c5af9e441d":{"version":1,"requestId":"74facf0b-8554-84f4-8304-4b51fe922281","collectionId":"tasks-review","title":"Client approval","description":"","completed":false,"checklist":{"text":"client approval","occurrence":1},"taskIdentityKey":"tasks:approval"}}}},"relations":[{"id":"card-task-74facf0b-8554-84f4-8304-4b51fe922281","type":"depends_on","fromId":"stage","toId":"approval"},{"id":"delivery-stage","type":"depends_on","fromId":"delivery","toId":"stage"}]},"records":[{"id":"stage","kind":"card","source":"deck","identity":{"source":"deck","key":"deck:stage"}},{"id":"approval","kind":"task","source":"tasks","identity":{"source":"tasks","key":"tasks:approval"}},{"id":"delivery","kind":"task","source":"tasks"}]},"input":{"operation":"relations.native"},"expected":{"output":[{"id":"card-task-74facf0b-8554-84f4-8304-4b51fe922281","type":"depends_on","fromId":"stage","toId":"approval"},{"id":"delivery-stage","type":"depends_on","fromId":"delivery","toId":"stage"}]}},
     {"id":"explicit-parent-alongside-dependency","behavior":"A deliberately parented approval can also be the stage prerequisite.","specRef":"VIEW-22","initialState":{"workspace":{"properties":{"stage":{"cardTasks":{"checklist-2809885918cb1e30782059731c8accac199f7789f76701e389ccc4c5af9e441d":{"version":1,"requestId":"74facf0b-8554-84f4-8304-4b51fe922281","collectionId":"tasks-review","title":"Client approval","description":"","completed":false,"checklist":{"text":"client approval","occurrence":1},"taskIdentityKey":"tasks:approval"}}},"approval":{"subtaskParentKey":"deck:stage"}},"relations":[{"id":"card-task-74facf0b-8554-84f4-8304-4b51fe922281","type":"depends_on","fromId":"stage","toId":"approval"},{"id":"delivery-stage","type":"depends_on","fromId":"delivery","toId":"stage"}]},"records":[{"id":"stage","kind":"card","source":"deck","identity":{"source":"deck","key":"deck:stage"}},{"id":"approval","kind":"task","source":"tasks","identity":{"source":"tasks","key":"tasks:approval"}},{"id":"delivery","kind":"task","source":"tasks"}]},"input":{"operation":"relations.native"},"expected":{"output":[{"id":"card-task-74facf0b-8554-84f4-8304-4b51fe922281","type":"depends_on","fromId":"stage","toId":"approval"},{"id":"delivery-stage","type":"depends_on","fromId":"delivery","toId":"stage"},{"id":"subtask:approval","type":"subtask_of","fromId":"approval","toId":"stage"}]}},
     {"id":"marked-checklist-membership-only","behavior":"A new checklist conversion records a parent without creating a scheduling dependency.","specRef":"VIEW-22","initialState":{"workspace":{"properties":{"stage":{"cardTasks":{"checklist-2809885918cb1e30782059731c8accac199f7789f76701e389ccc4c5af9e441d":{"version":1,"requestId":"74facf0b-8554-84f4-8304-4b51fe922281","collectionId":"tasks-review","title":"Client approval","description":"","completed":false,"checklist":{"text":"client approval","occurrence":1},"taskIdentityKey":"tasks:approval"}},"checklistSubtasks":{"checklist-2809885918cb1e30782059731c8accac199f7789f76701e389ccc4c5af9e441d":true}}},"relations":[]},"records":[{"id":"stage","kind":"card","source":"deck","identity":{"source":"deck","key":"deck:stage"}},{"id":"approval","kind":"task","source":"tasks","identity":{"source":"tasks","key":"tasks:approval"}},{"id":"delivery","kind":"task","source":"tasks"}]},"input":{"operation":"relations.native"},"expected":{"output":[{"id":"subtask:approval","type":"subtask_of","fromId":"approval","toId":"stage"}]}},
-    {"id":"deck-inspector-tabs","behavior":"A Deck card exposes attachments and its native discussion","specRef":"VIEW-23","initialState":{"kind":"card"},"input":{"operation":"inspector.tabs"},"expected":{"output":["Details","Schedule","Links","Attachments","Comments"]}},
-    {"id":"task-inspector-has-no-deck-discussion","behavior":"A task retains its existing inspector tabs","specRef":"VIEW-23","initialState":{"kind":"task"},"input":{"operation":"inspector.tabs"},"expected":{"output":["Details","Schedule","Links","Attachments"]}},
+    {"id":"create-prerequisite-incoming","behavior":"A new prerequisite is needed by the original work item","specRef":"EDIT-32","initialState":{"id":"original","side":"incoming"},"input":{"operation":"dependency.createPeer"},"expected":{"output":{"targetId":"original","direction":"outgoing"}}},
+    {"id":"create-dependent-outgoing","behavior":"A new dependent waits for the original work item","specRef":"EDIT-32","initialState":{"id":"original","side":"outgoing"},"input":{"operation":"dependency.createPeer"},"expected":{"output":{"targetId":"original","direction":"incoming"}}},
+    {"id":"notes-nested-category-folders","behavior":"A nested native note category exposes its intermediate folders once","specRef":"NOTES-02","initialState":{"paths":["Studio/Shots","Studio","Studio/Edit",""]},"input":{"operation":"notes.folderPaths"},"expected":{"output":["Studio","Studio/Edit","Studio/Shots"]}},
+    {"id":"deck-inspector-tabs","behavior":"A Deck card exposes attachments and its native discussion","specRef":"VIEW-23","initialState":{"kind":"card"},"input":{"operation":"inspector.tabs"},"expected":{"output":["Details","Schedule","Dependencies","Attachments","Comments"]}},
+    {"id":"task-inspector-has-no-deck-discussion","behavior":"A task retains its existing inspector tabs","specRef":"VIEW-23","initialState":{"kind":"task"},"input":{"operation":"inspector.tabs"},"expected":{"output":["Details","Schedule","Dependencies","Attachments"]}},
     {"id":"deck-discussion-read-only","behavior":"A readable card on a read-only board can show its discussion","specRef":"VIEW-23","initialState":{"card":{"kind":"card","source":"deck","collectionId":"board","readonly":true},"collections":[{"id":"board","source":"deck","readonly":true}],"statuses":[{"source":"deck","state":"connected"}]},"input":{"operation":"inspector.canReadComments"},"expected":{"output":true}},
     {"id":"deck-discussion-partial-permission","behavior":"A lost write permission or denied sibling board preserves read access on the selected board","specRef":"VIEW-23","initialState":{"card":{"kind":"card","source":"deck","collectionId":"board"},"collections":[{"id":"board","source":"deck","readonly":true}],"statuses":[{"source":"deck","state":"error","errorCode":"PERMISSION","revokedCollectionIds":["other-board"]}]},"input":{"operation":"inspector.canReadComments"},"expected":{"output":true}},
     {"id":"deck-discussion-revoked","behavior":"A board access revocation hides a previously opened discussion","specRef":"VIEW-23","initialState":{"card":{"kind":"card","source":"deck","collectionId":"board"},"collections":[{"id":"board","source":"deck"}],"statuses":[{"source":"deck","state":"connected","revokedCollectionIds":["board"]}]},"input":{"operation":"inspector.canReadComments"},"expected":{"output":false}},
@@ -1915,6 +1918,145 @@
         "output": [
           {
             "type": "arm"
+          }
+        ]
+      }
+    },
+    {
+      "id": "touch-platform-hold-arms-eligible-item",
+      "behavior": "An eligible item owns motion after the platform recognizes a stationary hold",
+      "specRef": "D.PRESENT-06",
+      "initialState": {
+        "mode": "pending",
+        "points": [
+          {
+            "id": 1,
+            "x": 0,
+            "y": 0
+          }
+        ],
+        "origin": {
+          "id": 1,
+          "x": 0,
+          "y": 0
+        },
+        "last": {
+          "id": 1,
+          "x": 0,
+          "y": 0
+        },
+        "startedAt": 0
+      },
+      "input": {
+        "operation": "touch.transition",
+        "event": {
+          "type": "hold",
+          "now": 400,
+          "eligible": true,
+          "platformConfirmed": true
+        }
+      },
+      "expected": {
+        "nextState": {
+          "mode": "armed-edit",
+          "points": [
+            {
+              "id": 1,
+              "x": 0,
+              "y": 0
+            }
+          ],
+          "origin": {
+            "id": 1,
+            "x": 0,
+            "y": 0
+          },
+          "last": {
+            "id": 1,
+            "x": 0,
+            "y": 0
+          },
+          "startedAt": 0
+        },
+        "output": [
+          {
+            "type": "arm"
+          }
+        ]
+      }
+    },
+    {
+      "id": "touch-move-after-delayed-hold",
+      "behavior": "A move delivered after a stationary hold begins the item edit even when the timer has not run",
+      "specRef": "D.PRESENT-06",
+      "initialState": {
+        "mode": "pending",
+        "points": [
+          {
+            "id": 1,
+            "x": 0,
+            "y": 0
+          }
+        ],
+        "origin": {
+          "id": 1,
+          "x": 0,
+          "y": 0
+        },
+        "last": {
+          "id": 1,
+          "x": 0,
+          "y": 0
+        },
+        "startedAt": 0
+      },
+      "input": {
+        "operation": "touch.transition",
+        "event": {
+          "type": "move",
+          "id": 1,
+          "x": 30,
+          "y": 0,
+          "now": 610,
+          "eligible": true
+        }
+      },
+      "expected": {
+        "nextState": {
+          "mode": "armed-edit",
+          "points": [
+            {
+              "id": 1,
+              "x": 30,
+              "y": 0
+            }
+          ],
+          "origin": {
+            "id": 1,
+            "x": 0,
+            "y": 0
+          },
+          "last": {
+            "id": 1,
+            "x": 30,
+            "y": 0
+          },
+          "startedAt": 0
+        },
+        "output": [
+          {
+            "type": "arm"
+          },
+          {
+            "type": "editMove",
+            "point": {
+              "id": 1,
+              "x": 30,
+              "y": 0
+            }
+          },
+          {
+            "type": "suppressClick"
           }
         ]
       }

@@ -49,11 +49,18 @@ final class NativeSyncPolicy {
         String prefix = new URI(base).getRawPath().replaceAll("/+$", "");
         String path = collection.getRawPath();
         if ("dav".equals(value.kind())) {
-            if (!path.matches(java.util.regex.Pattern.quote(prefix) + "/remote\\.php/dav/calendars/[^/]+/[^/]+/") ||
-                    !href.getRawPath().startsWith(path) || href.getRawPath().substring(path.length()).isEmpty() ||
-                    href.getRawPath().substring(path.length()).contains("/")) throw failure("VALIDATION", "A calendar cache resource must be a direct child of its collection.");
+            if (!path.matches(java.util.regex.Pattern.quote(prefix) + "/remote\\.php/dav/calendars/[^/]+/[^/]+/"))
+                throw failure("VALIDATION","Invalid calendar collection.");
+            checkDavMember(path,href);
         } else if (!path.matches(java.util.regex.Pattern.quote(prefix) + "/index\\.php/apps/deck/api/v1\\.0/boards/[1-9]\\d*") ||
                 !value.href().equals(value.collection() + "/stacks")) throw failure("VALIDATION", "Invalid Deck source cache endpoint.");
+    }
+    /** The caller validated the collection URL once for this inventory and the member against the account. */
+    static void checkDavMember(String collectionPath, URI href) throws Exception {
+        String path=href.getRawPath();
+        if(href.getRawQuery()!=null || path==null || !path.startsWith(collectionPath) || path.length()==collectionPath.length() ||
+                path.indexOf('/',collectionPath.length())>=0)
+            throw failure("VALIDATION","A calendar cache resource must be a direct child of its collection.");
     }
     static void entry(String base, Entry value) throws Exception {
         if (value == null || value.version() != 1) throw failure("FORMAT", "Invalid source cache format.");
@@ -75,7 +82,8 @@ final class NativeSyncPolicy {
             return new Entry(1, object.get("kind").getAsString(), object.get("collection").getAsString(), object.get("href").getAsString(), object.get("etag").getAsString(), object.get("body").getAsString(), (long) bytes);
         } catch (Exception invalid) { throw failure("FORMAT", "Invalid source cache fields."); }
     }
-    static boolean strongEtag(String value) { return value != null && value.length() <= 1000 && value.matches("\"[\\x21\\x23-\\x7e\\x80-\\xff]*\""); }
+    private static final java.util.regex.Pattern STRONG_ETAG=java.util.regex.Pattern.compile("\"[\\x21\\x23-\\x7e\\x80-\\xff]*\"");
+    static boolean strongEtag(String value) { return value != null && value.length() <= 1000 && STRONG_ETAG.matcher(value).matches(); }
     static boolean cacheEtag(String kind, String value) { return strongEtag(value) || "deck".equals(kind) && value != null && value.length() <= 1000 && value.startsWith("W/") && strongEtag(value.substring(2)); }
     static boolean completeDeckStacks(com.google.gson.JsonElement value) {
         if (value == null || !value.isJsonArray()) return false;

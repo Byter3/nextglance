@@ -6,6 +6,23 @@ import {statusSourceKey} from '@nextspace/core/status-mapping.mjs'
 
 const options={accountKey:'fixture-account',now:'2026-11-23T12:00:00Z',timeZone:'UTC',locale:'en-GB'}
 const config=(overrides={})=>normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,...overrides})
+test('Calendar segments and Notes rows keep their own item colours',()=>{
+  const state=fixture()
+  state.records[0].color='#7654ab'
+  const calendar=projectWidget(state,config({page:'calendar',calendarLayout:'week'}),options)
+  assert.equal(calendar.calendarGrid.timed.find(row=>row.recordId==='event').color,'#7654ab')
+  state.workspace.properties={note:{noteColor:'#997711'}}
+  state.collections.push({id:'notes-root',title:'Notes',source:'notes'})
+  state.records.push({id:'note',title:'Outline',collectionId:'notes-root',source:'notes',kind:'note',body:'**Due** <mark data-color="blue">today</mark>'})
+  state.workspace.relations.push({type:'reference',fromId:'task',toId:'note'})
+  const notes=projectWidget(state,config({page:'notes',noteId:'note'}),options)
+  assert.equal(notes.rows[0].color,'#997711')
+  assert.deepEqual(notes.rows[0].noteRuns,[{text:'Due',bold:true},{text:' '},{text:'today',highlight:'blue'}])
+  assert.match(notes.rows[0].attachmentLabel,/Prepare notes/)
+  const scoped=projectWidget(state,config({page:'notes',sourceMode:'selected',collectionIds:['notes-root']}),options)
+  assert.equal(scoped.rows[0].attachmentLabel,undefined)
+})
+
 test('List uses deadlines, keeps folded group counts and gives the freed allowance to later rows',()=>{
   const state=fixture(),base=state.records.find(record=>record.id==='task')
   state.records=Array.from({length:80},(_,i)=>({...base,id:'row-'+i,title:'Work '+i,

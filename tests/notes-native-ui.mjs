@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** Integrated native note attachments, tags, navigation and draft safety. No live Nextcloud writes. */
 import assert from 'node:assert/strict'
 import {mkdir} from 'node:fs/promises'
@@ -111,8 +112,7 @@ try{
   assert.equal(await editor.getByLabel('Note category',{exact:true}).count(),0)
   assert.equal(await page.locator('.note-tags-editor:visible').count(),1)
   await page.screenshot({path:'artifacts/notes-expanded-editor.png',fullPage:false})
-  await editor.getByRole('tab',{name:'Markdown',exact:true}).click()
-  await editor.getByLabel('Note content',{exact:true}).fill('# Production brief\n\n- [ ] Review delivery')
+  await markdownField(editor).fill('# Production brief\n\n- [ ] Review delivery')
   await editor.getByRole('button',{name:'Back to side panel',exact:true}).click()
   await editor.waitFor({state:'hidden'})
   assert.equal(await inspector().getByLabel('Title',{exact:true}).inputValue(),'Client brief updated')

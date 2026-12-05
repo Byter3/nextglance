@@ -27,6 +27,11 @@ export function relationPickerEligibility(record, target, mode, direction, relat
   return createRelationPickerIndex(records,relations).eligibility(record,target,mode,direction)
 }
 
+/** The creation form describes dependencies from the new item's perspective. */
+export function creationPeerDependency(currentItemId, side) {
+  return {targetId:currentItemId, direction:side === 'incoming' ? 'outgoing' : 'incoming'}
+}
+
 /** Validate staged links against the latest scope and graph using the acknowledged item. */
 export function planCreationDependencies({record,records,candidateIds,links,relations,deckAvailable}) {
   const candidates=new Set(candidateIds), all=records.some(item=>item.id===record.id)?records:[record,...records];

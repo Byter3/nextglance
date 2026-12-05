@@ -13,9 +13,10 @@ const props = defineProps<{
   mapping: StatusMapping
   locked: boolean
   canChecklist: boolean
+  canCreate: boolean
   assign: (taskId: string, cardId: string | null) => Promise<boolean>
 }>()
-const emit = defineEmits<{ open: [record: WorkspaceRecord]; checklist: [] }>()
+const emit = defineEmits<{ open: [record: WorkspaceRecord]; checklist: []; create: [] }>()
 const choosing = ref(false)
 const query = ref('')
 const search = ref<HTMLInputElement>()
@@ -46,7 +47,7 @@ async function setParent(taskId: string, cardId: string | null) {
 <template>
   <section class="inspector-section subtask-section" :aria-label="task ? 'Subtask of' : 'Subtasks'">
     <header><h3>{{ task ? 'Subtask of' : 'Subtasks' }} <span v-if="!task && rows.length">{{ rows.length }}</span></h3>
-      <button class="text-button" type="button" :disabled="locked || pending" :aria-expanded="choosing" @click="togglePicker"><Plus :size="14"/>{{ task ? (links.parent ? 'Change parent' : 'Set parent') : 'Add subtask' }}</button>
+      <button class="text-button" type="button" :disabled="locked || pending" :aria-expanded="choosing" @click="togglePicker"><Plus :size="14"/>{{ task ? (links.parent ? 'Change parent' : 'Set parent') : 'Link existing task' }}</button>
     </header>
     <div v-for="row in rows" :key="row.id" class="inspector-linked-row">
       <button type="button" :disabled="!row.record" @click="row.record && emit('open', row.record)"><GitBranch :size="15"/><span><strong>{{ row.record?.title || 'Unavailable item' }}</strong><small>{{ row.record?.collectionTitle }}</small><small v-if="row.record" class="subtask-status"><i :style="{backgroundColor:unifiedStatus(row.record,mapping)?.color||'#8b939f'}"/>{{ unifiedStatus(row.record,mapping)?.title || 'Unmapped' }}</small></span><ChevronRight :size="15"/></button>
@@ -61,6 +62,7 @@ async function setParent(taskId: string, cardId: string | null) {
         <p v-else-if="matches.length>40" class="field-hint">Showing 40 of {{matches.length}}. Refine your search to see more.</p>
       </div>
     </div>
+    <button v-if="!task" class="text-button" type="button" :disabled="locked || pending || !canCreate" @click="emit('create')"><Plus :size="14"/>Create subtask</button>
     <button v-if="!task" class="text-button" type="button" :disabled="!canChecklist" @click="emit('checklist')"><List :size="14"/>From checklist</button>
   </section>
 </template>

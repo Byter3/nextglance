@@ -5,6 +5,7 @@ import {widgetAppearance} from '@nextspace/core/theme-cache.mjs'
 import {floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core/floating-windows.mjs'
 import {FloatingLibrary,ItemWindowSession,visibleBounds} from './floating-library.mjs'
 import {FloatingWorker} from './floating-worker.mjs'
+import {captureOptions} from './floating-capture.mjs'
 import {floatingItems} from './floating-items.mjs'
 import {floatingChanges,floatingFreshness,floatingNeedsContent} from './floating-changes.mjs'
 import security from './security.cjs'
@@ -21,7 +22,7 @@ export function floatingAcrylicEnabled(windowsBuild,transparency,nativeTheme) {
     !nativeTheme?.shouldUseHighContrastColors && !nativeTheme?.prefersReducedTransparency
 }
 
-export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,itemOperation,hydrateNotes,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
+export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,itemOperation,captureOperation,hydrateNotes,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
   const children = new Map()
   let items, pendingItem
   let library, owner, tray, pendingAction, lastState, publishTimer, midnightTimer, quitting = false, quitReady = false
@@ -277,11 +278,14 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (item) {
         // A dismissed sticky must stay dismissed even if the program exits immediately.
         event.preventDefault()
-        if (child.data?.record?.kind==='note' && !child.closeAccepted && win.webContents.getURL()===entry(true)) {
+        if (!child.closeAccepted && win.webContents.getURL()===entry(true)) {
           win.webContents.send('nextspace:itemCloseRequested')
           return
         }
         void store.remove(id).then(()=>{if(!win.isDestroyed())win.destroy()}).catch(report)
+      } else if(!child.closeAccepted && win.webContents.getURL()===entry()) {
+        event.preventDefault()
+        win.webContents.send('nextspace:floatCloseRequested')
       } else void store.update(id,{bounds:win.getNormalBounds(),open:false}).catch(report)
     })
     win.on('closed',() => {
@@ -317,7 +321,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       await Promise.all(lib.windows.filter(row=>row.open).map(row=>open(row.id,{focus:false})))
     }).catch(report)
   }
-  async function manage(event,action,value,input) {
+  async function manage(event,action,value,input,scopeId) {
     if (!security.trustedSender(event,getMain()?.webContents,getEntryUrl())) throw Error('Window access denied.')
     const lib = library
     if (!lib) {
@@ -336,7 +340,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (itemAccount(snapshot)!==input || !record) throw Error('This item is unavailable.')
       const existing=session.windows.find(row=>row.recordId===record.id || snapshot.recordIdAliases?.[row.recordId || row.id]===record.id)
       const id=existing?.id || record.id
-      await session.add(id)
+      await session.add(id,scopeId)
       if (current(lib)) await open(id,{item:true})
       return
     }
@@ -398,18 +402,50 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     return definitions()
   }
   for (const [name,act] of Object.entries({listFloatingWindows:'list',listFloatingWindowOptions:'catalog',createFloatingWindow:'create',updateFloatingWindow:'update',openFloatingWindow:'open',removeFloatingWindow:'remove',takeFloatingAction:'take',openItemWindow:'openItem',takeItemWindowNavigation:'takeItem'}))
-    ipcMain.handle('nextspace:'+name,(event,value,input)=>manage(event,act,value,input))
+    ipcMain.handle('nextspace:'+name,(event,value,input,scopeId)=>manage(event,act,value,input,scopeId))
+  function handleCapture(child,lib,action,input) {
+    const currentOptions=()=>{
+      if (!current(lib) || children.get(child.item?itemKey(child.id):child.id)!==child || child.window.isDestroyed()) throw Error('This window closed or the account changed.')
+      const snapshot=readable(getState())
+      const row=!child.item && lib.windows.find(row=>row.id===child.id)
+      const item=child.item && availableRecord(snapshot,child.recordId)
+      if(child.item?!item:!row || input?.generation!==row.generation)throw Error('This window changed. Reopen the create form.')
+      const scopeId=child.item?items.windows.find(row=>row.id===child.id)?.scopeId:row.scopeId
+      return captureOptions(snapshot,{config:row?config(row):null,item,scopeId,options:options()})
+    }
+    if(action==='captureOptions')return currentOptions()
+    if(action==='captureRetryTags') {
+      const selection=child.tagRetries?.get(input?.id)
+      if(!selection)throw Error('This tag retry is unavailable.')
+      return captureOperation(action,{id:input.id,selection},currentOptions).then(()=>{child.tagRetries.delete(input.id)})
+    }
+    if(action==='captureSave'){
+      if(child.captureSaving)throw Error('This window is already saving an item.')
+      child.captureSaving=true
+      return Promise.resolve().then(()=>captureOperation(action,input,currentOptions)).then(result=>{
+        const {pendingNoteTags,...receipt}=result
+        if(pendingNoteTags&&receipt.createdRecordId){
+          child.tagRetries??=new Map()
+          child.tagRetries.set(receipt.createdRecordId,pendingNoteTags)
+          receipt.retryTags=true
+        }
+        return receipt
+      }).finally(()=>{child.captureSaving=false})
+    }
+    return captureOperation(action,input,currentOptions)
+  }
   async function childAction(event,action,value) {
     const lib = library
     const found = [...children.entries()].find(([,child]) => !child.item && security.trustedSender(event,child.window.webContents,entry()))
     if (!current(lib) || !found) throw Error('Floating window access denied.')
     const [id,child] = found, row = lib.windows.find(item => item.id===id)
     if (!row) throw Error('This floating window was removed.')
+    if (['captureOptions','captureSave','captureTags','captureRetryTags','external'].includes(action))return handleCapture(child,lib,action,value)
     if (action === 'configure') {
       showMain(); getMain()?.webContents.send('nextspace:floatingSettings',id)
       return
     }
-    if (action === 'close') {child.window.close(); return}
+    if (action === 'close') {child.closeAccepted=true;child.window.close(); return}
     if (action === 'read') {
       while(current(lib) && children.get(id)===child && !child.data)await publish()
       if(!current(lib) || !child.data)throw Error('The active window changed.')
@@ -440,7 +476,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       return
     }
     const checked = config(row), opts = options(), snapshot = readable(getState())
-    const requested = action==='date' ? {action:'date',date:value} : action==='create' ? {action:'create',kind:value} :
+    const requested = action==='date' ? {action:'date',date:value} :
       value===undefined ? {action:'open'} : {action:'item',recordId:value}
     const intent = {widgetId:checked.widgetId,generation:checked.generation,accountKey:opts.accountKey,...requested}
     const started=child.revision
@@ -454,14 +490,14 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (!current(lib) || children.get(id)!==child || started!==child.revision) throw Error('This window changed.')
       const existing=session.windows.find(row=>row.recordId===value || row.id===value)
       const noteId=existing?.id || value
-      await session.add(noteId)
+      await session.add(noteId,row.scopeId)
       if (current(lib)) await open(noteId,{item:true})
       return
     }
     pendingAction = {id,payload:{action:intent,config:checked,accountKey:opts.accountKey}}
     showMain(); getMain()?.webContents.send('nextspace:floatingNavigation')
   }
-  for (const act of ['read','pin','close','navigate','sticky','previews','date','create','configure','foldGroup']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','sticky','previews','date','configure','foldGroup','captureOptions','captureSave','captureTags','captureRetryTags','external']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
   function checkItemNavigation(child,recordId,snapshot) {
     if (children.get(itemKey(child.id))!==child) return null
     const card=availableRecord(snapshot,child.recordId)
@@ -477,6 +513,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     const lib=library
     const child=[...children.values()].find(child=>child.item && security.trustedSender(event,child.window.webContents,entry(true)))
     if (!current(lib) || !child) throw Error('Item window access denied.')
+    if (['captureOptions','captureSave','captureTags','captureRetryTags','external'].includes(action))return handleCapture(child,lib,action,value)
     if (action==='close') {child.closeAccepted=true;child.window.close(); return}
     if (action==='pin') {
       if (typeof value!=='boolean') throw Error('Invalid pin setting.')
@@ -489,12 +526,12 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (!current(lib) || children.get(itemKey(child.id))!==child || !child.data) throw Error('This item window closed.')
       return child.data
     }
-    if (['readNote','readNoteTags','saveNote','completeTask','saveChecklist'].includes(action)) {
+    if (['readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription'].includes(action)) {
       const expected=action==='completeTask'?'task':action==='saveChecklist'?'card':'note'
       const guard=()=>{
         if (!current(lib) || children.get(itemKey(child.id))!==child || child.window.isDestroyed()) throw Error('This item window closed.')
         const record=availableRecord(getState(),child.recordId)
-        if (record?.kind!==expected || record.id!==value?.id) throw Error('This item is unavailable.')
+        if (!record || record.id!==value?.id || (action==='saveDescription'?!['card','event','task'].includes(record.kind):record.kind!==expected)) throw Error('This item is unavailable.')
         return record.id
       }
       guard()
@@ -507,7 +544,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     pendingItem={child,recordId:record.id}
     showMain();getMain()?.webContents.send('nextspace:itemWindowNavigation')
   }
-  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription','captureOptions','captureSave','captureTags','captureRetryTags','external']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
   tray = new Tray(icon)
   tray.setToolTip('NextGlance'); tray.on('click',showMain); trayMenu()
   app.on('before-quit',event=>{

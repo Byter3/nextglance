@@ -6,6 +6,10 @@ import android.content.*;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Typeface;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.*;
 import android.net.Uri;
 import android.os.*;
 import android.view.View;
@@ -472,13 +476,29 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         if(timeline!=null&&timeline.split())return splitTimelineRow(c,value,config,snapshot,timeline,position);
         if("notes".equals(page)&&"item".equals(NativeWidgetPolicy.text(value,"type",""))){
             RemoteViews sticky=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_note);
-            boolean night=dark(c,config);
-            sticky.setInt(R.id.widget_row,"setBackgroundColor",night?0xff403c2d:0xfffff2b3);
-            sticky.setTextColor(R.id.widget_row_title,night?0xfffff4c3:0xff312c20);
-            sticky.setTextColor(R.id.widget_row_subtitle,night?0xffeee6c9:0xff493f2a);
+            var colors=NativeWidgetPresentation.noteColors(value,dark(c,config));
+            sticky.setInt(R.id.widget_row,"setBackgroundColor",colors.surface());
+            sticky.setTextColor(R.id.widget_row_title,colors.title());
+            sticky.setTextColor(R.id.widget_row_subtitle,colors.excerpt());
             sticky.setTextViewText(R.id.widget_row_title,NativeWidgetPolicy.text(value,"title",""));
-            sticky.setTextViewText(R.id.widget_row_subtitle,NativeWidgetPolicy.text(value,"summary",""));
+            SpannableStringBuilder excerpt=new SpannableStringBuilder();
+            for(var run:NativeWidgetPresentation.noteRuns(value)){
+                int start=excerpt.length();excerpt.append(run.text());int end=excerpt.length();
+                if(start==end)continue;
+                int flags=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
+                if(run.bold()||run.italic())excerpt.setSpan(new StyleSpan(run.bold()&&run.italic()?Typeface.BOLD_ITALIC:run.bold()?Typeface.BOLD:Typeface.ITALIC),start,end,flags);
+                if(run.code())excerpt.setSpan(new TypefaceSpan("monospace"),start,end,flags);
+                if(run.highlight()!=0){
+                    excerpt.setSpan(new BackgroundColorSpan(run.highlight()),start,end,flags);
+                    excerpt.setSpan(new ForegroundColorSpan(0xff171717),start,end,flags);
+                }
+            }
+            sticky.setTextViewText(R.id.widget_row_subtitle,excerpt);
             sticky.setInt(R.id.widget_row_subtitle,"setMaxLines",config.has("noteId")?14:3);
+            String attachment=NativeWidgetPresentation.boundedNoteText(NativeWidgetPolicy.text(value,"attachmentLabel",""),240);
+            sticky.setTextViewText(R.id.widget_note_attachment,attachment);
+            sticky.setTextColor(R.id.widget_note_attachment,colors.excerpt());
+            sticky.setViewVisibility(R.id.widget_note_attachment,attachment.isEmpty()?View.GONE:View.VISIBLE);
             sticky.setOnClickFillInIntent(R.id.widget_row,new Intent().putExtra("recordId",NativeWidgetPolicy.text(value,"recordId","")));
             return sticky;
         }

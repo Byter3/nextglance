@@ -190,6 +190,18 @@ export function validateWorkspace(workspace) {
     if(properties?.cardTasks!==undefined)validateCardTaskReceipts(properties.cardTasks)
     if(properties?.cardTaskCategories!==undefined)validateCardTaskCategories(properties.cardTaskCategories,properties.cardTasks)
     if(properties?.subtaskParentKey!==undefined && properties.subtaskParentKey!==null)text(properties.subtaskParentKey,'subtask parent identity',4096)
+    if(properties?.noteColor!==undefined && (typeof properties.noteColor!=='string' || !/^#[a-f0-9]{6}$/.test(properties.noteColor)))invalid('note color')
+    if(properties?.manualSubtasks!==undefined){
+      object(properties.manualSubtasks,'manual subtasks')
+      const entries=Object.entries(properties.manualSubtasks)
+      if(entries.length+Object.keys(properties.cardTasks||{}).length>200)invalid('too many card task receipts')
+      for(const [key,entry] of entries){
+        if(!key.startsWith('manual-') || properties.cardTasks?.[key])invalid('manual subtask requires its own reservation')
+        keys(entry,['receipt','tags'],'manual subtask')
+        validateCardTaskReceipts({[key]:entry.receipt})
+        if(entry.tags!==undefined)validateCardTaskCategories({[key]:entry.tags},{[key]:entry.receipt})
+      }
+    }
     if(properties?.checklistSubtasks!==undefined){
       object(properties.checklistSubtasks,'checklist subtasks')
       for(const [key,flag] of Object.entries(properties.checklistSubtasks)){

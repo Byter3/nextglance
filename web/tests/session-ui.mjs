@@ -15,16 +15,30 @@ await page.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.
 const now=new Date('2026-11-23T12:00:00Z'),weekendKey='nextglance:appearance:weekend-mask.v1'
 await page.clock.setFixedTime(now)
 const fixture=plannerFixture(now);fixture.workspace.appearance.mode='dark';fixture.workspace.planner.view='board';fixture.workspace.planner.scopeId='all'
+fixture.nativeWriteSources=['tasks','notes']
+fixture.nativeOperations=['createTask','updateNote']
+const brief=fixture.records.find(record=>record.id==='note-brief')
+Object.assign(brief,{remote:{category:'Design/Reviews'},body:'Review the <mark data-color="green">draft</mark>.'})
+fixture.records.push({...brief,id:'note-locked',title:'Published brief',readonly:true})
+fixture.workspace.relations.push({id:'brief-task',type:'reference',fromId:'task-today',toId:brief.id})
 await page.addInitScript(initial=>{
-  let state=structuredClone(initial),host={phase:'ready',userId:'fixture-user',appVersion:'0.6.25',sourceUrl:'/source/source.tar.gz'}
+  let state=structuredClone(initial),host={phase:'ready',userId:'fixture-user',appVersion:'0.6.61',sourceUrl:'/source/source.tar.gz'}
   const listeners=new Set(),hostListeners=new Set(),read=async()=>structuredClone(state)
   window.storageWrites=[];const original=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){window.storageWrites.push(key);return original.call(this,key,value)}
   window.calendarRequests=[]
   window.fixtureApi={getState:read,refresh:read,resumeSync:read,syncWorkspace:read,readPage:async()=>({body:''}),openExternal:async()=>{},
+    createTask:async()=>{throw Error('Unexpected creation while previewing the draft')},
+    updateNote:async input=>{
+      const record=state.records.find(note=>note.id===input.id)
+      assertWritable(record,input.etag)
+      Object.assign(record,{body:input.content,etag:'note-v2'})
+      return read()
+    },
     readCalendarWindow:async input=>{window.calendarRequests.push(structuredClone(input));return read()},
     saveWorkspace:async(workspace,revision)=>{state.workspace=structuredClone(workspace);state.revision++;return {workspace:structuredClone(workspace),revision:state.revision,storage:state.storage}},
     subscribe:listener=>{listeners.add(listener);return()=>listeners.delete(listener)},subscribeHost:listener=>{hostListeners.add(listener);return()=>hostListeners.delete(listener)},getHostState:()=>({...host}),setOnline:()=>{},dispose:()=>{},
   }
+  function assertWritable(record,etag){if(!record||record.readonly||record.etag!==etag)throw Error('Invalid note update in fixture')}
   window.setHost=phase=>{host={...host,phase,message:phase==='expired'?'Session expired fixture':undefined};for(const listener of hostListeners)listener({...host})}
 },fixture)
 async function settings(){
@@ -71,6 +85,26 @@ try{
   }
   assert.equal(await page.getByRole('combobox',{name:'List grouping'}).inputValue(),'due')
   await dueTask.waitFor()
+  await page.getByRole('tab',{name:'Notes',exact:true}).click()
+  const notes=page.getByRole('region',{name:'Notes',exact:true})
+  const folders=notes.getByRole('navigation',{name:'Folders'})
+  await folders.getByRole('button',{name:'Design',exact:true}).waitFor()
+  await folders.getByRole('button',{name:'Design/Reviews',exact:true}).click()
+  const editable=notes.getByRole('button',{name:/Client brief/})
+  assert.equal(await editable.locator('mark[data-color="green"]').textContent(),'draft')
+  assert.equal(await editable.locator('.note-attachments').isVisible(),true)
+  await editable.click()
+  const notePanel=page.getByRole('complementary',{name:'Item details'})
+  const content=notePanel.locator('.description-section')
+  await content.getByRole('button',{name:'Edit',exact:true}).click()
+  await content.getByRole('textbox',{name:/formatted text/i}).fill('Reviewed in NextGlance')
+  await content.getByRole('button',{name:'Save note',exact:true}).click()
+  await page.waitForFunction(async()=>(await window.fixtureApi.getState()).records.find(r=>r.id==='note-brief').body==='Reviewed in NextGlance')
+  await notes.getByRole('button',{name:/Published brief/}).click()
+  await content.getByText('Read only',{exact:true}).waitFor()
+  assert.equal(await content.getByRole('button',{name:'Edit',exact:true}).count(),0)
+  await notePanel.getByRole('button',{name:'Close item details'}).click()
+  await page.getByRole('tab',{name:'List',exact:true}).click()
   await futureCard.locator('[data-date="2026-11-27"]').waitFor()
   await today.click()
   await dueTask.waitFor({state:'hidden'})
@@ -83,6 +117,14 @@ try{
   await dueTask.click()
   const details=page.getByRole('complementary',{name:'Item details'})
   await details.waitFor()
+  await details.getByRole('tab',{name:'Dependencies',exact:true}).click()
+  for(const [action,direction] of [['Create prerequisite','Needed by'],['Create dependent item','Waits for']]){
+    await details.getByRole('button',{name:action,exact:true}).click()
+    const form=page.locator('.create-item-form')
+    await form.getByText(direction,{exact:true}).waitFor()
+    assert.match(await form.locator('.creation-dependencies li').innerText(),/Prepare review notes/)
+    await form.getByRole('button',{name:'Cancel',exact:true}).click()
+  }
   assert.equal(await details.getByRole('button',{name:/pop out item/i}).count(),0)
   await details.getByRole('button',{name:/close/i}).first().click()
   await chooseSpace(page.locator('.app-sidebar').getByRole('button',{name:'My overview',exact:true}))
@@ -220,7 +262,7 @@ try{
   assert.ok((await page.evaluate(()=>window.storageWrites)).every(key=>[weekendKey,'nextspace-board-completed-days'].includes(key)),'no private browser writes; only approved presentation scalars are allowed')
   assert.deepEqual((await page.evaluate(()=>Object.keys(localStorage))).sort(),[weekendKey,'nextspace-board-completed-days'].sort())
   assert.deepEqual(errors,[])
-  console.log('PASS: five views, scoped collapsible due-date and flat Lists, session-only item inspector, Calendar day/week/month, bounded historical navigation, Board completion controls, weekend appearance, scoped host styles, mobile dropdown, expiry and no private browser writes')
+  console.log('PASS: six views, nested note folders, highlighted and attached Notes, writable and read-only note details, both dependency creation directions, scoped collapsible Lists, Calendar day/week/month, bounded historical navigation, Board completion controls, scoped appearance, mobile, session expiry and no private browser writes')
 }catch(error){
   console.error('Mounted fixture state:',await page.locator('.weekend-settings').allTextContents())
   console.error('Visible view:',await page.locator('[role="tab"][aria-selected="true"]').allTextContents())

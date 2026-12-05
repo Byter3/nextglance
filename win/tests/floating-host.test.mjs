@@ -124,9 +124,14 @@ test('tray routes its own profile, only the bound main frame can open its projec
     }
     return worker
   }
+  const canonicalCard='canonical-card', aliasSaved=Promise.withResolvers()
+  async function writeJson(file,value,options) {
+    await atomicWriteJson(file,value,options)
+    if(path.basename(file)==='open-item-windows.json' && value.windows.some(row=>row.recordId===canonicalCard))aliasSaved.resolve()
+  }
   const host=installFloatingHost({app:fakeApp,BrowserWindow:Window,Tray,Menu:{buildFromTemplate:value=>value},nativeTheme,windowsBuild:26200,screen:{getPrimaryDisplay:()=>displays[0],getAllDisplays:()=>displays},
     ipcMain:{handle:(key,handler)=>ipc.set(key,handler)},dialog:{showErrorBox:(_,why)=>assert.fail(why)},
-    getMain:()=>main,getEntryUrl:()=>entry,getStore:()=>owner,getState:()=>fixture,writeJson:atomicWriteJson,createWorker})
+    getMain:()=>main,getEntryUrl:()=>entry,getStore:()=>owner,getState:()=>fixture,writeJson,createWorker})
   try{
     await setOwner('first')
     const savedAccount=JSON.stringify([fixture.connection.serverUrl,fixture.connection.username])
@@ -145,10 +150,12 @@ test('tray routes its own profile, only the bound main frame can open its projec
     fixture.workspace.properties['task-today']={subtaskParentKey:null}
     assert.equal(await call('takeItemWindowNavigation',main),null)
     const originalCard=card.id
-    card.id='canonical-card';fixture.recordIdAliases={[originalCard]:card.id}
+    card.id=canonicalCard;fixture.recordIdAliases={[originalCard]:card.id}
     owner.value={};host.observe(fixture)
     const sessionFile=path.join(owner.directory,'open-item-windows.json')
-    for(let i=0;i<100 && !JSON.parse(await readFile(sessionFile,'utf8')).windows.some(row=>row.recordId===card.id);i++)await new Promise(resolve=>setTimeout(resolve,10))
+    // Polling this file can lock the target of an outstanding Windows rename.
+    const aliasTimeout=setTimeout(()=>aliasSaved.reject(Error('The canonical window ID was never saved')),5000)
+    try{await aliasSaved.promise}finally{clearTimeout(aliasTimeout)}
     assert.equal(JSON.parse(await readFile(sessionFile,'utf8')).windows[0].recordId,card.id)
     const n=windows.length
     await invokeItem(card.id);assert.equal(windows.length,n)
@@ -212,8 +219,12 @@ test('tray routes its own profile, only the bound main frame can open its projec
     }
     await call('float:configure',child)
     assert.deepEqual(action,{name:'nextspace:floatingSettings',value:saved.id})
-    await call('float:create',child,'task')
-    assert.equal((await call('takeFloatingAction',main)).action.kind,'task')
+    main.hide()
+    const capture=await call('float:captureOptions',child,{generation:data.config.generation})
+    assert.ok(capture.availableTypes.includes('task'))
+    assert.equal(main.visible,false)
+    assert.equal(await call('takeFloatingAction',main),null)
+    await assert.rejects(call('float:captureOptions',child,{generation:0}),/changed/)
     await assert.rejects(call('float:date',child,'2001-01-01'),/available calendar date/)
     const restricted=await nextConfig({sourceMode:'selected',collectionIds:[],transparency:0})
     assert.equal(restricted.glass,false)

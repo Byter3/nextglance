@@ -6,6 +6,8 @@ Visible branding is **NextGlance**. A display-name change must preserve the exis
 
 ## Stack and boundaries
 
+RELEASE-61 targets **0.6.61/build63**. Verify creation with the main window hidden, Markdown editing, item colours and individually rendered Deck subtasks. The owner requested a source push and maintainer handoff.
+
 RELEASE-60 packages the planner page performance improvements at **0.6.60/build62**. Preserve the 0.6.59 portable and refresh the stable executable after verification and source freeze.
 
 RELEASE-59 packages Notes capture, typed item windows and selective floating-window updates at **0.6.59/build61**. Verify the source and freeze it before packaging. Preserve prior executables and update the stable portable.

@@ -12,13 +12,13 @@ Open **Floating windows** from the navigation menu. Pick a Space and page, give 
 
 For a folder of notes, choose the **Notes** page and select the folder under Sources. Each preview opens an editable sticky. **Quick note** captures a native Nextcloud note with a category and optional Files tags. The single-note editor and collection follow the window’s theme and transparency setting.
 
-To keep one item on the desktop, open its inspector and choose **Pop out item**. Tasks show completion and due information, events show their booking, and Deck cards show their Board stack, labels and explicit subtasks. Item windows left open also return on launch. Closing a window keeps the underlying Nextcloud item.
+To keep one item on the desktop, open its inspector and choose **Pop out item**. Tasks show completion and due information, events show their booking, and Deck cards show their Board stack, labels and explicit subtasks. Item windows left open also return on launch. Closing a window keeps the underlying Nextcloud item. Use **New item** inside a floating window to open the full creation form there. Its destinations follow the window’s saved Space. Edit Markdown in place on an editable note, task, card or event.
 
 ## Adjust dates in Calendar
 
 In the Windows Calendar, drag the top or bottom of a timed item to adjust its start or finish. In an all-day row or Month view, drag the left or right edge by whole days. Drag the middle to move the entire interval. Check the preview and release to save, or press Escape to cancel. A deadline with only one date opens in the date editor if you need to give it a range.
 
-The item side panel pairs icons with its Details, Schedule, Links and Attachments labels. Deck cards also offer Comments.
+The item side panel pairs icons with its Details, Schedule, Dependencies and Attachments labels. Deck cards also offer Comments.
 
 ## Work from the repository root
 
@@ -67,7 +67,7 @@ UI fixture tests need the development server running. The connected desktop test
 
 The host uses `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences. Set `NEXTSPACE_DATA_DIR` to a separate directory for fixture testing. The app ID is `local.nextspace.workspace`. These identities preserve existing profiles across portable updates.
 
-The local executable is `win/release/NextGlance-0.6.60-Windows.exe`, file version `0.6.60.62`. **Quit NextGlance** from the tray before replacing a running copy. For the package hash and tests of the portable and its floating windows, see the [release record](../docs/RELEASES.md) and [parity ledger](../specs/FEATURE_PARITY.md).
+The local executable is `win/release/NextGlance-0.6.61-Windows.exe`, file version `0.6.61.63`. **Quit NextGlance** from the tray before replacing a running copy. For the package hash and tests of the portable and its floating windows, see the [release record](../docs/RELEASES.md) and [parity ledger](../specs/FEATURE_PARITY.md).
 
 In Settings & connection → Appearance, choose which weekdays receive weekend shading. Saturday and Sunday are selected initially; selecting no days is supported. The choice applies across this installation's pages and Spaces and stays local to this Windows profile.
 

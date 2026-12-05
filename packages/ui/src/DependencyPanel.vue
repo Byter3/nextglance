@@ -5,12 +5,12 @@ import type {PlannerView,Relation,StatusMapping,WorkspaceRecord} from '@nextspac
 import LinkedJump from './LinkedJump.vue'
 import {textOnColor} from './planner-ui'
 import {dependencyGroups} from '@nextspace/core/dependency-groups.mjs'
-const props=withDefaults(defineProps<{record:WorkspaceRecord;records:WorkspaceRecord[];relations:Relation[];statusMapping:StatusMapping;view?:PlannerView;locked?:boolean;pending:Record<string,boolean>;canRemove:(edge:Relation)=>boolean;problem:(edge:Relation)=>string;isDeck:(edge:Relation)=>boolean;failure?:(edge:Relation)=>string}>(),{view:'overview'})
-const emit=defineEmits<{add:[];open:[record:WorkspaceRecord];jump:[intent:{id:string;view?:'calendar'|'timeline'}];remove:[edge:Relation];publish:[edge:Relation];retry:[edge:Relation]}>()
+const props=withDefaults(defineProps<{record:WorkspaceRecord;records:WorkspaceRecord[];relations:Relation[];statusMapping:StatusMapping;view?:PlannerView;locked?:boolean;canCreate?:boolean;pending:Record<string,boolean>;canRemove:(edge:Relation)=>boolean;problem:(edge:Relation)=>string;isDeck:(edge:Relation)=>boolean;failure?:(edge:Relation)=>string}>(),{view:'overview'})
+const emit=defineEmits<{add:[];create:[side:'incoming'|'outgoing'];open:[record:WorkspaceRecord];jump:[intent:{id:string;view?:'calendar'|'timeline'}];remove:[edge:Relation];publish:[edge:Relation];retry:[edge:Relation]}>()
 const groups=computed(()=>dependencyGroups(props.record.id,props.records,props.relations,props.statusMapping))
 const columns=computed(()=>[
-  {id:'incoming',title:'Waits for',subtitle:'Incoming',icon:ArrowDownLeft,empty:'No prerequisites',links:groups.value.incoming},
-  {id:'outgoing',title:'Needed by',subtitle:'Outgoing',icon:ArrowUpRight,empty:'Nothing waiting on this',links:groups.value.outgoing},
+  {id:'incoming' as const,title:'Waits for',subtitle:'Incoming',icon:ArrowDownLeft,empty:'No prerequisites',links:groups.value.incoming},
+  {id:'outgoing' as const,title:'Needed by',subtitle:'Outgoing',icon:ArrowUpRight,empty:'Nothing waiting on this',links:groups.value.outgoing},
 ])
 const count=computed(()=>columns.value.reduce((sum,column)=>sum+column.links.length,0))
 const saving=(edge:Relation)=>Object.hasOwn(props.pending,JSON.stringify([edge.fromId,edge.toId]))
@@ -22,6 +22,7 @@ const saving=(edge:Relation)=>Object.hasOwn(props.pending,JSON.stringify([edge.f
     <div class="dependency-columns">
       <div v-for="column in columns" :key="column.id" class="dependency-group" :data-direction="column.id">
         <h4><component :is="column.icon" :size="17"/><span>{{column.title}}<small>{{column.subtitle}}</small></span><span class="dependency-count">{{column.links.length}}</span></h4>
+        <button v-if="record.kind==='task'||record.kind==='card'" type="button" class="text-button create-peer" :disabled="locked||!canCreate" @click="emit('create',column.id)"><Plus :size="14"/>{{column.id==='incoming'?'Create prerequisite':'Create dependent item'}}</button>
         <p v-if="!column.links.length" class="dependency-empty">{{column.empty}}</p>
         <div v-for="link in column.links" :key="link.id" class="inspector-linked-row dependency-tile">
           <button class="dependency-open" :disabled="!link.record" @click="link.record&&emit('open',link.record)">
@@ -41,7 +42,7 @@ const saving=(edge:Relation)=>Object.hasOwn(props.pending,JSON.stringify([edge.f
   </section>
 </template>
 <style scoped>
-.dependency-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}.dependency-jump{padding:0 9px}
+.create-peer{margin-bottom:10px}.dependency-actions{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px}.dependency-jump{padding:0 9px}
 .dependency-columns{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border:1px solid var(--border);border-radius:12px;overflow:hidden;margin-top:14px}
 .dependency-columns .dependency-group{min-width:0;margin:0;padding:14px 10px;background:color-mix(in srgb,var(--hover) 35%,transparent)}
 .dependency-group+.dependency-group{border-left:1px solid var(--border)}

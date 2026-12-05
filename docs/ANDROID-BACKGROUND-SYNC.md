@@ -14,6 +14,10 @@ If a widget layout cannot be projected, the background job can still publish val
 
 Opening gives foreground work priority and can cancel an unfinished background pass. Completed checkpoints and atomically published generations survive. Publication checks account identity, file revisions, denial state and acknowledged edits. If you leave before the app finishes applying a published result, it can pick up that result on the next opening. Registration is reconciled from saved identity and settings even offline.
 
+### Diagnosing a download that finishes without updating the screen
+
+Check the Calendar/Tasks job receipt and its publication result separately. If processing reaches the time limit, downloaded records and the last usable view remain on the device. A retry can reuse the verified data. A local projection error identifies the stage that failed. If the device has never saved a usable first view, open the app to finish that first save. For a slow job, compare network time with local input size and the time spent preparing the view before increasing any timeout.
+
 ## Intervals and Android limits
 
 Periodic checks default to **every six hours** for Calendar/Tasks and Deck, with Wi-Fi-only off. You can change each interval in **Settings & connection → Background sync**. Selecting **Manual only** also opts that group out of automatic content checks when you open the app. **Refresh sources** checks immediately.

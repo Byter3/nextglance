@@ -131,7 +131,7 @@ export interface State {
 }
 export interface PlannerModel {
   records: WorkspaceRecord[]; actions: WorkspaceRecord[]; events: WorkspaceRecord[]; resources: WorkspaceRecord[]
-  contextRecordIds?: string[]
+  contextRecordIds?: string[]; noteScopeRecords?: WorkspaceRecord[]
   overdue: WorkspaceRecord[]; today: WorkspaceRecord[]; upcoming: WorkspaceRecord[]; undated: WorkspaceRecord[]
   spaces: (Space & {openCount: number})[]; categories: (Category & {openCount: number})[]; projects: (Project & {openCount: number})[]; relations: Relation[]
   hiddenAssignmentCount: number; unassignedCount: number; unknownAssignmentCount: number
@@ -171,7 +171,7 @@ export interface WorkspaceApi {
   updateFloatingWindow?(id:string,input:FloatingWindowDraft):Promise<FloatingWindowDefinition[]>
   createFloatingWindow?(input:FloatingWindowDraft):Promise<FloatingWindowDefinition[]>
   openFloatingWindow?(id:string):Promise<FloatingWindowDefinition[]>
-  openItemWindow?(recordId:string,account:string):Promise<void>
+  openItemWindow?(recordId:string,account:string,scopeId?:string):Promise<void>
   takeItemWindowNavigation?():Promise<{recordId:string;account:string}|null>
   removeFloatingWindow?(id:string):Promise<FloatingWindowDefinition[]>
   setCalendarHistoryDays?(days:number|null):Promise<State>

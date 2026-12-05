@@ -1,6 +1,6 @@
 {
   "name": "@nextspace/windows",
-  "version": "0.6.60",
+  "version": "0.6.61",
   "private": true,
   "license": "AGPL-3.0-or-later",
   "type": "module",
@@ -34,7 +34,7 @@
   "build": {
     "appId": "local.nextspace.workspace",
     "productName": "NextGlance",
-    "buildVersion": "0.6.60.62",
+    "buildVersion": "0.6.61.63",
     "directories": {
       "output": "release"
     },

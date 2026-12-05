@@ -1,6 +1,6 @@
 import {cardChecklistRows, normalizeTaskLabel} from './board-checklist.mjs'
 import {allRelations,canAddRelation} from './planner.mjs'
-import {subtaskRelations} from './subtasks.mjs'
+import {setSubtaskParent, subtaskRelations} from './subtasks.mjs'
 import {normalizeCalDavTags} from './caldav-tags.mjs'
 import {sha256} from './digest.mjs'
 
@@ -28,6 +28,8 @@ export async function cardTaskRequestId(nativeKey,key){
 function identity(workspace,record){return workspace.identities?.find(entry=>entry.id===record.id&&entry.source===record.source)?.key||record.identity?.key}
 function receipts(workspace,id){return workspace.properties?.[id]?.cardTasks||{}}
 export function readCardTaskEntry(workspace,id,key){
+  const manual=workspace.properties?.[id]?.manualSubtasks?.[key]
+  if(manual)return {key,...manual,subtask:true}
   const receipt=receipts(workspace,id)[key]
   if(!receipt)return undefined
   const tags=workspace.properties?.[id]?.cardTaskCategories?.[key]
@@ -120,7 +122,7 @@ export async function checklistTaskCandidates({card,workspace,records,relations,
     return base
   }))
 }
-export async function prepareCardTask({card,workspace,collectionId,title,description='',start,due,tags,completed=false,candidate,requestId}){
+export async function prepareCardTask({card,workspace,collectionId,title,description='',start,due,tags,completed=false,candidate,requestId,subtask=false}){
   if(card?.kind!=='card'||card.source!=='deck')throw new Error('Choose an available Deck card.')
   const nativeKey=identity(workspace,card);if(!nativeKey)throw new Error('Refresh this card before creating its tasks.')
   if(candidate&&['invalid','ambiguous','unavailable','pending'].includes(candidate.state))throw new Error(candidate.message||'Review this checklist row first.')
@@ -134,7 +136,7 @@ export async function prepareCardTask({card,workspace,collectionId,title,descrip
   const receipt={version:1,requestId:candidate?await cardTaskRequestId(nativeKey,key):key.slice(7),collectionId,title:String(title??candidate?.title??'').trim(),description,completed:candidate?.completed??completed,...(start?{start}:{}),...(due?{due}:{}),...(candidate?{checklist:{text:candidate.text,occurrence:candidate.occurrence}}:{}),...(candidate?.taskIdentityKey?{taskIdentityKey:candidate.taskIdentityKey}:{})}
   const names=candidate?.taskIdentityKey?undefined:normalizeCalDavTags(tags)
   validateCardTaskReceipts({[key]:receipt})
-  return {key,receipt,...(names!==undefined?{tags:names}:{}),...(candidate?{subtask:true}:{})}
+  return {key,receipt,...(names!==undefined?{tags:names}:{}),...(candidate||subtask?{subtask:true}:{})}
 }
 function canonical(value){return value&&typeof value==='object'?Array.isArray(value)?value.map(canonical):Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value}
 export function sameCardTaskReservation(a,b){
@@ -182,7 +184,7 @@ export async function prepareCardTaskBatch(state,cardId,entries,expectedAccount)
   if(!cardKey)throw new Error('Refresh this card before creating tasks.')
   for(const {key,receipt,tags,subtask} of entries){
     validateCardTaskReceipts({[key]:receipt})
-    if(subtask!==undefined && (subtask!==true || !receipt.checklist))throw new Error('Only a checklist request can create a checklist subtask.')
+    if(subtask!==undefined && subtask!==true)throw new Error('Invalid subtask request.')
     if(tags!==undefined)validateCardTaskCategories({[key]:tags},{[key]:receipt})
   }
   await Promise.all(entries.map(async ({key,receipt})=>{
@@ -203,24 +205,29 @@ export async function prepareCardTaskBatch(state,cardId,entries,expectedAccount)
       if(!sameCardTaskReservation(existing,entry))throw new Error('This task request changed on another device. Refresh and use its saved details.')
       return clone(existing)
     }
+    if(entry.subtask && !entry.receipt.checklist && entry.receipt.taskIdentityKey)throw new Error('A new subtask request cannot identify an existing task.')
     const saved=clone(entry)
-    reserved[saved.key]=saved.receipt
-    if(saved.subtask)checklistSubtasks[saved.key]=true
-    if(saved.tags!==undefined)categories[saved.key]=saved.tags
+    if(saved.subtask && !saved.receipt.checklist){
+      properties.manualSubtasks={...properties.manualSubtasks,[saved.key]:{receipt:saved.receipt,...(saved.tags!==undefined?{tags:saved.tags}:{})}}
+    }else{
+      reserved[saved.key]=saved.receipt
+      if(saved.subtask)checklistSubtasks[saved.key]=true
+      if(saved.tags!==undefined)categories[saved.key]=saved.tags
+    }
     added++
     return saved
   })
   validateCardTaskReceipts(reserved)
-  properties.cardTasks=reserved
+  if(Object.keys(reserved).length)properties.cardTasks=reserved
   if(Object.keys(checklistSubtasks).length)properties.checklistSubtasks=checklistSubtasks
   if(properties.cardTaskCategories||Object.keys(categories).length)properties.cardTaskCategories=validateCardTaskCategories(categories,reserved)
   const workspace=added?{...original,properties:{...original.properties,[cardId]:properties}}:original
-  const firstTimeMatches = frozen.filter(entry => entry.subtask && entry.receipt.taskIdentityKey && !original.properties[cardId]?.cardTasks?.[entry.key])
+  const firstTimeMatches = frozen.filter(entry => entry.receipt.checklist && entry.subtask && entry.receipt.taskIdentityKey && !original.properties[cardId]?.cardTasks?.[entry.key])
   if (firstTimeMatches.length) {
     const lookup = createCardTaskLookup(workspace,state.records,subtaskRelations(workspace,state.records))
     const childKeys = new Set([...lookup.tasks.values()].filter(task => task.parentId === cardId).map(task => task.key))
     if (firstTimeMatches.some(entry => !childKeys.has(entry.receipt.taskIdentityKey))) {
-      throw new Error('This task’s parent changed. Review its parent in Links before reusing it.')
+      throw new Error('This task’s parent changed. Review its parent in Dependencies before reusing it.')
     }
   }
   return {workspace,cardId,cardKey,entries:frozen,added}
@@ -244,6 +251,15 @@ export function completeCardTaskReceipt(workspace,records,cardId,entry,task){
     const check=canAddRelation(relations,cardId,loaded.id,'depends_on',records)
     if(!check.ok)throw new Error(check.message)
     updatedRelations=[...updatedRelations,{id:`card-task-${saved.receipt.requestId}`,type:'depends_on',fromId:cardId,toId:loaded.id}]
+  }
+  if(saved.subtask && !saved.receipt.checklist){
+    const parent=workspace.properties[loaded.id]
+    const card=records.find(record=>record.id===cardId)
+    if(!card || (parent && Object.hasOwn(parent,'subtaskParentKey') && parent.subtaskParentKey!==identity(workspace,card)))throw new Error('The task’s parent changed. Review it before completing the request.')
+    const withParent=setSubtaskParent(workspace,records,loaded.id,cardId)
+    const properties=withParent.properties[cardId]
+    const manualSubtasks={...properties.manualSubtasks,[entry.key]:{...properties.manualSubtasks[entry.key],receipt:{...saved.receipt,taskIdentityKey:taskKey}}}
+    return {workspace:{...withParent,properties:{...withParent.properties,[cardId]:{...properties,manualSubtasks}}},linked:true}
   }
   const properties=workspace.properties[cardId]
   const cardTasks={...properties.cardTasks,[entry.key]:{...saved.receipt,taskIdentityKey:taskKey}}
@@ -316,9 +332,9 @@ export async function createCardTasks({api,cardId,entries,deferLinkSync=false,on
 }
 
 export function pendingManualCardTaskEntries(workspace, cardId) {
-  return Object.entries(receipts(workspace,cardId))
-    .filter(([key,receipt])=>key.startsWith('manual-')&&!receipt.taskIdentityKey)
-    .map(([key])=>readCardTaskEntry(workspace,cardId,key))
+  const properties=workspace.properties?.[cardId]
+  const keys=[...Object.keys(properties?.cardTasks||{}),...Object.keys(properties?.manualSubtasks||{})]
+  return keys.filter(key=>key.startsWith('manual-')).map(key=>readCardTaskEntry(workspace,cardId,key)).filter(entry=>!entry.receipt.taskIdentityKey)
 }
 
 /** Journal and planner receipts represent the same checklist row during publication. */
@@ -326,6 +342,7 @@ export function pendingCardTaskPreviews(workspace, pendingEdits = []) {
   const pending = new Map()
   for (const [cardId, properties] of Object.entries(workspace.properties ?? {})) {
     const rows = Object.entries(properties.cardTasks ?? {}).flatMap(([key,receipt]) => receipt.taskIdentityKey ? [] : [{key,title:receipt.title}])
+    for(const [key,{receipt}] of Object.entries(properties.manualSubtasks||{}))if(!receipt.taskIdentityKey)rows.push({key,title:receipt.title})
     if (rows.length) pending.set(cardId,rows)
   }
   for(const {checklistCardId:cardId,checklistKey:key,title,status} of pendingEdits){

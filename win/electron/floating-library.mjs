@@ -106,16 +106,16 @@ export class FloatingLibrary extends WindowLibrary {
   }
 }
 
-/** Only open record IDs, pin state and geometry belong in the local session. */
+/** Save geometry and the launch scope with the record identity in this account-local session. */
 export class ItemWindowSession extends WindowLibrary {
   constructor(directory,ports) { super(directory,ports,'open-item-windows.json') }
   decode(row) {
     const valid=id=>typeof id==='string' && id.trim() && id.length<=8192 && !/[\u0000-\u001f]/.test(id)
-    if (!valid(row?.id) || row.recordId!==undefined && !valid(row.recordId)) return null
-    return row.recordId ? {recordId:row.recordId} : {}
+    if (!valid(row?.id) || row.recordId!==undefined && !valid(row.recordId) || row.scopeId!==undefined && !valid(row.scopeId)) return null
+    return {...(row.recordId?{recordId:row.recordId}:{}),...(row.scopeId?{scopeId:row.scopeId}:{})}
   }
-  add(id) {
-    if (!this.decode({id})) throw Error('This item is unavailable.')
-    return this.change(rows=>rows.some(row=>row.id===id) ? rows : [...rows,{id,pinned:true}])
+  add(id,scopeId) {
+    if (!this.decode({id,scopeId})) throw Error('This item is unavailable.')
+    return this.change(rows=>rows.some(row=>row.id===id) ? rows : [...rows,{id,pinned:true,...(scopeId?{scopeId}:{})}])
   }
 }

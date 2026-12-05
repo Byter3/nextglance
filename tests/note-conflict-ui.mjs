@@ -1,3 +1,4 @@
+import {markdownField} from './helpers/markdown-field.mjs'
 /** App drafts and review actions through the real Notes connector, using only an in-memory HTTP fixture. */
 import assert from 'node:assert/strict'
 import {mkdir} from 'node:fs/promises'
@@ -53,15 +54,15 @@ async function scenario(run){
   const inspector=()=>page.getByRole('complementary',{name:'Item details'})
   const editor=()=>page.getByRole('dialog',{name:'Edit note',exact:true})
   const review=()=>page.getByRole('dialog',{name:'Review note versions',exact:true})
-  const markdown=async()=>{await editor().getByRole('tab',{name:'Markdown',exact:true}).click();return editor().getByLabel('Note content',{exact:true})}
+  const markdown=async()=>{return markdownField(editor())}
   const begin=async()=>{await inspector().getByRole('button',{name:'Expand note editor',exact:true}).click();await editor().waitFor();return markdown()}
   const save=async()=>editor().getByRole('button',{name:'Save note',exact:true}).click()
   const expectFailure=async()=>{await editor().getByRole('alert').waitFor();assert.equal(await (await markdown()).inputValue(),localText)}
-  const openReview=async()=>{await editor().getByRole('button',{name:'Review Nextcloud version',exact:true}).click();await review().waitFor()}
+  const openReview=async()=>{await editor().getByRole('button',{name:'Review Nextcloud version',exact:true}).click();await review().getByRole('button',{name:'Save my changes',exact:true}).waitFor()}
   try{
     await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173')
     await page.getByRole('tab',{name:'List',exact:true}).click()
-    await page.getByLabel('Search this view',{exact:true}).fill('Client brief')
+    await page.getByRole('textbox',{name:'Search this view',exact:true}).fill('Client brief')
     await page.locator('.list-table-row').filter({hasText:'Client brief'}).click()
     await inspector().getByRole('heading',{name:'Client brief',exact:true,level:2}).waitFor()
     await run({page,backend,cached,inspector,editor,review,markdown,begin,save,expectFailure,openReview})

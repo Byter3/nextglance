@@ -59,3 +59,12 @@ test('the card window follows explicit children, shows dependencies independentl
   const after=structuredClone(state);after.records.find(r=>r.id===child.id).completed=true
   assert.equal(floatingNeedsContent(floatingChanges(state,after),{item:true,recordId:card.id,data:{record}}),true)
 })
+
+test('renaming an attached task updates only Notes windows showing its label',()=>{
+  const state=plannerFixture(), after=structuredClone(state)
+  after.records.find(r=>r.id==='task-today').title='Renamed review'
+  const change=floatingChanges(state,after)
+  const windowFor=id=>({data:{config:{},view:{rows:[{kind:'note',attachmentIds:[id]}]}}})
+  assert.equal(floatingNeedsContent(change,windowFor('task-today'),'notes'),true)
+  assert.equal(floatingNeedsContent(change,windowFor('task-personal'),'notes'),false)
+})

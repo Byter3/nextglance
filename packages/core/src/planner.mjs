@@ -440,6 +440,7 @@ export function selectPlanner(state, overrides = {}, index) {
   }
   return {
     records: selected, contextRecordIds, actions, events, resources, overdue, today: dueToday, upcoming, undated,
+    ...(settings.view === 'notes' ? {noteScopeRecords:inScope} : {}),
     spaces: workspace.spaces.map(space => ({...space, openCount: countScope(space.id)})),
     categories: list(workspace.categories).map(category => ({...category, openCount: countScope(category.id)})),
     projects: workspace.projects.filter(project => !project.archived).map(project => ({...project, openCount: countScope(project.id)})),

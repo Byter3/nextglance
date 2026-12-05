@@ -19,6 +19,24 @@ function fixture(){
   }}
   return {api,card,get state(){return state},get creates(){return creates},set failSync(v){failSync=v},set failSave(v){failSave=v},set lost(v){lost=v}}
 }
+test('a manually created subtask recovers the same task and assigns only its explicit card parent',async()=>{
+  const f=fixture()
+  const entry=await prepareCardTask({card:f.card,workspace:f.state.workspace,collectionId:'tasks',title:'Caption review',subtask:true})
+  f.lost=true
+  await assert.rejects(createCardTasks({api:f.api,cardId:'card',entries:[entry]}),/Response lost/)
+  const pending=pendingManualCardTaskEntries(f.state.workspace,'card')
+  assert.equal(f.state.workspace.properties.card.cardTasks?.[entry.key],undefined,'older clients cannot resume a child as a prerequisite')
+  assert.deepEqual(pending,[entry])
+  await createCardTasks({api:f.api,cardId:'card',entries:pending})
+  assert.equal(f.creates,1)
+  assert.deepEqual(f.state.workspace.relations,[])
+  assert.deepEqual(subtaskRelations(f.state.workspace,f.state.records).map(({fromId,toId})=>[fromId,toId]),[['task-1','card']])
+  f.state.workspace=setSubtaskParent(f.state.workspace,f.state.records,'task-1',null)
+  await createCardTasks({api:f.api,cardId:'card',entries:[entry]})
+  assert.equal(f.creates,1)
+  assert.deepEqual(subtaskRelations(f.state.workspace,f.state.records),[])
+})
+
 test('checklist keys survive reordered rows, emphasis and checked-state changes',async()=>{
   const f=fixture(),a=await checklistTaskCandidates({...f.state,card:f.card})
   f.card.body='Paragraph\n\n- [ ] Record sound\n- [x] Collect footage'
