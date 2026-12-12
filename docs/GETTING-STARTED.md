@@ -1,106 +1,95 @@
-# NextGlance: a practical guide
+# Using NextGlance
 
-Updated for **NextGlance 0.6.61** on Windows, Android and Nextcloud. The screenshots use fictional data and show an earlier version of the interface. [Public 0.6.56 downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+Plan work across Nextcloud Tasks, Calendar and Deck, and keep the notes and files that explain it close by. This walkthrough uses a fictional design team in NextGlance 0.6.64. The screenshots come from the app’s shared interface running in the Windows renderer. The same pages are available on Android and in the installed Nextcloud app.
 
-## Start here
+## Connect your account
 
-On **Windows or Android**, open **Settings & connection** and connect your Nextcloud account. Android offers **Continue with Nextcloud Files** or browser sign-in. The **Nextcloud Web app** uses your existing Nextcloud login and needs a connection; there is no separate sign-in or offline mode.
+On Windows or Android, open **Settings & connection**. Android offers **Continue with Nextcloud Files** and browser sign-in. To switch an existing Files connection, choose **Use direct connection** and sign in as the same Nextcloud user. In the web client, open **NextGlance** from the Nextcloud app menu while signed in.
 
-On Android 0.6.32 and later, switch a saved Nextcloud Files connection through **Settings & connection → Use direct connection**. Sign in to your server in the browser with the same Nextcloud user. NextGlance keeps your account, saved data, and background sync settings. Foreground and background sync then connect directly to your server.
+Start in **My overview** to see accessible sources together. If expected items are missing, check the selected Space, page filters and source status in the cloud menu. [Windows setup](../win/README.md) · [Android setup](../android/README.md) · [Web installation](../web/DEPLOYMENT.md)
 
-**My overview** brings your accessible sources together. Its filters still apply. If an item seems missing, check source visibility, assignments and status filters. To organize this overview without making a Space, use **My overview → ⋯ → Group sources**.
+## Choose what belongs in a Space
 
-In 0.6.23 and later, use **Settings & connection → Appearance → Weekend days** to change which dates are shaded. Saturday and Sunday are selected by default. Each installation remembers its own choice.
+1. Open navigation, choose **+** beside **Spaces** and name the Space. In this example, **Work** includes a task list, a Deck board and a calendar.
+2. Open the Space’s **⋯** menu and choose **Manage Space** to change its sources. Removing the Space keeps the original Nextcloud items.
+3. For a heading shared by several sources, choose **Group sources**. The team groups its three work sources under **Delivery**. You can also group sources in **My overview**.
+4. To follow one project on a shared board, choose **Add project**. Select the sources, then use **Narrow by tags**. Items matching any selected tag appear in the project, including future additions.
 
-## 1. Space: choose which sources belong together
+![The Manage Space dialog includes Work calendar, Work tasks and Work Deck. Home tasks is unchecked.](images/guide/01-space-view.png)
 
-Open navigation, choose **+ beside Spaces**, name the Space **Work**, and select Work tasks, Work Deck and Work calendar.
+The **Project A** board below shows matching cards on **Work Deck**. Selecting the whole Work Space also makes Project B’s cards available.
 
-![Work Space shows its selected work sources; Home tasks remain outside it.](images/guide/01-space-view.png)
+![Project A's board shows Design landing page, Build sign-up form and Review accessibility in their respective columns.](images/guide/03-project-view.png)
 
-Work’s pages show items from the selected sources wherever they apply. For example, Board shows the Work tasks and Deck cards, and Notes shows notes included in that Space. Home tasks remain in My overview. Use Work’s **⋯ menu** to change sources or **Delete Space**. Deleting a Space keeps the original items.
+## Choose a page
 
-## 2. Source group: combine related sources under one heading
+| Page | Use it to |
+| --- | --- |
+| **Overview** | See work ranges above calendar bookings for the same dates. Drag the divider to give either pane more room. |
+| **Calendar** | Browse day, week or month. Open a booking for its details or reserve time for a work item. |
+| **Timeline** | See ranges, due dates, prerequisites and explicit subtasks. Expand a parent to reveal its children. |
+| **Board** | Move through status columns, inspect checklists and group related tasks around a card. |
+| **List** | Scan work by due date. Select a group heading to collapse or expand it. |
+| **Notes** | Browse native Notes folders, find a note by tag or favourite, or write a quick note. |
 
-Within Work, open **Group sources**, create **Delivery**, and assign the three Work sources.
+On a narrow screen, tap the current page name to switch pages. Page filters are saved separately for each page and Space. **Map statuses** changes how the current Space displays statuses from its different sources.
 
-![Delivery combines one-day tasks and longer Deck card ranges; connectors show which work depends on which task.](images/guide/02-source-group-view.png)
+## Work ranges, subtasks and dependencies
 
-Timeline and Overview now group their rows under Delivery. Select Delivery in navigation to focus on those sources. Each item keeps its source color and permissions. This grouping affects Work only—not another Space or My overview. **Narrow by tags** can include just part of a source.
+Expand **Design landing page** on Timeline. **Sketch the layout** is indented because it belongs to that card. **Gather reference images** has its own row and a connector because the card waits for it. Collapsing the card hides its explicit child. A client approval milestone can likewise be a prerequisite for several cards and keep its place on the timeline.
 
-In these examples, each task takes one day; Deck cards represent the larger assignment. The Timeline connectors show task-to-card dependencies. Use **Dependencies → Link task** on a card to connect your own tasks.
+![The Delivery timeline shows a parent card, its indented subtask and separate rows joined by dependency arrows.](images/guide/02-source-group-view.png)
 
-## 3. Project: focus on a particular outcome
+Open a card’s **Dependencies** tab to choose the relationship:
 
-Choose **Add project** from Work’s menu. Name it **Project A**, select its sources and choose its native project tag under **Narrow by tags**.
+| What you want | What to do |
+| --- | --- |
+| A new child under this card | Choose **Create subtask**. To use entries in the card description, choose **From checklist**, select the rows and review the destination task list and tags. |
+| An existing task under this card | Under **Subtasks**, choose **Link existing task**. |
+| Work that must finish first | Under **Dependencies**, link an existing item or create a prerequisite. **Waits for** shows incoming work. **Needed by** shows what follows it. |
 
-![Project A shows matching tagged cards from a Deck board shared with Project B.](images/guide/03-project-view.png)
+On Board, enable **Group linked tasks** to read prerequisites and follow-up tasks alongside the card. They retain their own completion and status. An expanded board stack can therefore show more work than the card’s Timeline subtree.
 
-Project A and Project B can share a calendar or Deck board while showing different tagged items, including future matches. Several selected tags mean **any** matching tag. You can also add individual items from their details. Projects remain inside their Space and can sit within a source group.
+![Board places related tasks around Design landing page and preserves the completed task’s strikethrough.](images/guide/05-board-linked-tasks.png)
 
-## Overview: work and bookings together
+For an undated task, open **Not scheduled**. Leave **Hide unscheduled items in timeline** unchecked to show its row in Timeline or in the upper work timeline on Overview. This applies in both **My overview** and named Spaces. Closing the tray and hiding timeline rows are independent choices. Source, assignment and completed-work filters still apply.
 
-![Overview aligns the work timeline above the calendar, with linked tasks, a Deck card and its review booking highlighted.](images/guide/04-overview.png)
+## Schedule or change a booking
 
-**Overview** puts task/card dates above calendar bookings on the same date axis. Select or hover an item to highlight linked work across the panes. Here, one-day tasks support a longer Deck card, and its linked review is an actual calendar booking. Work dates and booked time remain separate.
+In **Overview**, select or hover over a work item to identify its linked booking. **Edit dates** sets the task or card’s work range. On Windows and Android, **Schedule in calendar** creates a real event for the time you reserve. Review the destination, times and inherited tags before saving. On the web, create the event and choose **Link existing event**. The booking can move independently of the work deadline.
 
-## Board: keep linked tasks with their card
+![Overview highlights the connection between the Design landing page card above and its Design review booking below.](images/guide/04-overview.png)
 
-Standalone tasks use a compact row with the title, source list and due date. The circle identifies a task and the kanban folder identifies a Deck card. Hover or focus a task to reveal its details.
+On Windows, drag the middle of an editable calendar item to move it. Drag the top or bottom edge of a timed booking to change only its start or finish. In an all-day lane or Month view, use the left and right edges. Press Escape before dropping to cancel. On a touchscreen, hold the editable item until its selection outline appears, then drag. A short swipe scrolls the view.
 
-Enable **Group linked tasks** in the Board toolbar (or its menu on smaller screens). Tasks the card waits for appear above it, such as **Gather reference images**; tasks that need the card appear below it, such as **Share design summary**.
+For a recurring appointment, open the event, select **Edit event** and choose **This occurrence** or **Entire series**. Use **This occurrence** to move a single meeting. Use **Entire series** to change shared details while preserving separately edited occurrences. Invitations and unsupported changes can be opened in Nextcloud Calendar.
 
-An explicit subtask belongs to its parent card. In the card’s **Dependencies** tab, choose **Create subtask** to make a new task, **Link existing task** to assign one you already have, or **From checklist** to convert checklist entries. To record a work dependency, choose **Create prerequisite** under **Waits for**, or **Create dependent item** under **Needed by**. A task connected only by a dependency keeps its own Timeline row even when Board shows the two items together.
+![The recurring Design review event editor offers This occurrence and Entire series.](images/guide/08-recurring-event.png)
 
-Under **Board → Filters → Completed items**, choose how long completed tasks and cards stay visible. The default is 14 days. You can set another number of days, hide completed items, or show them all.
+## Read or post a Deck comment
 
-**Timeline → Filters → Completed items** has the same 14-day default and remembers its own setting.
+Open a card and select **Comments**. Type under **Add a comment** and choose **Post comment**. If the connection drops during a post, keep the card open and refresh the discussion to check whether the message arrived before sending it again. In **Details → Assigned to**, each assignee has an avatar or initials.
 
-![Board shows linked tasks stacked around Deck cards, including an expanded stack and a clearly crossed-out completed task.](images/guide/05-board-linked-tasks.png)
+![The Comments tab displays a Deck discussion with a reply and an unsent draft beside the List page.](images/guide/07-deck-comments.png)
 
-Tasks peek out from behind the card until you hover or select it; the stack then expands so you can read them. Completed tasks are crossed out. Completed Deck cards stay visible; archived cards are hidden. Completed tasks linked to a visible card remain visible even when other completed tasks are hidden. On touch, hold the card before dragging it—the card follows your finger and highlights its destination.
+The inspector also has **Schedule** for dates and bookings and **Attachments** for linked files and notes. Removing a file link from a Deck card keeps the original file in Nextcloud. **Jump to** on a linked item takes you to its position in a supported view.
 
 ## Notes
 
-Open **Notes** after **List** in My overview or a Space. Choose a folder, a Files tag or **Favorites** to narrow the collection. Open a note to read or edit its Markdown. **Quick note** uses the first line as the title when you leave the title empty. Type a nested folder such as `Production/Reviews`, choose tags, then save. Nextcloud Notes holds the text and folder. Nextcloud Files holds the tags.
+Open **Notes** after **List**. Select a folder to see the notes filed there. **Quick note** lets you choose a folder and tags when adding a note. A nested category such as `Delivery/Design` is part of the Nextcloud Notes folder hierarchy. In the collection you can see favourites and which work a note is attached to before you open it.
 
-The folder pane includes the parent folders of nested categories. Select a folder before choosing **Quick note** to start a note there. A note tile shows its attached tasks, cards and events when they are readable in the current Space. Open the note to select a colour or restore its default. In the formatted editor, select text to apply or remove a coloured highlight. A note's overall colour and its highlighted text are independent.
+![Delivery and its Design folder appear beside three notes. The selected Homepage brief shows a heading and a checklist in its inspector.](images/guide/06-notes-folders.png)
 
-On Android, add a NextGlance home widget, choose **Notes** and select a folder or a single note. Tap a sticky to open it. On Windows, use **Floating windows** in the main menu for a collection. It shows a title and excerpt for each note. Select one to open its own editable sticky, or use **Quick note** to add to the collection. The window frame uses frosted glass when Windows transparency is available. The notes in a collection use opaque surfaces. Use the creation button in any floating view or popped-out item to open the full item form in that window. The available destinations follow the window’s account and Space.
-
-## Everyday planning
-
-**Adjust a Calendar item on Windows.** To finish a booking at 16:00 while keeping its start at 14:00, drag its bottom edge to 16:00 and release. Drag its top edge to adjust the start. In the all-day lane or Month view, use the left and right edges to change dates. Drag the middle to move the whole interval. Press Escape before releasing to cancel. A single-date deadline has no duration to resize.
-
-**Move an event on a touchscreen.** In Calendar or Timeline, hold the editable event until its outline appears, then drag. Lift your finger to save the new position. A short swipe scrolls through dates. A second finger cancels the edit and lets you pinch the view.
-
-**Find information about an item.** Open it and choose a tab by its icon and name. **Details** shows the item's fields, **Schedule** covers dates and bookings, **Dependencies** shows parents, subtasks and the order of work, and **Attachments** lists attached files where supported. Open **Comments** on a Deck card to read its discussion. On narrow screens you can scroll the tabs horizontally.
-
-**Organize tasks.** In Timeline, expand a card to see its explicit subtasks. Use **From checklist** to create subtasks from selected checklist entries. Use **Waits for** or **Needed by** when an item depends on another stage, such as a client approval. A dependency can connect items anywhere on the Timeline. In List, group items by due date and collapse any group by selecting its heading.
-
-**Keep a view close by.** On Windows, choose **Floating windows** from navigation to save a view, or pop out an individual item from its inspector. The tray menu can reopen saved windows. On Android, add a NextGlance widget from your launcher's widget picker. Choose its Space, sources and layout. Calendar widgets offer agenda, day, week and month views.
-
-- **Choose a page.** Overview combines the work timeline and calendar. Calendar offers **Day / Week / Month**. Timeline shows work ranges and dependencies, Board uses status columns, List groups work by due date, and Notes opens your note collection. On phones, tap the current page name to switch.
-- **Calendar history:** Windows and Android default to **All history** under **Settings & connection → Calendar sync → Calendar history**. You can set a past-day limit there. In the Nextcloud app, pick an earlier date to load that part of the calendar when you need it. [DAVx⁵ past event limit](https://manual.davx5.com/settings.html#past-event-time-limit)
-- **Unscheduled work:** open **Not scheduled** on Overview, Calendar or Timeline. Hide the sidebar with its header button or drag its left edge to resize. On Timeline, **Hide unscheduled items in timeline** controls chart rows independently of the sidebar. Calendar and Overview’s dated panes already omit undated work.
-- **Dates and bookings** — **Edit dates** changes a task or card’s work range. On Windows and Android, **Schedule in calendar** creates a linked booking and preselects the work item’s tags. You can edit its title, description, location, reminders and tags. On Web, create the event first and use **Link existing event**. Moving a booking does not automatically move the work deadline.
-- **Events:** open an event to edit its details or use **Delete event**. Supported invitations offer attendee controls or Accept/Tentative/Decline. Restricted recurring/delegated edits open in Nextcloud.
-- **Tasks** — Open a task and choose **Delete task** in the inspector. Verify the task and list in the confirmation. Linked items stay available. For recurring or shared tasks that are read-only here, use Nextcloud Tasks.
-- **Dependencies** — **Waits for** lists prerequisites and **Needed by** lists dependent work. Linked task rows show the current Space's unified status label and color. In a Deck card, **Create task** and **From checklist** preselect the card’s tag names for new tasks. Edit the Tags selection before submitting. **Link task** and checklist matches preserve tags on existing tasks.
-- **Attachments** — Use the **×** next to a shared file in a Deck card to remove the attachment link. The file stays in Nextcloud Files or Notes.
-- **Statuses and filters:** **Map statuses** customizes the current Space; **Use default** restores inheritance. **Filters → Unified statuses** limits the current page. Each page has independent filters, synchronized across devices—including My overview.
-- **Find linked work:** use **Jump to** beside a linked task or event. Board/List offer Calendar or Timeline as the destination.
+Open a note to use the formatted Markdown editor. Its toolbar supports headings, lists, checklists, links and coloured highlights. **Note color** sets the accent for the note as a whole. **Reset color** returns it to its neutral appearance. Deck descriptions share the formatted editor. Windows floating Notes collections can follow one folder, and both Windows and Android can display a single note. [Widgets and floating windows](WIDGET-EXAMPLES.md)
 
 ## Sync and troubleshooting
 
-Spaces, groups, projects, status maps, custom ordering and saved filters sync through Nextcloud. Open pages, dates, scroll positions and panel sizes stay local. Android’s **Background sync** settings control intervals and Wi-Fi preference; Android determines when background jobs actually run.
+| What you see | What to do |
+| --- | --- |
+| A number and **!** on the cloud icon | Open it to see which local changes are waiting for upload. **Saved on this device** acknowledges eligible local edits. Server confirmation follows when the upload succeeds. |
+| **Nextcloud unreachable** or **Source refresh incomplete** | Open **Settings & connection** and inspect the affected sources and their last successful check. Check server access, then use **Refresh sources**. Planner files have their own sync status. |
+| A failed edit or a conflict | Use **Retry edit** to check the latest item. If the server and your draft changed the same field, review the current item before replacing or discarding the draft. |
+| Older dates or completed work seem to be missing | Check the account’s **Calendar history** on Windows or Android, the page’s completed-work age filter and the Space’s source filters. In the web app, navigating to earlier dates requests that date range. |
+| Android sync needs investigating | In **Settings & connection → Troubleshooting**, start a recording, reproduce the issue, then stop and choose **Save log**. Windows has **Performance diagnostics**. |
 
-Tap the **cloud icon** to check source and planner status and retry a failed sync. On Android, use **Settings & connection → Troubleshooting → Start recording**. Reproduce the slow action or reopen the app, then return to stop and **Save log**. The rolling capture runs for up to 24 hours and retains its last saved checkpoint across restarts. Windows offers **Performance diagnostics** for shorter captures. Both reports contain operational timings, counts and error codes with item content excluded.
-
-On Android, **New item** opens while saved destinations are being checked. Fill in a draft and choose a destination. Create becomes available when NextGlance verifies that it can write to that destination. If a task or Deck edit reports a version conflict, **Retry edit** checks the current item. When changes overlap, use **Review item** to see the current version. You can then discard the failed attempt and make a replacement edit.
-
-On Android with a direct connection, **Saved on this device** means an eligible edit is in the durable upload queue. NextGlance attempts the upload promptly and can resume after the app closes. Tap the **cloud icon** to see how many uploads are pending and review any failed edit. Invitations, recurring events and attachments can require a live connection. The six-hour default is for periodic background checks. Android schedules those checks according to network and battery conditions.
-
-Android checks enabled sources and planner data when you open the app or return to it. You can browse the saved view during this check. Calendar reads nearby saved dates while you swipe. A busy week can briefly fill in when you reach it. The cloud icon reports whether the app is checking, waiting for Wi-Fi or has a change to upload. A first sync, a change in permissions or an expired checkpoint can require a longer read.
-
-For Web installation, use the [manual deployment guide](../web/DEPLOYMENT.md). Current platform limits and unverified device/server behavior are recorded in the [parity ledger](../specs/FEATURE_PARITY.md).
+Android shows saved data while it checks for changes on open or return. Eligible uploads can continue after dismissal. Periodic checks default to six hours and depend on Android scheduling, battery and network settings. Android’s system **Force stop** suspends jobs until you reopen the app. The installed web client needs an active connection. [Android sync settings and evidence](ANDROID-BACKGROUND-SYNC.md) · [Platform verification](../specs/FEATURE_PARITY.md)

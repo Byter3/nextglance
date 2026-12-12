@@ -1,76 +1,39 @@
-# NextGlance Windows client
+# NextGlance for Windows
 
-This is the working Electron client. `electron/` contains the main process, preload and operating-system integration. `src/main.ts` supplies the desktop or browser-preview adapter to the shared Vue UI. `dist/` is generated frontend output; `release/` is generated packaging output when packaging directly from this client.
+Run the portable `NextGlance-0.6.64-Windows.exe` (file version `0.6.64.66`). In a local release checkout, point your shortcut at `win/release/NextGlance-Latest.exe`. To switch versions, right-click the notification-area icon, choose **Quit NextGlance**, then start the new executable. The portable uses the same Windows account profile across upgrades. [Release packages and SHA-256 checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
 
-The client consumes `@nextspace/contracts`, `@nextspace/core`, `@nextspace/ui` and `@nextspace/nextcloud-node` through package exports. UI dependencies are bundled during the frontend build. The Node connector and core runtime dependencies are included by Electron packaging.
+## Connect and refresh
+
+Open **Settings & connection**, enter your Nextcloud server address and complete sign-in in your browser. **Use an app password instead** accepts a Nextcloud username and app password. Windows protects saved credentials in the local profile at `%APPDATA%\Nextspace`. The client connects to Nextcloud directly. The server-side NextGlance app is optional for Windows and Android.
+
+Choose a Space or **My overview** to open Overview, Calendar, Timeline, Board, List or Notes. **Refresh sources** checks Calendar, Tasks, Deck, Notes and Collectives. Settings shows the last successful check for each source and a separate status for planner files. **Nextcloud unreachable** means every reporting source encountered a network failure. **Source refresh incomplete** means only part of the refresh succeeded. Saved items remain available during a connection failure. [Illustrated guide to Spaces, pages and editing](../docs/GETTING-STARTED.md)
+
+**Calendar history** defaults to **All history**. You can limit past days for this account on this PC. Subsequent refreshes reuse verified calendar revisions and downloaded documents. Board and Timeline each have their own age filter for completed work, initially 14 days. Choose **Settings & connection → Appearance → Weekend days** to change the default Saturday/Sunday shading on this installation.
 
 ## Tray and floating windows
 
-Closing the main window keeps NextGlance in the Windows notification area. Click its tray icon to bring the planner forward. Right-click for saved floating windows or **Quit NextGlance**.
+Closing the main planner leaves NextGlance in the notification area. Click the tray icon to bring it back. Right-click to reopen a saved floating window or quit the app.
 
-Open **Floating windows** from the navigation menu. Pick a Space and page, give the window a name, choose its sources and filters, then select **Create window**. Drag the heading to move it, resize its edges or use the pin for always-on-top. Closing a saved window keeps it available from the menu and tray. Windows left open reappear on launch with their saved bounds and pin setting.
-
-For a folder of notes, choose the **Notes** page and select the folder under Sources. Each preview opens an editable sticky. **Quick note** captures a native Nextcloud note with a category and optional Files tags. The single-note editor and collection follow the window’s theme and transparency setting.
-
-To keep one item on the desktop, open its inspector and choose **Pop out item**. Tasks show completion and due information, events show their booking, and Deck cards show their Board stack, labels and explicit subtasks. Item windows left open also return on launch. Closing a window keeps the underlying Nextcloud item. Use **New item** inside a floating window to open the full creation form there. Its destinations follow the window’s saved Space. Edit Markdown in place on an editable note, task, card or event.
+- **Keep a page on the desktop.** In navigation, choose **Floating windows**, pick a Space and page, select sources and filters, name the window and choose **Create window**. Drag its heading to move it, resize its edges or pin it on top. Windows left open reappear on launch at their saved positions.
+- **Browse a Notes folder.** In a floating Notes collection, use **Notes folder** to choose **All notes**, **Notes root** or an accessible nested category. The window remembers the selection. Open a preview as a sticky or use **Quick note** to create in the selected writable folder with optional Files tags.
+- **Keep one item open.** Use **Pop out item** in its inspector. A task shows completion and due information, an event shows its booking, and a Deck card shows its stack, labels and explicit subtasks. Editable items support formatted text. **New item** opens a separate creation form using destinations available in the originating Space. The open item's draft stays available.
 
 ## Adjust dates in Calendar
 
-In the Windows Calendar, drag the top or bottom of a timed item to adjust its start or finish. In an all-day row or Month view, drag the left or right edge by whole days. Drag the middle to move the entire interval. Check the preview and release to save, or press Escape to cancel. A deadline with only one date opens in the date editor if you need to give it a range.
+Drag the top or bottom of a timed item to resize it. For an all-day row or Month view, drag the left or right edge by whole days. Drag the middle to move the interval. Release to save or press Escape to cancel. Use the date editor to give a single-date deadline a range. For an editable recurring appointment without participants, open its editor and choose **This occurrence** or **Entire series** before changing the dates.
 
-The item side panel pairs icons with its Details, Schedule, Dependencies and Attachments labels. Deck cards also offer Comments.
+## Develop and verify
 
-## Work from the repository root
+Install the locked workspace dependencies from the repository root. The Electron main process handles credentials, networking and local storage. Its preload exposes permitted operations to the shared Vue renderer. Set `NEXTSPACE_DATA_DIR` to an isolated directory for a fixture profile. The established application ID is `local.nextspace.workspace`. [Workspace setup](../README.md) · [Windows development instructions](AGENTS.md)
 
-Install the workspace once with `pnpm install` at the repository root. The established commands remain aliases for this client. Build, start and packaging commands below are reference instructions for an explicitly authorized playable-build milestone; regular coding uses targeted tests and no-emit type checks under [AGENTS.md](AGENTS.md).
-
-| Root command | Result |
+| From the repository root | Use |
 | --- | --- |
-| `pnpm dev` | Starts the Windows frontend's browser development server on `127.0.0.1:5173`. |
-| `pnpm build` | Checks and builds the Windows frontend into `win/dist`. |
-| `pnpm desktop` | Opens Electron using the existing frontend build. |
-| `pnpm start` | Builds the frontend, then opens Electron. |
-| `pnpm package:win` | Builds the versioned portable EXE into `win/release` and updates `NextGlance-Latest.exe`. |
-| `pnpm package:win:dir` | Builds an unpacked app into `win/release/win-unpacked` for verification. |
-| `pnpm test` | Runs the root test files under `tests/`. Client-specific tests run separately. |
-| `pnpm typecheck` | Checks the workspace TypeScript/Vue sources. |
+| `pnpm dev` | Open the presentation preview at `http://127.0.0.1:5173`. It can save preview planner settings locally. Connected account work requires Electron. |
+| `pnpm desktop` | Start Electron with an existing `win/dist/` frontend. |
+| `pnpm typecheck` | Run the root no-emit check for Windows and shared UI/contracts. |
+| `node --test win/tests/spec-vectors.test.mjs win/tests/deck-comments.test.mjs` | Exercise the shared contract and Windows Deck discussion handling. |
+| `node --test win/tests/floating-host.test.mjs win/tests/native-edit-queue.test.mjs` | Exercise saved window management and local edit delivery. |
+| `pnpm test:desktop` / `pnpm test:connected` | With the built frontend available, run Electron against an isolated profile or a loopback Nextcloud fixture. |
+| `pnpm test:ui` | Exercise the browser fixture in installed Edge with the development server running. |
 
-`Start-Nextspace.cmd` at the root still runs `pnpm start`. The browser preview contains no native account data and does not sign in to Nextcloud; use the Electron application for connected work.
-
-## Work with the client package
-
-From the root, use `pnpm --filter @nextspace/windows <script>`, or enter this directory and run its scripts directly. For example:
-
-```powershell
-pnpm --filter @nextspace/windows dev
-pnpm --filter @nextspace/windows build
-pnpm --filter @nextspace/windows start
-pnpm --filter @nextspace/windows package:win
-pnpm --filter @nextspace/windows package:dir
-```
-
-Both filtered packaging commands and root aliases use `win/release`. After an authorized package build, run `node tests/desktop-smoke.mjs --packaged`; the smoke test uses `win/release/win-unpacked`. Generated output is Git-excluded and is not part of source publication.
-
-Point your Windows shortcut at `win/release/NextGlance-Latest.exe`. Each successful portable package refreshes this file and keeps the versioned EXE. If Windows locks the shortcut target, close the running copy and run `node win/scripts/update-latest.mjs` from the repository root to update it from the existing package.
-
-The relevant integration commands run from the root:
-
-```powershell
-pnpm test:desktop
-pnpm test:connected
-pnpm test:ui
-```
-
-UI fixture tests need the development server running. The connected desktop test uses an isolated HTTP fixture and a separate app profile. See the root [verification notes](../docs/VERIFICATION.md) for recorded results; the commands here are instructions, not a claim that a newly changed checkout has already passed.
-
-## Profile and identity
-
-The host uses `%APPDATA%/Nextspace` for account files, Windows-encrypted credentials and Chromium preferences. Set `NEXTSPACE_DATA_DIR` to a separate directory for fixture testing. The app ID is `local.nextspace.workspace`. These identities preserve existing profiles across portable updates.
-
-The local executable is `win/release/NextGlance-0.6.61-Windows.exe`, file version `0.6.61.63`. **Quit NextGlance** from the tray before replacing a running copy. For the package hash and tests of the portable and its floating windows, see the [release record](../docs/RELEASES.md) and [parity ledger](../specs/FEATURE_PARITY.md).
-
-In Settings & connection → Appearance, choose which weekdays receive weekend shading. Saturday and Sunday are selected initially; selecting no days is supported. The choice applies across this installation's pages and Spaces and stays local to this Windows profile.
-
-Calendar history in Settings & connection defaults to All history. Choose a number of days to limit past events on this device and account. The first complete history read may take longer; subsequent refreshes reuse private saved resources and collection revisions, downloading changes. A failed or limited read keeps prior usable records and reports the failure. Changing the setting refreshes Calendar independently of Tasks, Deck and planner metadata. Board options separately control the age of visible completed Tasks and Deck cards, initially 14 days.
-
-Loading native Calendar history does not expand synchronized planner metadata. Existing linked item IDs remain stable; new native items enter the planner identity registry when referenced by a customization. Native refresh results and planner metadata errors are reported independently, so a planner metadata limit does not discard a completed source read.
+**Release packaging.** At an explicitly requested playable milestone, `pnpm package:win` builds the frontend, writes the versioned portable under `win/release/` and refreshes the stable executable. If Windows locks the target, quit the running copy from the tray, then run `node win/scripts/update-latest.mjs` from the repository root. Earlier versioned executables are retained. For an unpacked milestone build, `pnpm package:win:dir` writes `win/release/win-unpacked/`. Run `node tests/desktop-smoke.mjs --packaged` to exercise that directory. The root `pnpm start` and `Start-Nextspace.cmd` both trigger a full frontend build. [Verification procedures](../docs/VERIFICATION.md) · [Recorded results](../specs/FEATURE_PARITY.md)

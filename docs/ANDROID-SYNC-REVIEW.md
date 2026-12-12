@@ -1,6 +1,12 @@
 # Android sync and responsiveness review, November 2026
 
-This review describes the November implementation. For current foreground and background behavior, worker entry points and open device checks, use the [Android sync guide](ANDROID-BACKGROUND-SYNC.md). The [0.6.60 measurements](NOTES-AND-PERFORMANCE-PLAN.md) cover cold Calendar navigation and closed-app publication.
+This historical review covers the 0.6.14–0.6.17 source and the investigation that led to SYNC-14. The evidence and recommendations below use those versions. For the 0.6.64 code, follow the foreground controller, native scheduled reader and publication path in the current guides. [Android sync guide](ANDROID-BACKGROUND-SYNC.md) · [Maintainer handoff](MAINTAINER-HANDOFF.md)
+
+Later work addresses several issues raised in subsequent reviews. SYNC-31 fixtures exercise three checklist tasks surviving process exit and an unchanged scoped index writing zero rows after reopen. SYNC-35 fixtures cover a verified unchanged generation skipping the record walk, depth-zero DAV change reports and retaining unrelated collection checkpoints after denial. That milestone also measured a single changed event on a physical tablet. Broad reads and recovery can still require the private archive. [SYNC-31 results](../specs/FEATURE_PARITY.md#android-checklist-recovery-and-saved-space-startup--sync-31) · [SYNC-35 results](../specs/FEATURE_PARITY.md#incremental-android-refresh-and-bounded-projections--sync-35--perf-24)
+
+In the 30 November tablet diagnostic for 0.6.51, Android restored 9,974 saved items and zero Calendar checkpoints. A successful five-source pass took 56 seconds and processed 5,087 Tasks and Calendar documents with only 18 downloaded bodies. About 8.7 seconds went to saving the source cache and 2.6 seconds to publishing the view. The longer wait also included an interrupted earlier pass and a delay after resuming. The diagnostic did not identify what cleared the checkpoints or explain the entire delay. Later scoped-denial and startup-race tests cover specific ways to lose a checkpoint. Attributing the November incident to either path would require additional evidence.
+
+The 0.6.60 phone measurements and 0.6.63 tablet runs used different workloads. On the tablet, a forced Calendar/Tasks recovery job and its unchanged repeats establish closed-app publication. Five consecutive sub-ten-second foreground refreshes on the comparison tablet and a natural periodic wake with a widget update remain open. [Phone measurements](NOTES-AND-PERFORMANCE-PLAN.md) · [Tablet observations](ANDROID-BACKGROUND-SYNC.md#physical-device-evidence-and-open-checks)
 
 ## Local startup before synchronization
 

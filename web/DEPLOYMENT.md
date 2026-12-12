@@ -1,80 +1,73 @@
 # Install NextGlance inside Nextcloud
 
-NextGlance appears in Nextcloud's app navigation. It uses your existing login and edits the same native data and planner files as the other clients. It requires a connection.
+This guide is for a Nextcloud administrator installing the **0.6.64** app. Once enabled, **NextGlance** appears in app navigation and opens with the user's existing session. Windows and Android connect independently. Deployment and live acceptance on Server 34.x and 35.x are still pending for this release. [Web client guide](README.md) · [Verification ledger](../specs/FEATURE_PARITY.md)
 
-Nextcloud 34.x and 35.x are the targets. Real-server acceptance is still pending on both versions. Start with a separate account and fictional items.
+## Before installing
 
-## 1. Get the server package
+- **Package.** Use the installable `NextGlance-0.6.64-Nextcloud.tar.gz` and its companion `.sha256` from `web/release/`. Compare its hash with the release record. The install archive has a single `nextglance/` directory containing PHP, compiled JS/CSS, licensing and matching source. The GitHub repository's automatic source download requires a build before installation. [Release record and checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
+- **PHP.** Use a PHP version accepted by the server and app. Server 34 accepts PHP 8.2–8.5 and Server 35 accepts 8.3–8.5. Run `occ` as the web service user with the PHP version used by the web server. [App manifest](appinfo/info.xml) · [Server 34 PHP check](https://github.com/nextcloud/server/blob/stable34/lib/versioncheck.php) · [Server 35 PHP check](https://github.com/nextcloud/server/blob/stable35/lib/versioncheck.php) · [Running occ](https://docs.nextcloud.com/server/stable/admin_manual/occ_command.html)
+- **Custom apps and permissions.** Identify the site's configured custom-app directory and its normal ownership/permissions. For containers, use the persistent custom-app volume and run `occ` inside the Nextcloud container. Deck, Notes and Collectives must be enabled for users who need those integrations. Native source and Files permissions still apply. [Nextcloud app directory configuration](https://docs.nextcloud.com/server/stable/admin_manual/configuration_server/config_sample_php_parameters.html#apps-paths)
 
-Use the local **NextGlance-0.6.61-Nextcloud.tar.gz** archive and its companion checksum from `web/release/`. The GitHub source checkout can also produce this archive with the commands below. The package contains a single `nextglance/` directory with compiled assets, PHP files, the license and matching source. If you need the earlier 0.6.56 package, its download is on GitHub. [0.6.61 release record and checksum](../docs/RELEASES.md) · [0.6.56 GitHub downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56)
+## First installation
 
-### Building from source
+The commands below assume a conventional Linux installation at `/var/www/nextcloud`, an existing configured `custom_apps/` directory and the web user `www-data`. Adapt these to your installation. Run the first block in the directory containing the archive and checksum.
 
-Use Node.js 24+ and the pnpm version in the root `package.json`. If `pnpm` is missing, install that version with `npm install --global pnpm@11.25.0`, then open a new terminal. Run from the repository root:
-
-```powershell
-pnpm install --frozen-lockfile
-pnpm --filter @nextspace/nextcloud typecheck
-pnpm --filter @nextspace/nextcloud test
+```bash
+sha256sum -c NextGlance-0.6.64-Nextcloud.tar.gz.sha256
+tar -tzf NextGlance-0.6.64-Nextcloud.tar.gz
 ```
 
-For an explicitly requested installable milestone, compile and package once:
+Continue after the checksum passes, every archive member is under `nextglance/`, and there is no existing `custom_apps/nextglance/` directory. For an existing installation, use the update procedure below.
+
+```bash
+sudo tar -xzf NextGlance-0.6.64-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
+sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
+sudo -u www-data php /var/www/nextcloud/occ app:list
+```
+
+The example ownership step applies to sites that use `www-data` for their custom apps. The manual package is unsigned. Keep your site's normal integrity checks in place.
+
+## Verify the installed session
+
+Sign in with a separate test account and open **NextGlance** from navigation. Use disposable items for checks that change server data. Record the server major, app version and enabled integrations with each result.
+
+| Check | Expected result |
+| --- | --- |
+| Open Overview, Calendar, Timeline, Board, List and Notes | The native header and theme remain usable. Only sources available to this user appear. Navigating to older Calendar dates loads the selected period. |
+| Create a tagged note in a nested category | Nextcloud Notes shows the content and folder. Files shows the assigned tags. |
+| Create a task with a dependency, then change a Space's source grouping | The inspector shows the chosen relation. Another connected NextGlance client sees the planner organization after sync. |
+| Open a Deck card with an assignee and post a test comment | The Details tab shows the assignee with an avatar or initials. The comment appears once in the native Deck discussion. |
+| Edit one occurrence of a weekly Free event, then edit the series title | Nextcloud Calendar shows the exception at its selected time and preserves the other occurrences. |
+| Disconnect and reconnect the network. On a separate run, expire the session and refresh. | An open view disables edits offline. Detected session expiry hides private content and requires a fresh Nextcloud sign-in. |
+| Choose **Source code** in Settings | The browser downloads the matching source archive under the app's `source/` directory. |
+
+Run these checks independently on Server 34 and 35. Browser fixtures and the packaged asset smoke test are recorded in the [verification ledger](../specs/FEATURE_PARITY.md).
+
+## Update or roll back
+
+1. Verify the replacement archive and hash. Take the normal Nextcloud backup and save the old `nextglance/` app directory outside the web root.
+2. Disable the app with `occ app:disable nextglance`. Replace the complete old app directory with the extracted new `nextglance/` directory, then restore the site's normal ownership and permissions.
+3. Enable it with `occ app:enable nextglance`. If Nextcloud reports that an upgrade is required, use its normal `occ upgrade` procedure. Confirm the installed version with `occ app:list`, refresh the browser and repeat the session checks.
+4. To roll back a code replacement, disable the app and restore its saved directory and ownership. Re-enable it only if Nextcloud accepts that version. This release adds no NextGlance database schema. If Nextcloud requires a database rollback, follow the server's backup/restore procedure for a consistent installation. Preserve the active native records and `/Workspace/Nextspace/` planner files, which other clients also use. [Nextcloud administration CLI](https://docs.nextcloud.com/server/stable/admin_manual/occ_command.html)
+
+## Troubleshooting
+
+| Symptom | Check |
+| --- | --- |
+| NextGlance is missing from navigation | Confirm `custom_apps/nextglance/appinfo/info.xml`, configured app path, PHP compatibility and `occ app:list`. |
+| Blank page or missing styles | In the browser Network panel, inspect the requests for `nextglance.js` and `nextglance.css`. Check the packaged archive was extracted. Keep cookies, request tokens and private server logs local. |
+| Session/sign-in error | Reload Nextcloud and sign in again. Check the proxy's public origin and installation subpath against the URL used in the browser. |
+| A source or operation is unavailable | Check that the account can perform it in the native Nextcloud app and that the operation is supported by this client. [Current boundaries](README.md#current-boundaries) |
+| The source download fails | Check the packaged `source/NextGlance-0.6.64-source.tar.gz` and the server's static-file handling for that specific app path. |
+
+## Building the installable archive
+
+For an explicitly requested package milestone, start at the repository root with the pnpm version pinned in `package.json` and the locked dependencies installed. Run the [fast Web checks](README.md#architecture-and-fast-checks) first. Then build and package the matching source once.
 
 ```powershell
 pnpm --filter @nextspace/nextcloud build
 pnpm --filter @nextspace/nextcloud package
 ```
 
-The package command writes the archive and its companion `.sha256` file to `web/release/`.
-
-## 2. Install on the server
-
-You need administrator shell access and a configured writable custom-app directory. Nextcloud 34 requires PHP 8.2–8.5; Nextcloud 35 requires PHP 8.3–8.5. The web server and `occ` CLI must use compatible PHP. Optional Deck, Notes and Collectives apps must be enabled for the test user to use those integrations. Calendar/Tasks data and Files permissions remain native. See [Nextcloud's custom-app directory configuration](https://docs.nextcloud.com/server/stable/admin_manual/configuration_server/config_sample_php_parameters.html#apps-paths).
-
-Copy the archive and its companion checksum to the server. Verify the SHA-256 digest before extracting.
-
-The commands below assume a first installation at `/var/www/nextcloud`, a custom directory at `custom_apps/`, and web user `www-data`. Adapt these to your installation. Docker/AIO uses the persistent mapped custom-app volume and runs `occ` inside the Nextcloud container. For an existing installation, use the update procedure in step 4.
-
-```bash
-cd /tmp
-sha256sum -c NextGlance-0.6.61-Nextcloud.tar.gz.sha256
-tar -tzf NextGlance-0.6.61-Nextcloud.tar.gz
-# Check that every entry is under nextglance/ before extracting.
-sudo mkdir -p /var/www/nextcloud/custom_apps
-sudo tar -xzf NextGlance-0.6.61-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
-sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
-sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
-```
-
-The release archive is unsigned. Keep your normal Nextcloud file permissions and integrity checks enabled.
-
-## 3. Open and check it
-
-Sign in normally, refresh Nextcloud and choose **NextGlance** in its app navigation. No additional password is requested. Check:
-
-- The native header and theme stay intact when opening Overview, Calendar, Timeline, Board, List and Notes.
-- Open Notes and create a tagged note in a nested category using a test account. Open the saved note in Nextcloud Notes, then check its folder, contents and Files tags.
-- Expected sources and Spaces load. Planner metadata remains in `/Workspace/Nextspace/`; no account data is copied from another client.
-- On disposable test items, try a supported edit and verify it in the native Nextcloud app. Then verify a Space/group change in another current NextGlance client.
-- Create a test task with a dependency from the current Space. Check the link in the new task’s inspector and try assigning a tag name already loaded from another task list.
-- Open a Deck card. Use the icon and text labels to find **Links**, then open **Comments** and check its native discussion.
-- Create a weekly Free event in a test calendar. Open a later occurrence, edit the series and check the updated occurrences in Nextcloud Calendar.
-- Loss of connection disables writes and shows a warning. Logout/session expiry hides private content and requires Nextcloud sign-in again.
-- **Source code** in settings downloads the matching source archive. If the server blocks `.tar.gz` static downloads, allow that specific app source path through its normal static-file configuration.
-
-Unavailable operations stay disabled. Read the [current implementation limits](README.md#current-boundaries) before testing. Check each Nextcloud major separately; passing on 34 does not establish 35 compatibility.
-
-## 4. Update or roll back
-
-Before updating, make your normal Nextcloud data/database backup and save the **old app directory outside the web root**. Disable the app with `occ app:disable nextglance`. Replace its directory with the new archive's `nextglance/` directory, restore ownership, then run `occ app:enable nextglance` and `occ upgrade` if Nextcloud requests an app upgrade. Refresh the browser. Do not merge new code over an old directory and leave obsolete files behind.
-
-To roll back, disable NextGlance and restore the saved app directory and ownership, then enable it again. If a future release introduces database migrations, follow that release's migration/restore instructions; code-only rollback may then be insufficient. This initial host adds no app database schema. **Do not delete or restore older planner files as part of a code rollback:** native records and `/Workspace/Nextspace/` are shared with your other clients.
-
-## If it does not open
-
-- **Missing app:** check the directory is exactly `custom_apps/nextglance/appinfo/info.xml`, the configured app path, PHP version and `occ app:list`.
-- **Blank page or missing styling:** check browser Network/Console for `nextglance.js` and `nextglance.css`; upload the packaged archive, not just the source folder. Review Nextcloud's server log without sharing session cookies or tokens.
-- **Sign-in/session error:** reload Nextcloud and sign in again. Reverse-proxy origin/subdirectory configuration must match the URL you use; no separate API password is needed.
-- **Source/edit unavailable:** check the native app is enabled and the same user can perform the action there. Do not loosen server permissions or bypass conflict errors.
-
-Official administration reference: [using the occ command](https://docs.nextcloud.com/server/stable/admin_manual/occ_command.html). Publication, deployment to a live account, and App Store registration remain separate explicit steps.
+The build produces `web/dist/js/` and `web/dist/css/`. The packaging script reads those assets and writes the installation archive plus its `.sha256` file under `web/release/`. [Workspace setup](../README.md) · [Package script](scripts/package.mjs)

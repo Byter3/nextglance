@@ -1,26 +1,39 @@
-# Android widget examples
+# Android widgets and Windows floating windows
 
-Give each widget its own name, page, Space, sources and filters. For example, keep a calendar-only widget beside a Board widget that combines Tasks and Deck.
+Use a Calendar beside your daily task list, keep one Deck card and its subtasks on screen, or open a folder of review notes. Android puts widgets on the launcher. Windows opens independent windows that can stay above the main planner.
 
-![Overview and Timeline widgets with compact work rows and dependency arrows between scheduled bars.](images/widgets/work-timelines.png)
+## Add an Android home widget
 
-The Overview and Timeline illustration uses the 0.6.27 layout geometry with fictional Studio data. The launcher’s size and system text settings determine the final appearance and visible rows. [Open the full-size illustration](images/widgets/work-timelines.png).
+1. Open your launcher's widget picker, select **NextGlance** and place a widget on the home screen.
+2. Choose the page and Space. Select the sources you want that widget to show. For example, choose only **Work calendar** for a meeting calendar, or include both a task list and a Deck board for a work Timeline.
+3. Set dates, filters, grouping and transparency. Resize the widget on the launcher. The gear reopens this widget’s configuration.
+4. Tap an item for its details, **Open** for the page and Space, or **+** to create an item using the widget’s available destinations.
 
-| Example | Settings to try |
+| Widget | Settings worth trying |
 | --- | --- |
-| **Notes collection** | Choose **Notes**, select the folders under Sources and leave **Notes collection or pinned note** on **Notes collection**. Tap a preview to open the note in NextGlance. Use **+** for a quick note. |
-| **Single note** | Choose **Notes** and pick one note under **Notes collection or pinned note**. Its identity survives a title change. |
-| **Calendar · Today** | Choose **Calendar**, **Day** layout and **Today** under Dates. Overlapping bookings share the time grid. **Agenda** gives you a list instead. |
-| **Calendar · Week** | Page: Calendar; layout: Week; select only your calendar sources. All-day items have their own strip. |
-| **Overview** | Select Calendar events, Tasks and Deck cards. Dated work sits above the timed calendar on the same dates. |
-| **Timeline** | Choose a Space and **App hierarchy**. Expand a Deck card to show its explicit subtasks. Arrows between scheduled work show which item is waiting for another. Use **Hide unscheduled work in Timeline** to control undated rows. |
-| **Board** | Enable **Group linked tasks with Deck cards**. The card can show its subtasks, prerequisites and follow-up work. Each linked task keeps its own status. |
-| **List** | Select Tasks and group by **Date** for due-date groups, including unscheduled items. Tap a group heading to collapse or expand it. |
+| **Calendar** | Choose **Day** or **Week** for a time grid, **Month** for dates, or **Agenda** for a list. All-day and timed bookings use separate areas on the grid. A larger widget gives titles more room. |
+| **Overview** | Include Tasks, Deck and Calendar to put work and bookings on the same dates. |
+| **Timeline** | Choose **App hierarchy**, expand the card to show explicit subtasks and use the undated-work setting to include tasks without dates. Connectors identify dependencies between scheduled items. |
+| **Board** | Select both task and Deck sources, then enable **Group linked tasks with Deck cards**. Each task keeps its own status. |
+| **List** | Choose Tasks and group by **Date** for due-date groups. Tap a group heading to expand or collapse it. |
+| **Notes** | Select the Notes sources or folders and choose **Notes collection** or a single pinned note. Tap a preview to open it. A pinned note follows the same note when its title changes. |
 
-Add **NextGlance** from your launcher's widget picker, then choose its settings. Use the gear to change that widget; deleting it removes its configuration without deleting your Nextcloud data. **+** opens creation in the app using the widget's allowed destinations. Tap an item for details or **Open** for the normal page and Space. Widget filters do not replace the app's saved page filters.
+The widget keeps its own source choices and filters. Check these settings if its contents differ from the main page. The last valid saved view can remain visible during a refresh. Widget delivery also depends on the launcher and Android’s background scheduling. [Android widget setup](../android/README.md#home-widgets) · [Android background sync](ANDROID-BACKGROUND-SYNC.md)
 
-Adjust transparency to control how much wallpaper shows through. Weekend-day shading follows **Settings & connection → Appearance**. Resize a widget to see more content. Calendar Month shows the selected day’s itinerary when space allows. Tap the widget title to open the planner for small or overlapping schedule blocks.
+## Save a Windows floating view
 
-The [original six-widget design gallery](images/widgets/widget-gallery.png) shows Calendar Today and Week, Overview, Timeline, Board and List from an earlier design. Both illustrations use fixed sample dates and synthesized data projected by the [shared widget core](../packages/core/src/widgets.mjs).
+Open navigation in the Windows app and choose **Floating windows**. Create a view, give it a recognisable name, then choose its page, Space, sources and display options. Use the pin button to keep it on top. Closing a saved view leaves it in the library. Reopen it from **Floating windows** or the tray menu.
 
-[Android setup and limits](../android/README.md#home-widgets) · [Windows floating windows](../win/README.md#tray-and-floating-windows) · [Implementation and verification](ANDROID-WIDGET-PLAN.md)
+For a **Notes** view, select **All notes**, **Notes root** or a folder. A folder shows the notes filed directly there. The window remembers the selection and **Quick note** uses that folder when writable. Here, **Review notebook** shows three notes filed in **Studio/Review**.
+
+![A Windows floating Notes collection shows the Studio/Review folder and three colour-accented note previews.](images/windows/notes-folder.png)
+
+## Pop out one item on Windows
+
+Open the item’s inspector and choose its floating-window action. A task window shows task information, an event window shows its booking, and a single note opens as one editable sticky note. For a Deck card, the top-level card and each explicit subtask have their own rows. Select the subtask count to collapse or expand them.
+
+![A floating Deck card shows Edit the opening sequence and its two distinct child tasks, one complete and one still open.](images/windows/deck-card.png)
+
+Use **+** in a floating window to open creation in a separate window. You can keep the original item and its draft visible. NextGlance remembers which item windows were open across an app restart. The tray menu also lets you bring back the main planner or quit the process. [Windows tray and floating windows](../win/README.md#tray-and-floating-windows)
+
+Both screenshots were taken from real Electron windows with fictional records in a disposable profile. [Reproduce the screenshots](README.md#reproduce-the-guide-screenshots)

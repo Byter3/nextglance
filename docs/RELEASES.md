@@ -1,6 +1,45 @@
 # NextGlance releases and package checksums
 
-Versioned builds are kept in `win/release/`, `android/release/` and `web/release/`. Checksums identify the packages built from each release. Published packages are also available as [GitHub release downloads](https://github.com/Byter3/nextglance/releases).
+Versioned builds are kept locally in `win/release/`, `android/release/` and `web/release/`. Each entry records the package checksums and evidence for that version. See the [0.6.64 source update](RELEASE-NOTES-0.6.64.md) for changes since 0.6.61, the [documentation index](README.md) for current instructions and [GitHub releases](https://github.com/Byter3/nextglance/releases) for published downloads.
+
+## 0.6.64 — Connection reporting and assigned avatars on all three clients
+
+Settings reports when Nextcloud is unreachable or only some sources have refreshed. Source discovery, planner sync and Deck discussion reads explain a recognized connection refusal. The Comments tab can retry the same card after the server returns. Assigned users appear with their avatars in Deck card Details, with initials available offline. The Windows portable was exercised with an isolated account and a loopback server that stopped and restarted during a discussion read. [Verification ledger](../specs/FEATURE_PARITY.md)
+
+The Android APK uses versionCode 66 and the same signer as 0.6.63. The installed Web app now also includes Deck comment posting and recurring event edits. Its packaged JavaScript opened all six pages in a browser using an isolated Nextcloud session fixture.
+
+The fresh Windows build reproduced the entire compressed application payload, including all 77 extracted files. The portable wrappers differed outside that payload. The stable Windows shortcut uses the original verified 0.6.64 executable and preserves its checksum.
+
+| Local package | Version | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows portable and Latest | 0.6.64.66 | 101,405,168 | `270eb4dd78dd4b1a4453b854fae8fa97eb1eb360380d4468072604fa6b70f1f5` |
+| Android debug APK | 0.6.64 (66) | 13,621,236 | `8a2ca7091e8ab42ccf1d6fbaf4666b77c2fc816145490f724f0cd250625c5ade` |
+| Installable Nextcloud app | 0.6.64 | 2,372,327 | `88a95df8efd96ccdd8a90189dc3606853821a606abd7bdc51765852c33336b2f` |
+
+## 0.6.63 — Android background sync and Windows planner updates
+
+The local Android package uses versionCode 65. A Calendar/Tasks job that finishes downloading now gets a separate budget to save its results. Recovery can reuse its verified local data when it needs additional cached documents. After recovery, four unchanged checks on the connected tablet took 5.4 to 14.0 seconds, including a fresh process and a swipe away in Recents. All four reused nine collection checkpoints and downloaded zero event bodies.
+
+Deck card discussions support posting and author avatars. Recurring appointments offer individual occurrence and series-detail edits. The Windows portable also supports native folders in floating Notes collections. Its file version is 0.6.63.65. The stable Windows executable matches the versioned download byte for byte. The installed Nextcloud app remains packaged at 0.6.62. [Verification ledger](../specs/FEATURE_PARITY.md)
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Android APK | 13,674,000 | `106629d0319be6909f6daff8e72eaa0e107f8bf771dc23ee57e1862e9220cc71` |
+| Windows portable | 101,403,484 | `bb4473047cab546f6d0bfddf72f2b3ab0173d4bd1661f8ebbbed0e1ecac90ef6` |
+
+## 0.6.62 — Formatted stickies and independent creation windows
+
+Notes and Deck descriptions keep their formatting controls when the document contains angle-bracket web links, email links or lower-level headings. The shared toolbar offers headings one through six. Widget excerpts preserve paragraphs, links, lists and checklist states. Previously cached previews are repaired when the visible note is next verified. The full Notes page keeps its opaque tiles, and widgets follow their own transparency setting. A note uses a neutral surface until a colour is chosen.
+
+On Windows, **+** opens the full item form in a separate window. The pinned view remains interactive, including an item with an unsaved description. A popped-out Deck card opens with its Board subtask stack expanded. Each child shows its status, source and due date. Use the subtask count to collapse or expand the stack. Independent milestones appear under Dependencies. [Verification results](../specs/FEATURE_PARITY.md)
+
+Local packages built on **2026-12-06**. The Windows portable has file version 0.6.62.64. Windows 11 reported native acrylic on a popped-out note in the packaged app. All 3,635 JavaScript tests and 301 Android JVM tests passed. The signed APK has versionCode 64 and the previous build’s signing certificate. A physical Android launcher check remains open.
+
+| Package | Bytes | SHA-256 |
+| --- | ---: | --- |
+| Windows portable | 101,396,053 | `c1a19d12c0d064d38e0cbd4e072c5f398a49ea24cba8592be07a4ac3def03e1d` |
+| Android APK | 13,606,136 | `9a512808bec34bf864ebc1de41e1f6f2769289be67aa8b4d4daefcf7247c565b` |
+| Installed Nextcloud app | 2,345,739 | `492b0c5788ed8e1240509062ea408194149390c9f5b93410f05b3ec47b288abe` |
 
 ## 0.6.61 — Notes, floating editors and tablet event dragging
 

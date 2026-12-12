@@ -1,6 +1,8 @@
 # NextGlance Notes, startup and widget plan
 
-The 4 December results cover the 0.6.60 milestone. Page and upload comparisons include release candidates. The cold Calendar swipe comparison used the final signed APK. The numbered sections preserve the 3 December investigation, which used Android 0.6.58 (60) and the Windows 0.6.57.59 portable. [Repeat the device checks](VERIFICATION.md#repeating-the-android-phone-checks)
+This is the measurement record for the 0.6.60 milestone. Page and upload comparisons include release candidates. The cold Calendar swipe comparison used the final signed APK. The numbered sections preserve proposals from the 3 December investigation on Android 0.6.58 (60) and the Windows 0.6.57.59 portable. [Repeat the device checks](VERIFICATION.md#repeating-the-android-phone-checks)
+
+By 0.6.64 the shared Notes page supports folder navigation and formatted editing. Windows has separate creation windows, a folder picker for floating Notes collections and per-note stickies. Android has Notes widgets and a widget-dependent Notes job. The 0.6.63 tablet work measured closed-app Calendar/Tasks publication and checkpoint recovery. Use the parity ledger for the latest evidence. The timing tables below retain their original builds and workloads. [Current architecture](PLATFORM-ARCHITECTURE.md) · [Maintainer handoff](MAINTAINER-HANDOFF.md) · [Parity ledger](../specs/FEATURE_PARITY.md)
 
 ## 4 December comparison for 0.6.60
 

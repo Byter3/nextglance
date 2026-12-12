@@ -1,8 +1,8 @@
 # Android widgets: design and implementation
 
-Updated 2026-11-23. WIDGET-09 tightens work rows and places dependency arrows in the date grid in Android 0.6.27. WIDGET-03 defines the underlying widget behavior. [Behavior specification](../specs/BEHAVIOR_SPEC.md) · [Verification](../specs/FEATURE_PARITY.md#denser-widget-work-timelines--widget-09--release-27)
+This design history covers the November work through WIDGET-09 in Android 0.6.27. The drawings and examples describe those revisions. For setup and the current set of widget pages, calendars and work views, start with the Android guide. [Home widgets](../android/README.md#home-widgets) · [Widget examples](WIDGET-EXAMPLES.md)
 
-This plan records the designs through 0.6.27. Current widgets include explicit Deck subtasks, independent dependency links, configurable Calendar layouts and Notes collections or pinned notes. For current behavior and setup, use the [Android guide](../android/README.md#home-widgets), [widget examples](WIDGET-EXAMPLES.md) and [verification ledger](../specs/FEATURE_PARITY.md). Examples below use fictional data.
+The 0.6.64 source also supports explicit Deck subtasks, separate dependency links, configurable Calendar layouts, Notes collections and pinned notes. Native note excerpts preserve supported Markdown styles. Widget data is account-scoped, and each instance retains its own configuration. A 0.6.63 tablet recovery job advanced six widget generations. The 0.6.62 JVM tests checked note styling and colours. Appearance of the formatted note on a physical launcher and delivery after a natural periodic wake remain open. [Shared widget projection](../packages/core/src/widgets.mjs) · [Native presentation](../android/android/app/src/main/java/com/nextspace/app/NativeWidgetPresentation.java) · [Device and fixture evidence](../specs/FEATURE_PARITY.md)
 
 ## Work list and schedule grid
 

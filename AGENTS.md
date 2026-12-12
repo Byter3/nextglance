@@ -43,9 +43,15 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 5. Require each client agent to report changed paths, exact verification commands/results, artifacts and outstanding ambiguities. Independently inspect the results before claiming completion.
 6. Update parity only for evidence actually obtained. Tests using fixtures, native compilation, emulator checks and physical-device checks are different evidence levels.
 
-For the 0.6.61 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence.
+For the 0.6.64 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence. The [documentation index](docs/README.md) links the current user guides, screenshot demos and historical investigations.
 
 ## Current owner decisions
+
+- RELEASE-64 covers all three local packages at 0.6.64 with connection failure reporting, Deck discussion retry and assigned-user avatars. Use Android versionCode 66 and Windows file version 0.6.64.66. Preserve earlier packages, the Android signer and the verified stable Windows target.
+
+- RELEASE-63 covers the signed Android 0.6.63/versionCode 65 update and the Windows 0.6.63/build65 portable. Verify closed-app sync on the connected tablet and the Windows Deck discussion, recurring-event and floating Notes folder changes. Preserve earlier packages and the installed account, and refresh the stable Windows portable.
+
+- RELEASE-62 packages the formatted Markdown, note widget and separate Windows creation window corrections at 0.6.62/build64. Preserve versioned 0.6.61 packages and refresh the stable Windows portable.
 
 - RELEASE-61 covers shared formatted editing, note organization and appearance, independent subtask and dependency creation, Windows floating editors and tablet background CalDAV. The owner requested all three 0.6.61/build63 packages after verification and a source push with detailed release and handoff notes. Preserve older packages and refresh the stable Windows portable.
 

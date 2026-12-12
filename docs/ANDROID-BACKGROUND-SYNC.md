@@ -1,68 +1,54 @@
 # Android background sync
 
-The behavior specification defines when Android checks for changes. The parity ledger records fixture and device results. [Foreground checks](../specs/BEHAVIOR_SPEC.md#sync-36-check-for-changes-when-android-opens) · [Verification](../specs/FEATURE_PARITY.md)
+NextGlance can open a saved view and accept eligible local edits before a fresh server check finishes. Returning to the app checks enabled sources. With the activity closed, Android's scheduler can run Calendar/Tasks, Deck and, for configured note widgets, Notes. The five green source indicators in a manual refresh and a Calendar/Tasks job receipt measure different workloads. [Storage and synchronization](../android/README.md#saved-views-edits-and-refresh) · [Behavior specification](../specs/BEHAVIOR_SPEC.md)
 
-## How it works
+## Which work runs
 
-NextGlance can display the saved planner before network verification finishes. On launch and each time you switch back to the app, it checks enabled sources for changes while you work. With a valid calendar checkpoint the reader can reuse unchanged event bodies. An event edited elsewhere appears as the check applies it. Local edits keep their existing permission and conflict checks.
+| Trigger | Work and limits |
+| --- | --- |
+| Open, resume or tap **Refresh sources** | The foreground controller opens the account's indexed view or a guarded saved snapshot. It verifies access, adopts newer published results and checks enabled sources. Automatic checks respect Manual only and Wi-Fi policy. Refresh explicitly requests the sources. Planner metadata and Collectives are checked while the app is active. [Foreground controller](../android/src/controller.mjs) |
+| Calendar/Tasks periodic job, ID `671201` | On a direct connection a matching verified foreground result can certify the saved display. Otherwise the native engine checks each accessible collection. It can reuse a matching inventory, request changes since a verified sync token, or list the affected collection. Changed bodies are fetched with revision checks. Files sign-in uses listings and ETags. [Native source reader](../android/android/app/src/main/java/com/nextspace/app/NativeSyncEngine.java) |
+| Deck periodic job, ID `671202` | The worker checks readable boards and stacks and reuses a saved response when its validator allows. A complete stacks response may omit cards in an empty stack or lack a reusable ETag. Updated records can reach the saved view and its widgets. [Native sync policy](../android/android/app/src/main/java/com/nextspace/app/NativeSyncPolicy.java) |
+| Notes periodic job, ID `671208` | A Notes collection or pinned note widget requests this job for its account. Its interval is the shortest enabled Calendar/Tasks or Deck interval. With both groups on Manual only it is unscheduled. The worker reads the note inventory and relevant tag memberships and prepares visible note previews. [Registration and cadence](../android/android/app/src/main/java/com/nextspace/app/NativeSyncRuntime.java) · [Bounded previews](../packages/nextcloud/src/widget-notes.mjs) |
+| Locally accepted edits | A separate durable queue and upload worker can continue eligible writes and recover after interruption. An ordinary task and a Deck checklist conversion have different recovery steps. The checklist path verifies task identities and completes planner links. Read-job success alone says nothing about an upload's confirmation. [Durable controller](../android/src/durable-controller.mjs) · [Checklist delivery](../android/src/checklist-upload.mjs) |
 
-If you open offline or on mobile data with Wi-Fi-only enabled, the check resumes when an allowed connection returns. Connection settings show foreground errors alongside the separate Calendar/Tasks and Deck background results.
+**Settings & connection → Background sync** controls Calendar/Tasks and Deck independently. The defaults are six hours and Wi-Fi-only off. Saved choices survive reopening. The OS may defer a persisted job because of connectivity, battery policy or Doze. Home, dismissing from Recents and ordinary process death leave the scheduler responsible for future work. Android Settings **Force stop** requires reopening the app. A foreground return takes priority and can interrupt an active background job. [Scheduler registration](../android/android/app/src/main/java/com/nextspace/app/NativeSyncRuntime.java) · [Service lifecycle](../android/android/app/src/main/java/com/nextspace/app/NativeSourceSyncService.java)
 
-Android schedules background jobs for Calendar/Tasks and Deck. When a Notes widget is configured, Android also schedules a Notes check at the shortest enabled interval for those jobs. Each job verifies the relevant sources and publishes saved records and widget contents without opening the app. Connection settings show whether publication succeeded. Planner metadata refreshes when the app opens or resumes. Collectives are checked while the app is active.
+## From download to a usable view
 
-If a widget layout cannot be projected, the background job can still publish valid saved source data. The widget keeps its previous snapshot and timestamp while the next successful projection catches up, subject to account and access restrictions.
-
-Opening gives foreground work priority and can cancel an unfinished background pass. Completed checkpoints and atomically published generations survive. Publication checks account identity, file revisions, denial state and acknowledged edits. If you leave before the app finishes applying a published result, it can pick up that result on the next opening. Registration is reconciled from saved identity and settings even offline.
-
-### Diagnosing a download that finishes without updating the screen
-
-Check the Calendar/Tasks job receipt and its publication result separately. If processing reaches the time limit, downloaded records and the last usable view remain on the device. A retry can reuse the verified data. A local projection error identifies the stage that failed. If the device has never saved a usable first view, open the app to finish that first save. For a slow job, compare network time with local input size and the time spent preparing the view before increasing any timeout.
-
-## Intervals and Android limits
-
-Periodic checks default to **every six hours** for Calendar/Tasks and Deck, with Wi-Fi-only off. You can change each interval in **Settings & connection → Background sync**. Selecting **Manual only** also opts that group out of automatic content checks when you open the app. **Refresh sources** checks immediately.
-
-Persistent [JobScheduler jobs](https://developer.android.com/reference/android/app/job/JobInfo.Builder#setPersisted(boolean)) survive normal process termination and reboot. The requested interval is not an exact appointment: connectivity, Wi-Fi policy, battery management and [Doze](https://developer.android.com/training/monitoring-device-state/doze-standby) can delay it. WorkManager is also subject to Doze, so changing scheduler libraries would not remove those restrictions.
-
-[Force-stop](https://developer.android.com/about/versions/15/behavior-changes-all#stopped-state) intentionally suspends background operation until user interaction reactivates the app; Android 15 also disables its widgets until launch. NextGlance does not keep a permanent process/WebView alive or promise instantaneous cold-process startup.
+1. **Check the source.** The worker verifies its account, foreground state and network policy. A direct connection uses the app's native transport. **Continue with Nextcloud Files** uses the installed Files service for authorization and HTTP, even with its screen closed. [Native transport](../android/android/app/src/main/java/com/nextspace/app/NativeSourceTransport.java)
+2. **Prepare the result.** A verified unchanged result can avoid reading event bodies from the network and disk. When rows need projection, the native runner invokes the shared JavaScript rules in a compatible Android JavaScriptSandbox on API 26+. The Calendar/Tasks read has a 90-second budget. After downloading, that group has up to another 90 seconds to publish, capped at 180 seconds from job start. The worker can request specific missing cached resources while retaining its verified input. [Timing policy](../android/android/app/src/main/java/com/nextspace/app/NativeSyncPolicy.java) · [Native projector](../android/android/app/src/main/java/com/nextspace/app/NativeHeadlessProjector.java) · [Shared projection entry](../android/src/headless-read-store.mjs)
+3. **Publish under the current account.** Before committing, the worker checks local revisions, acknowledged edits and access. A usable source generation can publish even if an individual widget cannot be projected. Its last valid matching snapshot can remain visible, subject to denial and account checks. If projection is unavailable, incomplete or interrupted, verified downloads may still be useful on retry. A scoped permission loss removes revoked data and invalidates affected proof. [Publication](../android/src/headless-read-store.mjs) · [Recovery fixtures](../android/tests/headless-read-store.test.mjs)
 
 ## Reading the status
 
-Calendar/Tasks and Deck keep independent evidence:
-
-| Evidence | Meaning |
+| Per-family evidence | What it establishes |
 | --- | --- |
-| Enabled / scheduled | The interval allows automatic work / a matching Android job exists. This is not proof it ran. |
-| Last attempt | A native pass started. |
-| Downloaded | A native source read completed. |
-| Usable read generation | Shared processing durably published a usable local result. |
-| Projection unavailable or incomplete | Downloads may exist, but the previous usable planner remains in place. |
+| Enabled and scheduled | A saved interval requests automatic work and a matching job is registered. |
+| Last attempt | The job started. Look for its outcome or an interrupt. |
+| Downloaded | The source read reached the download milestone. |
+| Usable read generation | A verified result reached local publication. Check its time against the attempted run. |
+| Projection pending, unavailable or incomplete | Processing is outstanding or could not prepare a usable update. Check the stage, provider support and any retry. |
+| Widget generation | The particular widget has an accepted snapshot. Check its account, scope and refresh time. |
 
-An earlier successful timestamp is history, not confirmation of current server access. A later Deck success does not imply Calendar/Tasks succeeded. The compatibility aggregate success timestamp describes downloads, not usable planner publication.
-
-## Why Nextcloud Files is involved
-
-With **Continue with Nextcloud Files**, the native bridge delegates account authorization and HTTP requests to the installed Files service through [Nextcloud Android SSO](https://github.com/nextcloud/Android-SingleSignOn). That service can be used without opening the Files screen. Browser sign-in instead uses NextGlance's native HTTP transport. A reported Files crash needs its own crash trace and provider version; a NextGlance network error alone does not establish its cause.
+The compatibility field `lastSuccessAt` uses the latest **download** time. When every enabled family has a usable generation, the aggregate `readGenerationAt` uses the oldest of those family publication times. Read the individual family result when diagnosing Calendar, Deck or Notes. [Status aggregation](../android/android/app/src/main/java/com/nextspace/app/NativeBackgroundStatus.java)
 
 ## Where to investigate
 
-| Symptom | Start here | Evidence to collect |
-| --- | --- | --- |
-| Calendar looks empty while swiping | [Pan request planner](../packages/ui/src/saved-calendar-reads.mjs), [Android controller](../android/src/controller.mjs), [indexed read adapter](../android/src/indexed-source-view.mjs), [native SQLite query](../android/android/app/src/main/java/com/nextspace/app/NativeSourceViewStore.java) | Compare dates on screen with the settled view. With diagnostic recording enabled, inspect the row count, byte count and duration for `visible-date-read` and `prefetch-date-read`. The latter can hit its budget and cover a shorter interval. Only the returned interval counts as read. |
-| A closed-app refresh is slow despite zero downloaded bodies | [Native sync engine](../android/android/app/src/main/java/com/nextspace/app/NativeSyncEngine.java), [native projector](../android/android/app/src/main/java/com/nextspace/app/NativeHeadlessProjector.java), [background read store](../android/src/headless-read-store.mjs) | Compare collection listings, downloaded bodies, foreground verification reuse, local input bytes, time spent in the projection sandbox and the publication result. Keep the account, access, revision and pending-edit checks intact when investigating a missed reuse opportunity. |
-| A newly accepted task disappears or stays read-only after confirmation | [Durable edit controller](../android/src/durable-controller.mjs), [pending view](../android/src/pending-view.mjs), [confirmed identity reconciliation](../packages/core/src/background-state.mjs) | Check the locally accepted task, its visible dates, the upload receipt and the verified record's actual permissions. Exercise a date-range read that began before the create. |
-| A Notes widget stays stale | [Native widget projection](../android/android/app/src/main/java/com/nextspace/app/NativeWidgetProjector.java), [shared Notes preview reader](../packages/nextcloud/src/widget-notes.mjs) | Check the configured account and widget, whether the Notes job was scheduled, and its last successful publication. An account switch or permission revocation must also update the widget. |
+| Report | Inspect |
+| --- | --- |
+| Zero remote bodies but a long pass | Compare `reusedCollections`, `deltaReports`, `fullListings`, `downloadedBodies`, `cacheBodyReads`, `localInputBytes`, `sandboxMs`, `published` and `elapsedMs` in the `NextGlanceSync` job summary. Recovery can still reconcile a large saved archive. Use the same device, connection type and source group for comparisons. [Source service](../android/android/app/src/main/java/com/nextspace/app/NativeSourceSyncService.java) |
+| Download finished but content is stale | Follow the usable-generation timestamp and widget snapshot. Look for time limit, missing first view, incomplete projection, unavailable provider, access denial or revision mismatch. If no first view exists, open the app and complete the initial save. [Projector](../android/android/app/src/main/java/com/nextspace/app/NativeHeadlessProjector.java) |
+| Calendar disappears during a swipe | Compare returned date coverage with settled appointments. Diagnostics distinguish required `visible-date-read` from bounded `prefetch-date-read`. The latter may cover a smaller interval when it reaches its budget. [Range planner](../packages/ui/src/saved-calendar-reads.mjs) · [Index adapter](../android/src/indexed-source-view.mjs) · [SQLite query](../android/android/app/src/main/java/com/nextspace/app/NativeSourceViewStore.java) |
+| Task vanishes after a save or reopen | Trace the pending row, upload request, server acknowledgement and verified record permissions. Include a range read that started before the acknowledgement. [Pending view](../android/src/pending-view.mjs) · [Identity reconciliation](../packages/core/src/background-state.mjs) · [Durable edit tests](../android/tests/durable-edits.test.mjs) |
 
 ## Physical-device evidence and open checks
 
-On the test phone running the 0.6.60 candidate, five manual refreshes of an already-synced account brought all five sources to a new successful check in 4.32–5.47 seconds. Two scheduler-triggered Calendar/Tasks passes with the UI closed reused foreground verification in 1.20–1.25 seconds. Another pass spent 32.3 seconds processing 41.3 MB of local input and took 48.7 seconds overall, even though all nine collection inventories were reused. The phone measurement covers a scheduler-triggered job. A natural six-hour wake and a comparable cold-start and scrolling run on a tablet still need verification. [Detailed measurements](NOTES-AND-PERFORMANCE-PLAN.md) · [Verification ledger](../specs/FEATURE_PARITY.md)
+| Version and device | Observation |
+| --- | --- |
+| 0.6.60 candidate, phone | Five unchanged foreground refreshes verified all five sources in 4.32–5.47 seconds. Two manually dispatched Calendar/Tasks jobs reused foreground verification in 1.20–1.25 seconds. A separate 48.7-second job reused nine inventories yet spent 32.3 seconds on 41.3 MB of local input. [Phone measurements](NOTES-AND-PERFORMANCE-PLAN.md) |
+| 0.6.61, tablet | Two manually dispatched Calendar/Tasks jobs with the UI closed published in 47.73 and 5.17 seconds. The first processed 34.97 MB locally with no event-body reads. The repeat skipped local processing. A later recovery attempt on this version timed out at 90.046 seconds with five checkpoints missing. [Parity ledger](../specs/FEATURE_PARITY.md) |
+| 0.6.63, tablet | After dismissing the app, recovery published in 104.664 seconds, restored five missing checkpoints, read one remote body and advanced six widget generations. Four unchanged jobs took 5.382, 5.365, 12.133 and 13.959 seconds. All reused nine collections with zero listings, body downloads or local archive input. The last two included a fresh process and dismissal from Recents. [Parity ledger](../specs/FEATURE_PARITY.md) |
+| 0.6.64 APK | The packaged frontend and both workers were compared to build outputs and the signer matched the prior APK. The ledger records 303 JVM tests and leaves installation of this APK on a physical device open. [Package verification](RELEASES.md) · [Parity ledger](../specs/FEATURE_PARITY.md) |
 
-For a repeatable comparison on an authorized device:
-
-- Compare cached first content, usable interaction, access verification and completed sync separately after a cold open.
-- In an isolated test account, change a fixture event while NextGlance is closed. Verify background publication, the widget and the next open.
-- Repeat with reboot, temporary loss of connectivity, Wi-Fi-only, Doze and battery saver. Check actual attempt/publication timestamps rather than expecting exact intervals.
-- Verify force-stop prevents background work and reopening recovers scheduling without resetting Manual or saved intervals.
-- Measure unchanged-sync requests, bytes, job duration, CPU and battery before claiming performance gains. Keep private diagnostics outside published documentation.
-
-Use the [Android development checks](../android/README.md#development-checks) for fixture regressions and keep physical results separate in the parity ledger. See the [November sync investigation](ANDROID-SYNC-REVIEW.md) for the earlier design and measurements.
+A naturally scheduled Calendar/Tasks change with closed-app widget delivery, a comparable cold tablet pan and five consecutive unchanged **tablet** manual refreshes under ten seconds are still open. Record OS trigger, device and version alongside each result. Keep private source content, IDs, account URLs and raw device logs outside published evidence. [Repeat the device checks](VERIFICATION.md#tablet-background-calendar-and-tasks) · [Historical sync investigation](ANDROID-SYNC-REVIEW.md)
