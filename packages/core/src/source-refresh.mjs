@@ -8,14 +8,18 @@ export function canRefreshSources(connection, {networkOnline=true, busy=false, r
 }
 
 /** Do not label an authorized but unverified source snapshot as offline. */
-export function sourceConnectionLabel(connection, {networkOnline=true, refreshing=false, itemCount=0, sourceErrors=false,statuses=[]}={}) {
+export function sourceConnectionLabel(connection, {networkOnline=true, refreshing=false, itemCount=0, sourceErrors,statuses=[]}={}) {
   if(!connection)return 'Not connected'
   if(connection.reconnectRequired || connection.recoveryOnly)return 'Sign-in required'
   if(!(connection.connected || connection.serverUrl && connection.username))return 'Not connected'
   if(!networkOnline)return itemCount?'Offline · saved items':'Offline · no items available'
   if(refreshing)return 'Refreshing sources…'
+  if(sourceErrors ?? statuses.some(status=>!status.cached && status.state==='error')){
+    if(statuses.length && statuses.every(status=>!status.cached && status.state==='error' && status.errorCode==='NETWORK'))return 'Nextcloud unreachable'
+    return 'Source refresh incomplete'
+  }
   if(connection.connected)return 'Nextcloud connected'
-  return sourceErrors?'Source refresh incomplete':hasSavedSourceRead(statuses)?'Saved data · checking access':'Source check needed'
+  return hasSavedSourceRead(statuses)?'Saved data · checking access':'Source check needed'
 }
 
 /** Count the items actually retained in this snapshot, not a stale source count.
@@ -61,7 +65,10 @@ export function validEventDetails(record) {
   if(record.location!==undefined&&typeof record.location!=='string')return false
   const series=record.eventSeries
   if(series!==undefined){
-    if(!shape(series,['repeat','start','end','allDay']) || !EVENT_REPEATS.includes(series.repeat) || series.repeat==='none' || typeof series.allDay!=='boolean')return false
+    if(!shape(series,['repeat','start','end','allDay','occurrenceId','masterDetails']) || !EVENT_REPEATS.includes(series.repeat) || series.repeat==='none' || typeof series.allDay!=='boolean')return false
+    if(series.occurrenceId!==undefined && !(typeof series.occurrenceId==='string' && (series.allDay?/^\d{4}-\d{2}-\d{2}$/:/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z?$/).test(series.occurrenceId)))return false
+    const master=series.masterDetails
+    if(master!==undefined && (!series.occurrenceId||!shape(master,['title','body','location','reminders','busy','unsupportedReminderCount']) || typeof master.title!=='string' || !optionalText(master.body) || master.busy!==undefined && typeof master.busy!=='boolean' || !validEventDetails({source:'calendar',...master})))return false
     const dateShape=series.allDay?/^\d{4}-\d{2}-\d{2}$/:/^\d{4}-\d{2}-\d{2}T/
     if(![series.start,series.end].every(value=>typeof value==='string' && value.length<=32 && dateShape.test(value) && Number.isFinite(Date.parse(value))) || Date.parse(series.end)<Date.parse(series.start))return false
   }
@@ -80,7 +87,10 @@ export function optionalMetadata(previous, next) {
       next.identity?.source === 'notes' && previous.identity?.source === 'notes' && next.identity.key &&
       next.identity.key === previous.identity.key) {
     if (next.body === undefined && typeof previous.body === 'string') result.body = previous.body
-    if (next.noteExcerpt === undefined && typeof previous.noteExcerpt === 'string') result.noteExcerpt = previous.noteExcerpt
+    if (next.noteExcerpt === undefined && typeof previous.noteExcerpt === 'string') {
+      result.noteExcerpt = previous.noteExcerpt
+      if (previous.noteExcerptFormat === 'markdown') result.noteExcerptFormat = 'markdown'
+    }
   }
   if (next.source === 'deck' && next.attachmentFileIds === undefined && previous?.attachmentFileIds !== undefined) result.attachmentFileIds = clone(previous.attachmentFileIds)
   if (next.source === 'notes' && next.fileTags === undefined && previous?.fileTags !== undefined) {

@@ -2,13 +2,15 @@ import {validateWorkspace, jsonValue} from '@nextspace/core/planner-schema.mjs'
 import {normalizeTheme} from '@nextspace/core/theme-cache.mjs'
 import {normalizeDeviceState, SOURCES, validRecord, validCollection, problem} from './foundation.mjs'
 import {restoreSourceStatuses} from '@nextspace/core/cached-sources.mjs'
+import {noteExcerpt} from '@nextspace/core/notes-view.mjs'
 
 const clone = value => structuredClone(value)
 const omitUndefined = value => Array.isArray(value) ? value.map(omitUndefined) : value && typeof value === 'object' ? Object.fromEntries(Object.entries(value).filter(([, field]) => field !== undefined).map(([key, field]) => [key, omitUndefined(field)])) : value
 const fail = () => { throw problem('The saved launch view is invalid. The durable planner files are preserved.', 'CACHE_FORMAT') }
 
 export function launchRecord({remote, identity, description, content, body, ...record}) {
-  return omitUndefined({...record, ...(record.source === 'notes' && typeof body === 'string' ? {noteExcerpt:body.slice(0,320)} : {}), ...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})
+  const preview=record.source==='notes' && typeof body==='string' ? {noteExcerpt:noteExcerpt({body}),noteExcerptFormat:'markdown'} : {}
+  return omitUndefined({...record,...preview,...(record.source === 'notes' && typeof remote?.category === 'string' ? {remote: {category: remote.category}} : {})})
 }
 
 /** Disposable public presentation only. Never restore authorization or write bases. */

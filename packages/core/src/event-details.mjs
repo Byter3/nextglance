@@ -50,7 +50,10 @@ export function adoptCalendarSeriesEdit(candidate, previous, saved) {
       saved.remote?.href !== previous.remote.href || saved.remote?.uid !== previous.remote.uid || candidate.source !== 'calendar' ||
       candidate.collectionId !== previous.collectionId || candidate.etag !== previous.etag ||
       candidate.remote?.href !== previous.remote?.href || candidate.remote?.uid !== previous.remote?.uid) return candidate;
-  return {...candidate, title: saved.title, body: saved.body, location: saved.location,
-    reminders: saved.reminders, unsupportedReminderCount: saved.unsupportedReminderCount, busy: saved.busy,
+  const master=saved.eventSeries.masterDetails || {title:saved.title,body:saved.body,location:saved.location,
+    reminders:saved.reminders,unsupportedReminderCount:saved.unsupportedReminderCount,busy:saved.busy};
+  const isException=Boolean(candidate.eventSeries.masterDetails);
+  return {...candidate, ...(isException ? {} : master),
+    eventSeries:{...saved.eventSeries,occurrenceId:candidate.remote.recurrenceId,masterDetails:isException?master:undefined},
     etag: saved.etag, eventAccess: saved.eventAccess, remote: {...candidate.remote, raw: saved.remote.raw}};
 }

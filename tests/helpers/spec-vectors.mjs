@@ -1,4 +1,5 @@
 import {restoreSourceStatuses,sourceReadLabel,syncPresentationState} from '@nextspace/core/cached-sources.mjs'
+import {sourceConnectionLabel} from '@nextspace/core/source-refresh.mjs'
 import {mergeBackgroundState} from '@nextspace/core/background-state.mjs'
 import {calendarViewportDays,visibleAllDayLayout,calendarAllDaySize} from '@nextspace/core/calendar-sizing.mjs'
 import {normalizeWidgetConfig,projectWidget,projectFloatingWindows,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
@@ -9,6 +10,7 @@ import {dependencyGroups} from '@nextspace/core/dependency-groups.mjs'
 import {timelineSubtasks} from '@nextspace/core/subtasks.mjs'
 import {creationPeerDependency} from '@nextspace/core/relation-picker.mjs'
 import {noteFolderPaths} from '@nextspace/core/notes-view.mjs'
+import {eventEditorDraft,eventEditorChanges} from '@nextspace/core/event-editor.mjs'
 import {inspectorTabs} from '@nextspace/core/inspector-navigation.mjs'
 import {canReadCardComments} from '@nextspace/core/card-comments.mjs'
 import {calendarDateWindow,calendarLaneWindow} from '@nextspace/core/calendar-rendering.mjs'
@@ -73,7 +75,9 @@ import {mergeDavDelta} from '@nextspace/nextcloud-client/dav-delta-policy.mjs'
 import {isWeekendDateKey,normalizeWeekendMask,setWeekendDay} from '@nextspace/core/weekend-days.mjs'
 import {workCompletionVisible,normalizeCompletedDays,normalizeCalendarHistoryDays,normalizeCalendarWindow,savedCalendarPanWindow} from '@nextspace/core/history.mjs'
 const output = value => ({output: value})
+import { validDeckCommentMessage } from '@nextspace/core/card-comments.mjs'
 const operations = new Map([
+  ['deck.commentMessage',{fields:['message'],run:(_,input)=>output(validDeckCommentMessage(input.message))}],
   ['calendar.savedPanWindow',{fields:['first','last'],run:(_,input)=>{
     const range=savedCalendarPanWindow(+new Date(input.first+'T00:00:00'),+new Date(input.last+'T00:00:00'))
     return output(range?[localDay(new Date(range.from)),localDay(new Date(range.to))]:null)
@@ -104,6 +108,11 @@ const operations = new Map([
   ['widget.appearance',{fields:[],run:state=>output(widgetAppearance(state))}],
   ['dependency.createPeer',{fields:[],run:state=>output(creationPeerDependency(state.id,state.side))}],
   ['notes.folderPaths',{fields:[],run:state=>output(noteFolderPaths(state.paths))}],
+  ['calendar.recurringEdit',{fields:[],run:state=>output(eventEditorChanges(state.record,{...eventEditorDraft(state.record,state.scope),...state.changes},state.scope))}],
+  ['widget.notePreview',{fields:[],run:state=>{
+    const [row]=projectWidget(state.state,state.config,state.options).rows
+    return output({color:row.color??null,noteRuns:row.noteRuns})
+  }}],
   ['inspector.tabs',{fields:[],run:state=>output(inspectorTabs(state.kind))}],
   ['inspector.canReadComments',{fields:[],run:state=>output(canReadCardComments(state,state.card))}],
   ['timeline.subtaskParents',{fields:[],run:state=>output(Object.fromEntries(timelineSubtasks(state.groups,state.relations).parentByTask))}],
@@ -215,11 +224,12 @@ const operations = new Map([
   ['order.board',{fields:[],run:state=>output(orderBoardRecords(state.records,state.order).map(record=>record.id))}],
   ['order.move',{fields:['id','target','placement'],run:(state,input)=>output(reorderIds(state.saved,state.visible,input.id,input.target,input.placement))}],
   ['order.groups',{fields:[],run:state=>output(orderTimelineGroups(state.groups,state.order).map(group=>({id:group.id,children:(group.children||[]).map(child=>child.id)})))}],
-  ['board.taskStacks',{fields:[],run:state=>{const value=boardTaskStacks(state.records,state.relations);return output({parents:value.parentByTask,stacks:Object.fromEntries(Object.entries(value.byCard).map(([id,stack])=>[id,{incoming:stack.incoming.map(record=>record.id),outgoing:stack.outgoing.map(record=>record.id)}]))})}}],
+  ['board.taskStacks',{fields:[],run:state=>{const value=boardTaskStacks(state.records,state.relations);return output({parents:value.parentByTask,stacks:Object.fromEntries(Object.entries(value.byCard).map(([id,stack])=>[id,{incoming:stack.incoming.map(record=>record.id),outgoing:stack.outgoing.map(record=>record.id),...(stack.subtasks?.length?{subtasks:stack.subtasks.map(record=>record.id)}:{})}]))})}}],
   ['board.columns', {fields: ['options'], run: (state,input) => output(boardColumns(state.records,state.collections,input.options).map(column=>({id:column.id,title:column.title,count:column.records.length})))}],
   ['board.collections', {fields: ['scopeId'], run: (state,input) => output(boardCollectionsForScope(state.workspace,state.records,state.collections,input.scopeId).map(collection=>collection.id))}],
   ['sync.restoreStatuses', {fields:[], run:state=>output(restoreSourceStatuses(state.statuses,state.records))}],
   ['sync.sourceLabel', {fields:[], optionalFields:['refreshing'], run:(state,input)=>output(sourceReadLabel(state,input.refreshing))}],
+  ['sync.connectionLabel', {fields:[],run:state=>output(sourceConnectionLabel(state.connection,{statuses:state.statuses}))}],
   ['sync.presentation', {fields:[], run:state=>output(syncPresentationState(state))}],
   ['sync.settings', {fields: [], run: state => output(normalizeSyncSettings(state))}],
   ['sync.validateSettings', {fields: [], run: state => output(validateSyncSettings(state))}],

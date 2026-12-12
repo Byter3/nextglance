@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { validateWorkspace, migrateWorkspace, jsonValue } from '@nextspace/core/planner-schema.mjs'
 import { normalizeTheme } from '@nextspace/core/theme-cache.mjs'
+import { knownNetworkFailureMessage } from '@nextspace/core/connection-failure.mjs'
 import { projectIndependentNativeCreate, projectNativeIdentities, promoteNativeIdentities, publicTaskIdentity } from '@nextspace/core/identity.mjs'
 import { createPlannerWorkspace } from '@nextspace/core/planner.mjs'
 import { deviceViewKeys, mergeWorkspaces, withDeviceViewPreferences } from '@nextspace/core/workspace-merge.mjs'
@@ -480,6 +481,8 @@ export class WorkspaceStore {
         }
       } catch (error) {
         if(['ETAG_UNAVAILABLE','STORAGE_LAYOUT','LEGACY_CHANGED','FOLDER_MISSING','FOLDER_CONFLICT','FOLDER_FORMAT'].includes(error.code))return fail(['LEGACY_CHANGED','FOLDER_MISSING','FOLDER_CONFLICT'].includes(error.code)?'conflict':'error',error.message)
+        const networkReason = error.code === 'NETWORK' && knownNetworkFailureMessage(error.message)
+        if (networkReason) return fail('error', `${networkReason} Your local planner changes are saved.`)
         if (error.code === 'CONFLICT' || error.status === 412 || error.statusCode === 412) return fail('conflict', 'Nextcloud rejected a conditional planner save after three attempts. Your local changes are preserved. Another edit or a server/proxy file-version issue may be responsible; retry sync.')
         return fail('error', error.message?.startsWith('Invalid workspace:') ? 'The cloud workspace is not a supported metadata file. Your local customizations were preserved.' : 'Workspace sync could not finish. Your local customizations are saved. Check the connection and try again.')
       }

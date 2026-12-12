@@ -6,6 +6,12 @@ Visible branding is **NextGlance**. A display-name change must preserve the exis
 
 ## Stack and boundaries
 
+RELEASE-64 packages the Windows connection reporting and Deck inspector changes at **0.6.64/build66**. Verify the versioned portable and the stable shortcut target.
+
+RELEASE-63 packages Deck comments and avatars, recurring event editing and folder selection in floating Notes collections at **0.6.63/build65**. Preserve earlier portables and verify the stable executable.
+
+RELEASE-62 packages the separate creation window, individual Deck subtask tiles and corrected sticky editing surfaces at **0.6.62/build64**.
+
 RELEASE-61 targets **0.6.61/build63**. Verify creation with the main window hidden, Markdown editing, item colours and individually rendered Deck subtasks. The owner requested a source push and maintainer handoff.
 
 RELEASE-60 packages the planner page performance improvements at **0.6.60/build62**. Preserve the 0.6.59 portable and refresh the stable executable after verification and source freeze.

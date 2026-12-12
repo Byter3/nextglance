@@ -2,29 +2,34 @@ import {creationDateInputs,creationDatePayload} from './creation-dates.mjs'
 import {normalizeEventDetails} from './event-details.mjs'
 import {normalizeEventAttendees,eventMailbox} from './event-scheduling.mjs'
 
-export function eventEditorDraft(record){
+export function eventEditorDraft(record,scope=record.eventSeries?.occurrenceId?'occurrence':'series'){
   const organizer=eventMailbox(record.eventScheduling?.organizer?.uri)
   const attendees=(record.eventScheduling?.attendees||[]).flatMap(item=>{const email=eventMailbox(item.uri);return email&&email!==organizer?[{email,...(item.name?{name:item.name}:{})}]:[]})
-  const dates=record.eventSeries||record
-  return {...creationDateInputs({start:dates.start,end:dates.end,allDay:dates.allDay===true},'event'),title:record.title,location:record.location||'',description:record.body||'',reminders:[...(record.reminders||[])],busy:record.busy!==false,repeat:record.eventSeries?.repeat||'none',attendees}
+  const series=scope==='series'?record.eventSeries:undefined
+  const dates=series||record, source=series?.masterDetails||record
+  return {...creationDateInputs({start:dates.start,end:dates.end,allDay:dates.allDay===true},'event'),title:source.title,location:source.location||'',description:source.body||'',reminders:[...(source.reminders||[])],busy:source.busy!==false,repeat:record.eventSeries?.repeat||'none',attendees}
 }
 export function eventEditorFingerprint(record){
   return JSON.stringify([record.id,record.collectionId,record.etag,record.title,record.body,record.location,record.reminders,record.unsupportedReminderCount,record.start,record.end,record.allDay,record.readonly,record.busy,record.eventSeries,record.eventAccess,record.eventScheduling])
 }
 /** Omitted properties preserve native values, including all untouched alarms. */
-export function eventEditorChanges(record,draft){
-  const baseline=eventEditorDraft(record),details=normalizeEventDetails(draft,{requireTitle:true}),result={id:record.id,...(record.etag===undefined?{}:{etag:record.etag})}
+export function eventEditorChanges(record,draft,scope){
+  const baseline=eventEditorDraft(record,scope),details=normalizeEventDetails(draft,{requireTitle:true}),result={id:record.id,...(record.etag===undefined?{}:{etag:record.etag})}
   for(const key of ['title','location','description','busy'])if(draft[key]!==undefined&&draft[key]!==baseline[key])result[key]=details[key]
   if(JSON.stringify(draft.reminders)!==JSON.stringify(baseline.reminders))result.reminders=details.reminders
   if(JSON.stringify(draft.attendees||[])!==JSON.stringify(baseline.attendees))result.attendees=normalizeEventAttendees(draft.attendees)
   if(['start','end','allDay'].some(key=>draft[key]!==baseline[key]))Object.assign(result,creationDatePayload('event',draft))
-  if(record.eventSeries&&['start','attendees'].some(key=>key in result))throw new TypeError('Change the recurrence pattern or invitations in Nextcloud.')
+  if(record.eventSeries&&('attendees' in result || 'start' in result && scope!=='occurrence'))throw new TypeError('Change the recurrence pattern or invitations in Nextcloud.')
   if(record.eventAccess){
     if(!record.eventAccess.editDetails&&['title','location','description','busy','start','end','allDay'].some(key=>key in result))throw new TypeError('Only the organizer can change these event details.')
     if(!record.eventAccess.editReminders&&'reminders' in result)throw new TypeError('Reminders cannot be changed for this event.')
     if(!record.eventAccess.editAttendees&&'attendees' in result)throw new TypeError('Attendees cannot be changed for this event.')
   }
   if(Object.keys(result).every(key=>['id','etag'].includes(key)))throw new TypeError('Change an event detail before saving.')
+  if(record.eventSeries?.occurrenceId){
+    if(scope!=='occurrence' && scope!=='series')throw new TypeError('Choose this occurrence or the entire series.')
+    result.recurrenceScope=scope
+  }
   return result
 }
 export function eventAccessExplanation(reason){

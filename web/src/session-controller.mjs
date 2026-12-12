@@ -19,7 +19,8 @@ import {calendarSnapshot,replaceCalendar,mergeCalendarWindow,coversWindow,sameWi
 
 const SOURCES = ['tasks','calendar','deck','notes','collectives']
 const SUPPLEMENTAL_SOURCES = ['notes','collectives']
-export const WEB_NATIVE_OPERATIONS = Object.freeze(['createNote','updateNote','setNoteTags','createTask','setTaskCompleted','setTaskDue','updateTaskStatus','deleteTask','createCard','setCardCompleted','moveCard','setDeckDependency','updateDescription','updateRecordDates','updateRecordAppearance','createDeckLabel','createEvent','updateEvent','respondToEvent','deleteEvent','listFiles','readDeckAttachments','readDeckComments','attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])
+const discussionOperations = ['readDeckComments','createDeckComment','readDeckCommentAvatar']
+export const WEB_NATIVE_OPERATIONS = Object.freeze(['createNote','updateNote','setNoteTags','createTask','setTaskCompleted','setTaskDue','updateTaskStatus','deleteTask','createCard','setCardCompleted','moveCard','setDeckDependency','updateDescription','updateRecordDates','updateRecordAppearance','createDeckLabel','createEvent','updateEvent','respondToEvent','deleteEvent','listFiles','readDeckAttachments',...discussionOperations,'attachDeckFile','removeDeckAttachment','uploadDeckAttachment'])
 const key = record => record.identity ? JSON.stringify([record.identity.source,record.identity.key]) : record.id
 const sameNativeRecord = (left,right) => left.identity && right.identity
   ? left.identity.source===right.identity.source && left.identity.key===right.identity.key
@@ -87,7 +88,7 @@ export function createWebController(options) {
     })
     const collections = state.collections.map(({remote,...collection}) => ({...collection,...(collection.source==='notes' && typeof remote?.category==='string' ? {remote:{category:remote.category}} : {}),...(write.has(collection.source) ? {} : {readonly:true})}))
     const nativeOperations = canWrite ? operations :
-      online && host.phase === 'ready' && records.some(record => canReadCardComments(state, record)) ? ['readDeckComments'] : []
+      online && host.phase === 'ready' && records.some(record => canReadCardComments(state, record)) ? discussionOperations : []
     const summary={...state,records:[],collections,nativeOperations,nativeWriteSources:[...write]}
     return options.reuseDisplayRecords ? {...copy(summary),records} : copy({...summary,records})
   }
@@ -585,8 +586,8 @@ export function createWebController(options) {
       return {...snapshot(),createdRecordId:adopted?.id,...(warning?{creationWarning:warning}:{})}
     })
   }
-  async function readDeckComments(input) {
-    const captured = await verify()
+  async function discussion(input,method) {
+    const captured = method === 'readDeckCommentAvatar' && client ? epoch : await verify()
     const card = recordFor(input?.id, 'deck', false)
     if (card.kind !== 'card') throw webProblem('Choose a loaded Deck card.', 'UNAVAILABLE')
     const checkActive = () => {
@@ -599,9 +600,11 @@ export function createWebController(options) {
       }
     }
     checkActive()
-    const page = await client.readDeckComments(card, {offset: input.offset, checkActive})
+    const request = method === 'createDeckComment' ? {message:input.message} :
+      method === 'readDeckCommentAvatar' ? {actorId:input.actorId} : {offset:input.offset}
+    const result = await client[method](card, {...request, checkActive})
     checkActive()
-    return page
+    return result
   }
   async function attachments(input,method) {
     return mutation(input?.id,async (native,checkActive)=>{
@@ -674,7 +677,8 @@ export function createWebController(options) {
     }),
     readPage:input=>invoke(native=>native.readPage(recordFor(input?.id,'collectives',false))),readPageAsset:input=>invoke(native=>native.readPageAsset(recordFor(input?.id,'collectives',false),input.path)),
     listFiles:input=>invoke(native=>native.listFiles(input||{})),readRelatedResources:input=>invoke(native=>native.readRelatedResources(recordFor(input?.id,undefined,false))),
-    readDeckComments,readDeckAttachments:input=>attachments(input,'readDeckAttachments'),attachDeckFile:input=>attachments(input,'attachDeckFile'),removeDeckAttachment:input=>attachments(input,'removeDeckAttachment'),uploadDeckAttachment:input=>attachments(input,'uploadDeckAttachment'),
+    readDeckComments:input=>discussion(input,'readDeckComments'),createDeckComment:input=>discussion(input,'createDeckComment'),readDeckCommentAvatar:input=>discussion(input,'readDeckCommentAvatar'),
+    readDeckAttachments:input=>attachments(input,'readDeckAttachments'),attachDeckFile:input=>attachments(input,'attachDeckFile'),removeDeckAttachment:input=>attachments(input,'removeDeckAttachment'),uploadDeckAttachment:input=>attachments(input,'uploadDeckAttachment'),
     createDeckLabel:input=>mutation(`labels:${input?.collectionId}`,async native=>{const collection=collectionFor(input?.collectionId,'deck'),result=await native.createDeckLabel(input,collection);active();const label=result.label||result;state.collections=state.collections.map(value=>value.id===collection.id?{...value,labels:[...(value.labels||[]).filter(item=>item.id!==label.id),label]}:value);emit();return {label,state:snapshot()}}),
     setDeckDependency:input=>mutation(input?.fromId,async native=>{const from=recordFor(input?.fromId,'deck'),to=recordFor(input?.toId,'deck',false);return commit(from,await native.setDeckDependency(input,from,to),native)}),
     deleteEvent:input=>mutation(input?.id,async native=>{const {record,collection}=eventFor(input?.id,'deleteEvent'),result=await native.deleteEvent(input,record,collection);active();if(result?.deleted!==true)throw webProblem('Nextcloud did not confirm deletion. Refresh before retrying.');remember(record,true);emit();return snapshot()}),

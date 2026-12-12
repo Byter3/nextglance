@@ -19,7 +19,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
     private static final int MAX_INPUT = 96 * 1024 * 1024;
     private final NativeSyncRuntime.Session session;
     private final NativeResourceCache.Guard guard;
-    private final long deadline;
+    private final java.util.function.LongSupplier deadline;
     private final Map<String, JsonObject> replies = new LinkedHashMap<>();
     private int replyBytes;
     private final java.util.concurrent.atomic.AtomicReference<AutoCloseable> runtime=new java.util.concurrent.atomic.AtomicReference<>();
@@ -30,9 +30,9 @@ final class NativeHeadlessProjector implements AutoCloseable {
     private String mode="full";
     private String handoffReason="not-checked";
     String projectionCounts(){return "projection="+mode+" localBodies="+localBodies+" localInputBytes="+localInputBytes+" sandboxMs="+sandboxMillis+" handoff="+handoffReason;}
-    NativeHeadlessProjector(NativeSyncRuntime.Session session, NativeResourceCache.Guard guard, long deadline) {this.session=session;this.guard=guard;this.deadline=deadline;}
+    NativeHeadlessProjector(NativeSyncRuntime.Session session, NativeResourceCache.Guard guard, java.util.function.LongSupplier deadline) {this.session=session;this.guard=guard;this.deadline=deadline;}
     static boolean supported() { return Build.VERSION.SDK_INT >= 26 && NativeJavascriptRuntime.supported(); }
-    private long remaining() throws Exception {guard.check();long value=deadline-SystemClock.elapsedRealtime();if(value<=0)throw NativeSyncPolicy.failure("TIMEOUT","Background projection reached its time budget.");return value;}
+    private long remaining() throws Exception {guard.check();long value=deadline.getAsLong()-SystemClock.elapsedRealtime();if(value<=0)throw NativeSyncPolicy.failure("TIMEOUT","Background projection reached its time budget.");return value;}
     void capture(String url, String method, NativeSourceTransport.Reply reply) throws Exception {
         guard.check();
         if (reply.status()==304 || "REPORT".equals(method)) return;
@@ -165,7 +165,18 @@ final class NativeHeadlessProjector implements AutoCloseable {
                     Set<String> missing=new LinkedHashSet<>();
                     for(var href:hrefs)missing.add(href.getAsString());
                     mode="recovery";
-                    result=evaluate(active,script,input,cache,revisions,kind,key,engine.missingDavBodies(missing),null);
+                    var needed=engine.missingDavBodies(missing);
+                    String resumed=NativeProjectionPayload.evaluate(session.context().getCacheDir(),new JsonObject(),slots->{},
+                            (writer,bytes)->{
+                                writer.name("snapshot").beginObject().name("resources").beginArray();
+                                writeCachedBodies(writer,kind,needed,null);
+                                writer.endArray().endObject();
+                            },stream->{
+                                long started=SystemClock.elapsedRealtime();
+                                try{return active.recoverCalendar(stream,this::remaining);}
+                                finally{sandboxMillis+=SystemClock.elapsedRealtime()-started;}
+                            });
+                    result=JsonParser.parseString(resumed).getAsJsonObject();
                 }
             }
             if(!result.get("complete").getAsBoolean()){
@@ -225,10 +236,22 @@ final class NativeHeadlessProjector implements AutoCloseable {
         });
     }
     private void writeSnapshot(JsonWriter writer,String kind,List<NativeSyncPolicy.Locator> bodies,NativeSyncEngine verifiedDeck) throws Exception {
-        Set<String> cached=new HashSet<>();
-        Gson gson=new Gson();
         writer.name("snapshot").beginObject();
         writer.name("resources").beginArray();
+        Set<String> cached=writeCachedBodies(writer,kind,bodies,verifiedDeck);
+        writer.endArray();
+        writer.name("replies").beginArray();
+        Gson gson=new Gson();
+        for(var reply:replies.values()){
+            remaining();
+            if(!"GET".equals(reply.get("method").getAsString())||!cached.contains(reply.get("url").getAsString()))
+                gson.toJson(reply,writer);
+        }
+        writer.endArray().endObject();
+    }
+    private Set<String> writeCachedBodies(JsonWriter writer,String kind,List<NativeSyncPolicy.Locator> bodies,NativeSyncEngine verifiedDeck) throws Exception {
+        Set<String> cached=new HashSet<>();
+        Gson gson=new Gson();
         NativeResourceCache.SnapshotEntry append=entry->{
             gson.toJson(entry,NativeSyncPolicy.Entry.class,writer);
             cached.add(entry.href());
@@ -243,14 +266,7 @@ final class NativeHeadlessProjector implements AutoCloseable {
                 if(entry!=null)append.accept(entry);
             }
         }
-        writer.endArray();
-        writer.name("replies").beginArray();
-        for(var reply:replies.values()){
-            remaining();
-            if(!"GET".equals(reply.get("method").getAsString())||!cached.contains(reply.get("url").getAsString()))
-                gson.toJson(reply,writer);
-        }
-        writer.endArray().endObject();
+        return cached;
     }
     void deny(String kind,String code,String collection)throws Exception{
         NativeSyncRuntime.cacheOperation(()->{

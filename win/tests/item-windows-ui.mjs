@@ -70,6 +70,16 @@ try {
     page.on('pageerror',err=>errors.push(err.message))
   }
   const cardPanel=await panelFor(cardTitle)
+  const [composer]=await Promise.all([
+    app.waitForEvent('window'),
+    cardPanel.getByRole('button',{name:'New item',exact:true}).click(),
+  ])
+  await composer.waitForURL('**/capture.html')
+  const form=composer.getByRole('dialog',{name:'Create an item'})
+  await form.waitFor()
+  assert.equal(await composer.evaluate(()=>typeof window.workspaceApi),'undefined')
+  await Promise.all([composer.waitForEvent('close'),form.getByRole('button',{name:'Cancel',exact:true}).click()])
+  assert.equal(cardPanel.isClosed(),false)
   assert.equal(await cardPanel.getByRole('region',{name:'Subtasks'}).getByRole('button').count(),1)
   await cardPanel.getByRole('button',{name:taskTitle}).click()
   const inspector=main.getByRole('complementary',{name:'Item details'})

@@ -6,6 +6,29 @@ import {statusSourceKey} from '@nextspace/core/status-mapping.mjs'
 
 const options={accountKey:'fixture-account',now:'2026-11-23T12:00:00Z',timeZone:'UTC',locale:'en-GB'}
 const config=(overrides={})=>normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,...overrides})
+test('note widgets render Markdown from bounded source and expose only inert text in launcher spans',()=>{
+  const state=fixture()
+  state.collections.push({id:'notes-root',title:'Notes',source:'notes',color:'#0082c9'})
+  const body='#### Outline\n\n- [x] **Done**\n- [ ] ~~Later~~\n\n3. [Read](https://example.invalid/private-destination)\n\n'+'z'.repeat(600)
+  state.records.push({id:'n',title:'Outline',collectionId:'notes-root',source:'notes',kind:'note',body})
+  const conf=config({page:'notes',noteId:'n'})
+  const [android]=projectWidget(state,conf,options).rows
+  assert.equal(android.color,undefined)
+  assert.ok(android.summary.startsWith('Outline\n☑ Done\n☐ Later\n3. Read\n'))
+  assert.equal(android.summary.length,240)
+  assert.equal(android.summary,android.noteRuns.map(run=>run.text).join(''))
+  assert.deepEqual(android.noteRuns.find(run=>run.text==='Read'),{text:'Read',link:true})
+  assert.deepEqual(android.noteRuns.find(run=>run.text==='Later'),{text:'Later',strike:true})
+  assert.ok(!JSON.stringify(android).includes('private-destination'))
+  const project=()=>projectFloatingWindows(state,[conf],options)[0].rows[0]
+  assert.equal(project().summary,body.slice(0,512))
+  const note=state.records.at(-1)
+  delete note.body
+  note.noteExcerpt='Older flattened excerpt'
+  assert.equal(project().needsNotePreview,true)
+  note.noteExcerptFormat='markdown'
+  assert.equal(project().needsNotePreview,undefined)
+})
 test('Calendar segments and Notes rows keep their own item colours',()=>{
   const state=fixture()
   state.records[0].color='#7654ab'

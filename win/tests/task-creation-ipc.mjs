@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import {createServer} from 'node:http'
 import {once} from 'node:events'
+import {createServer as createVite} from 'vite'
 import {randomUUID} from 'node:crypto'
 import {createRequire} from 'node:module'
 import {rm} from 'node:fs/promises'
@@ -20,14 +21,18 @@ const xmlEscape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt
 const row=(href,props)=>`<d:response><d:href>${xmlEscape(href)}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
 const xml=value=>`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">${value}</d:multistatus>`
 const privileges='<d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>'
-const collectionProps='<d:displayname>Example tasks</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/></c:supported-calendar-component-set>'+privileges
+const collectionProps='<d:displayname>Example planner</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="VTODO"/><c:comp name="VEVENT"/></c:supported-calendar-component-set>'+privileges
 const ocs=data=>({ocs:{meta:{status:'ok',statuscode:200},data}})
 const send=(res,body='',status=200,headers={})=>{res.writeHead(status,{'Content-Type':'application/json',...headers});res.end(status===204?undefined:typeof body==='string'?body:JSON.stringify(body))}
 const sendXml=(res,body)=>send(res,xml(body),207,{'Content-Type':'application/xml'})
+const renderer=await createVite({configFile:path.join(root,'win/vite.config.ts'),server:{middlewareMode:true,hmr:false},logLevel:'error'})
 const server=createServer(async(req,res)=>{
   try{
     const route=new URL(req.url,'http://localhost').pathname,method=req.method
-    if(['/fixture','/floating.html','/item.html'].includes(route))return send(res,'<!doctype html><meta charset="utf-8"><title>Task IPC fixture</title><p>Isolated host fixture</p>',200,{'Content-Type':'text/html'})
+    if(route==='/fixture')return send(res,'<!doctype html><meta charset="utf-8"><title>Task IPC fixture</title><p>Isolated host fixture</p>',200,{'Content-Type':'text/html'})
+    if(method==='GET' && (/^\/(?:floating|item|capture)\.html$/.test(route) || /^\/(?:@|src\/|node_modules\/|nextspace\.svg)/.test(route))){
+      renderer.middlewares(req,res,()=>send(res,'Missing fixture renderer asset',404));return
+    }
     const chunks=[];for await(const chunk of req)chunks.push(chunk)
     const body=Buffer.concat(chunks).toString('utf8');requests.push({route,method,body,headers:req.headers})
     assert.equal(req.headers.authorization,`Basic ${Buffer.from('fixture-login:fixture-password').toString('base64')}`)
@@ -136,7 +141,33 @@ try{
   assert.equal(state.createdRecordId,firstId);assert.equal(tasks.size,1);assert.equal(tasks.get(location).version,2)
   assert.equal(state.records.filter(value=>value.source==='tasks').length,1);assert.equal(state.statuses.find(value=>value.source==='tasks').count,1)
   assert.equal(state.records.find(value=>value.id===firstId).title,'Reviewed and renamed natively');assert.equal(state.records.find(value=>value.id===firstId).completed,false)
-  await app.close();app=undefined;await launch();await invoke('refresh')
+  // Restore the saved account with a fresh discovery session, then close only
+  // the fixture listener. The installed transport sees a real refused socket.
+  await app.close();app=undefined;await launch()
+  const cached=await invoke('getState'), port=server.address().port
+  const previousTaskSync=cached.statuses.find(status=>status.source==='tasks').lastSyncedAt
+  assert.ok(previousTaskSync)
+  const closeListener=new Promise(resolve=>server.close(resolve));server.closeAllConnections();await closeListener
+  const offline=await invoke('refresh')
+  assert.equal(offline.statuses.length,5)
+  for(const status of offline.statuses){
+    assert.equal(status.errorCode,'NETWORK')
+    assert.match(status.message,/refus/i)
+    assert.ok(!status.message.includes(serverUrl) && !status.message.includes('fixture-password'))
+    assert.ok(!status.permissionDenied)
+  }
+  assert.equal(offline.statuses.find(status=>status.source==='tasks').lastSyncedAt,previousTaskSync)
+  assert.deepEqual(offline.records.map(record=>record.id).sort(),cached.records.map(record=>record.id).sort())
+  const planner=await invoke('syncWorkspace')
+  assert.equal(planner.storage.syncStatus,'error')
+  assert.match(planner.storage.message,/refused the connection/i)
+  assert.ok(!planner.storage.message.includes(serverUrl))
+  assert.deepEqual(planner.workspace.relations,cached.workspace.relations)
+  server.listen(port,'127.0.0.1');await once(server,'listening')
+  const recovered=await invoke('refresh')
+  assert.equal(recovered.statuses.find(status=>status.source==='tasks').state,'connected')
+  assert.equal(recovered.statuses.find(status=>status.source==='calendar').state,'connected')
+  assert.ok(recovered.records.some(record=>record.id===firstId))
   state=await invoke('createTask',input);assert.equal(state.createdRecordId,firstId);assert.equal(tasks.size,1);assert.equal(state.statuses.find(value=>value.source==='tasks').count,1)
   const lost={title:'Recover uncertain delivery',collectionId:collection.id,requestId:'33333333-3333-8333-8333-333333333333',completed:false}
   loseNextTaskResponse=true;await assert.rejects(invoke('createTask',lost));assert.equal(tasks.size,2)
@@ -176,22 +207,83 @@ try{
   const child=app.windows().find(w=>w.url().endsWith('/floating.html'))??await app.waitForEvent('window',{predicate:w=>w!==page})
   await child.waitForFunction(()=>window.floatingView)
   await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/fixture')).hide())
-  const context=await child.evaluate(async()=>{const {config}=await window.floatingView.read();return window.floatingView.captureOptions(config.generation)})
+  const launchComposer=async(origin,trigger)=>{
+    const created=app.waitForEvent('window')
+    await origin.getByRole('button',{name:trigger,exact:true}).click()
+    const window=await created
+    await window.getByRole('dialog',{name:'Create an item'}).waitFor()
+    return window
+  }
+  const composer=await launchComposer(child,'New item')
+  const context=await composer.evaluate(async()=>{const {generation}=await window.captureWindow.read();return window.captureWindow.captureOptions(generation)})
   assert.ok(context.records.some(record=>record.id===firstId))
   assert.ok(context.remoteTypes.includes('task'))
-  const floated=await child.evaluate(async({collectionId,targetId})=>{
-    const port=window.floatingView,{config}=await port.read(),draft={type:'task',title:'Task from floating composer',content:'**Inline Markdown**',collectionId,tags:['Float'],dependencies:[{targetId,direction:'incoming'}]}
-    return port.captureSave(config.generation,draft)
+  assert.equal(await child.getByRole('dialog').count(),0)
+  assert.ok(await child.getByRole('button',{name:'New item',exact:true}).isEnabled())
+  const floated=await composer.evaluate(async({collectionId,targetId})=>{
+    const port=window.captureWindow,{generation}=await port.read(),draft={type:'task',title:'Task from floating composer',content:'**Inline Markdown**',collectionId,tags:['Float'],dependencies:[{targetId,direction:'incoming'}]}
+    return port.captureSave(generation,draft)
   },{collectionId:collection.id,targetId:firstId})
+  const closed=composer.waitForEvent('close')
+  await composer.getByRole('button',{name:'Cancel',exact:true}).click()
+  await closed
+  const createdItem=app.waitForEvent('window')
+  await invoke('openItemWindow',firstId,JSON.stringify([state.connection.serverUrl,state.connection.username]),'all')
+  const sticky=await createdItem
+  await sticky.getByRole('heading',{name:state.records.find(record=>record.id===firstId).title,exact:true}).waitFor()
+  await sticky.getByRole('button',{name:'Edit',exact:true}).click()
+  const draft=sticky.getByRole('textbox',{name:'Description formatted text'})
+  await draft.fill('Window draft kept')
+  const second=await launchComposer(sticky,'New item')
+  await second.getByLabel('Title',{exact:true}).fill('Another fixture task')
+  assert.match(await draft.innerText(),/Window draft kept/)
+  await sticky.getByRole('button',{name:'New item',exact:true}).click()
+  assert.equal(app.windows().filter(w=>w.url().endsWith('/capture.html')).length,1)
+  await Promise.all([second.waitForEvent('close'), second.getByRole('button',{name:'Create task',exact:true}).click()])
+  assert.equal(sticky.isClosed(),false);assert.match(await draft.innerText(),/Window draft kept/)
+  sticky.once('dialog',dialog=>dialog.accept());await sticky.getByRole('button',{name:'Cancel',exact:true}).click()
   assert.ok(floated.createdRecordId);assert.equal(floated.warning,'')
   assert.equal(await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().find(w=>w.webContents.getURL().endsWith('/fixture')).isVisible()),false)
   const afterFloating=await invoke('getState')
   assert.ok(afterFloating.workspace.relations.some(edge=>edge.fromId===floated.createdRecordId && edge.toId===firstId && edge.type==='depends_on'))
-  assert.equal(tasks.size,4)
+  await page.waitForFunction(()=>window.latestNativeEditState.records.some(r=>r.title==='Another fixture task'))
+  for(let tries=0;tries<200 && tasks.size<5;tries++)await new Promise(r=>setTimeout(r,25))
+  assert.equal(tasks.size,5)
+  // Use the live renderer bridge against a fictional three-day VEVENT. Each change
+  // should write one conditional PUT to the common DAV resource.
+  const eventHref=taskList+'review-series.ics'
+  tasks.set(eventHref,{version:1,raw:[
+    'BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//NextGlance//Fixture//EN','BEGIN:VEVENT',
+    'UID:fictional-review-series','DTSTAMP:20261101T080000Z','DTSTART:20261114T100000Z',
+    'DTEND:20261114T110000Z','RRULE:FREQ=DAILY;COUNT=3','SUMMARY:Daily review','END:VEVENT','END:VCALENDAR','',
+  ].join('\r\n')});taskRevision++
+  await invoke('refresh')
+  const eventScope={from:Date.UTC(2026,10,13),to:Date.UTC(2026,10,18)}
+  state=await invoke('readCalendarWindow',eventScope)
+  const series=state.records.filter(record=>record.title==='Daily review').sort((a,b)=>a.start.localeCompare(b.start))
+  assert.equal(series.length,3)
+  const [,slot]=series
+  const change=(record,recurrenceScope,title)=>invoke('updateEvent',{id:record.id,etag:record.etag,recurrenceScope,title})
+  const titles=snapshot=>series.map(record=>snapshot.records.find(item=>item.id===record.id)?.title)
+  const eventPuts=()=>requests.filter(req=>req.route===eventHref&&req.method==='PUT')
+  await assert.rejects(change(slot,'future','Invalid scope'),/valid recurring event scope/i)
+  assert.equal(eventPuts().length,0)
+  state=await change(slot,'occurrence','Design review')
+  assert.deepEqual(titles(state),['Daily review','Design review','Daily review'])
+  const updated=state.records.find(record=>record.id===slot.id)
+  state=await change(updated,'series','Morning review')
+  assert.deepEqual(titles(state),['Morning review','Design review','Morning review'])
+  assert.deepEqual(eventPuts().map(req=>req.headers['if-match']),['"task-1"','"task-2"'])
+  const storedEvents=new ICAL.Component(ICAL.parse(tasks.get(eventHref).raw)).getAllSubcomponents('vevent')
+  assert.equal(storedEvents.length,2)
+  assert.equal(storedEvents.find(event=>event.hasProperty('recurrence-id')).getFirstPropertyValue('summary'),'Design review')
+  assert.equal(storedEvents.find(event=>event.hasProperty('rrule')).getFirstPropertyValue('summary'),'Morning review')
   assert.deepEqual(failures,[]);assert.deepEqual(errors,[])
-  console.log('PASS: Windows preload/IPC scopes Timeline checks and refresh, guards the active account, publishes compact queue progress, restores a local task after restart without a duplicate, and creates a tagged task with an incoming dependency from a floating window while the main window stays hidden. No UI build or live account used.')
+  console.log('Passed Windows preload, scoped refresh, account guards, task queue recovery, and floating-window creation. Occurrence and series edits each issued one conditional PUT. A refused connection preserved cached records, and Tasks and Calendar refreshed after the server returned.')
 }finally{
+  await app?.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().forEach(window=>window.destroy())).catch(()=>{})
   await app?.close().catch(()=>{})
+  await renderer.close()
   server.closeAllConnections();await new Promise(resolve=>server.close(resolve))
   assert.ok(path.resolve(profile).startsWith(path.resolve(runtime)+path.sep))
   await rm(profile,{recursive:true,force:true,maxRetries:3,retryDelay:100}).catch(()=>{})

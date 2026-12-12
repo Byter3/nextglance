@@ -1,8 +1,12 @@
 /** Nextcloud cookie-session transport. No credentials or private data are persisted. */
-export const webProblem = (message, code = 'NEXTCLOUD') => Object.assign(new Error(message), {code})
+import {networkFailureMessage} from '@nextspace/core/connection-failure.mjs'
+
+class WebProblem extends Error {}
+export const webProblem = (message, code = 'NEXTCLOUD') => Object.assign(new WebProblem(message), {code})
 const nativePaths = /^(?:remote\.php\/dav(?:\/|$)|ocs\/v[12]\.php\/(?:cloud\/(?:user|capabilities)(?:\/|$)|apps\/(?:collectives|files_sharing|related_resources)(?:\/|$))|(?:index\.php\/)?apps\/(?:deck|notes|theming)(?:\/|$)|(?:index\.php\/)?settings\/user\/theming$)/
 const methods = new Set(['GET','HEAD','POST','PUT','DELETE','PROPFIND','REPORT','MKCOL','PROPPATCH','SEARCH'])
 const deckCommentsPath = /^ocs\/v2\.php\/apps\/deck\/api\/v1\.0\/cards\/[1-9]\d*\/comments$/
+const avatarPath = /^index\.php\/avatar\/[^/]+\/64$/
 const safeUrl = (value, base) => {
   if (typeof value !== 'string' || /[\\\u0000-\u001f]/.test(value)) throw webProblem('Unsafe Nextcloud request path.', 'SECURITY')
   const path = value.split(/[?#]/, 1)[0]
@@ -28,11 +32,13 @@ export function createSessionTransport({fetch: fetcher, origin, sessionUrl, requ
     const target = safeUrl(String(url), root), method = String(options.method || 'GET').toUpperCase()
     const headers = new Headers(options.headers)
     if (target.origin !== root || headers.has('Authorization') || !methods.has(method)) throw webProblem('Only this Nextcloud session can be used.', 'SECURITY')
+    let avatar = false
     if (!isSession) {
       if (!identity) throw webProblem('Check your Nextcloud session first.', 'AUTH')
       const prefix = new URL(identity.serverUrl).pathname.replace(/\/$/, '') + '/'
       const path = target.pathname.slice(prefix.length)
-      const supported = nativePaths.test(path) || method === 'GET' && deckCommentsPath.test(path)
+      avatar = method === 'GET' && avatarPath.test(path)
+      const supported = nativePaths.test(path) || (['GET','POST'].includes(method) && deckCommentsPath.test(path)) || avatar
       if (!target.pathname.startsWith(prefix) || !supported) throw webProblem('This request is outside the supported Nextcloud APIs.', 'SECURITY')
     }
     const token = requestToken?.()
@@ -47,7 +53,8 @@ export function createSessionTransport({fetch: fetcher, origin, sessionUrl, requ
     try {
       const response = await fetcher(target.href, {...options, method, headers, credentials:'same-origin', redirect:'manual', cache:'no-store', signal:controller.signal})
       if (epoch !== generation || disposed) throw webProblem('The Nextcloud session changed.', 'CANCELLED')
-      if (response.status === 401 || response.type === 'opaqueredirect' || response.status >= 300 && response.status < 400 && response.status !== 304 || isSession && [403,412].includes(response.status) || /text\/html/i.test(response.headers.get('content-type') || '') && !/settings\/user\/theming$/.test(target.pathname)) {
+      const unexpectedHtml = /text\/html/i.test(response.headers.get('content-type') || '') && !avatar && !/settings\/user\/theming$/.test(target.pathname)
+      if (response.status === 401 || response.type === 'opaqueredirect' || response.status >= 300 && response.status < 400 && response.status !== 304 || isSession && [403,412].includes(response.status) || unexpectedHtml) {
         expire('Your Nextcloud session expired. Sign in again, then reload this page.')
         throw webProblem('Nextcloud session expired.', 'AUTH')
       }
@@ -70,9 +77,11 @@ export function createSessionTransport({fetch: fetcher, origin, sessionUrl, requ
       for (const chunk of chunks) { body.set(chunk, offset); offset += chunk.byteLength }
       return new Response([204,205,304].includes(response.status) ? null : body, {status:response.status, statusText:response.statusText, headers:response.headers})
     } catch (error) {
-      if (error.name === 'AbortError') throw webProblem(options.signal?.aborted ? 'Request cancelled.' : 'Nextcloud request timed out. Retry when connected.', options.signal?.aborted ? 'CANCELLED' : 'TIMEOUT')
-      if(error.code)throw error
-      throw webProblem('Nextcloud could not be reached. Check your connection and retry.', 'NETWORK')
+      if (error?.name === 'AbortError') throw webProblem(options.signal?.aborted ? 'Request cancelled.' : 'Nextcloud request timed out. Retry when connected.', options.signal?.aborted ? 'CANCELLED' : 'TIMEOUT')
+      if (error instanceof WebProblem) throw error
+      if (isSession) throw webProblem(networkFailureMessage(error), 'NETWORK')
+      // The portable native client classifies delegated request failures at its own boundary.
+      throw new TypeError('Nextcloud request failed.', {cause:error})
     } finally { clearTimeout(timer); pending.delete(controller); options.signal?.removeEventListener('abort', cancel) }
   }
   return {

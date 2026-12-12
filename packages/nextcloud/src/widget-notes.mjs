@@ -1,5 +1,5 @@
 import {projectWidgets, projectFloatingWindows} from '@nextspace/core/widgets.mjs'
-import {noteExcerpt} from '@nextspace/core/notes-view.mjs'
+import {needsNotePreview,noteExcerpt} from '@nextspace/core/notes-view.mjs'
 import {organizationTagKey} from '@nextspace/core/organization-tags.mjs'
 
 const isNote = row => row?.kind === 'note' && row.source === 'notes'
@@ -48,7 +48,7 @@ export function visibleWidgetNoteDetails(state,configs,snapshots,{visibleIds} = 
     const visibleRows = (snapshot.rows ?? []).filter(row => row.kind === 'note' && (!visible || visible.has(row.recordId))).slice(0,8)
     for (const {recordId} of visibleRows) {
       const row = rowById.get(recordId)
-      if (row && typeof row.body !== 'string' && typeof row.noteExcerpt !== 'string') result.set(row.id,row)
+      if (row && needsNotePreview(row)) result.set(row.id,row)
       if (result.size === 25) return [...result.values()]
     }
   }
@@ -114,7 +114,7 @@ export async function hydrateWidgetNotes({client,state,records,configs,options,c
       }
       checkActive()
       if (String(detail.id) !== id || detail.etag !== native.etag || typeof detail.content !== 'string') continue
-      patches.set(row.id,{...patches.get(row.id),id:row.id,fileId:id,etag:native.etag,noteExcerpt:noteExcerpt({body:detail.content})})
+      patches.set(row.id,{...patches.get(row.id),id:row.id,fileId:id,etag:native.etag,noteExcerpt:noteExcerpt({body:detail.content}),noteExcerptFormat:'markdown'})
     }
   }
   await Promise.all(Array.from({length:Math.min(3,missing.length)},readVisible))

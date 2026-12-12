@@ -2,7 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 // No Node primitives, generic IPC, filesystem paths, or credentials are exposed.
 const methods = ['getState', 'retryConnection', 'refresh', 'saveWorkspace', 'beginLogin', 'pollLogin', 'cancelLogin', 'connect', 'disconnect', 'createNote', 'updateNote', 'updateDescription', 'updateRecordDates', 'updateRecordAppearance', 'updateTaskStatus', 'createTask', 'createCard', 'setTaskCompleted', 'setTaskDue', 'createEvent', 'createLinkedEvent', 'updateEvent', 'setCardCompleted', 'moveCard', 'setDeckDependency', 'readPage', 'readPageAsset', 'syncWorkspace', 'exportWorkspace', 'openExternal']
-methods.push('readNote', 'readNoteTags', 'setNoteTags', 'createDeckLabel', 'listFiles', 'readDeckAttachments', 'readDeckComments', 'attachDeckFile', 'removeDeckAttachment', 'uploadDeckAttachment', 'readRelatedResources', 'migrateDeckNoteLinks')
+methods.push('readNote', 'readNoteTags', 'setNoteTags', 'createDeckLabel', 'listFiles', 'readDeckAttachments', 'readDeckComments', 'createDeckComment', 'readDeckCommentAvatar', 'attachDeckFile', 'removeDeckAttachment', 'uploadDeckAttachment', 'readRelatedResources', 'migrateDeckNoteLinks')
 methods.push('deleteEvent', 'deleteTask')
 methods.push('addNoteTags','listNoteTags','readNoteTagMembers')
 methods.push('respondToEvent')
@@ -13,6 +13,11 @@ methods.push('retryNativeEdit', 'discardNativeEdit')
 methods.push('refreshRecordForEdit')
 if (process.platform === 'win32') methods.push('listFloatingWindows','listFloatingWindowOptions','createFloatingWindow','updateFloatingWindow','openFloatingWindow','removeFloatingWindow','takeFloatingAction','openItemWindow','takeItemWindowNavigation')
 const api = Object.fromEntries(methods.map(method => [method, (...args) => ipcRenderer.invoke(`nextspace:${method}`, ...args)]))
+api.readDeckComments = async input => {
+  const result = await ipcRenderer.invoke('nextspace:readDeckComments', input)
+  if (result?.discussionReadError) throw result.discussionReadError
+  return result
+}
 api.updateRecordDates = async input => {
   const result = await ipcRenderer.invoke('nextspace:updateRecordDates',input)
   if (result?.dateEditConflict === true) throw {code:'CONFLICT',message:result.message}

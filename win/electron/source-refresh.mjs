@@ -28,7 +28,7 @@ export async function refreshNativeSources({store,client,session,current,selecte
         if (record.source==='notes' && previous.source==='notes') {
           const sameRevision=record.etag && record.etag===previous.etag && record.remote?.nativeId!=null && String(record.remote.nativeId)===String(previous.remote?.nativeId)
           return {...record,...(sameRevision && record.body===undefined && previous.body!==undefined ? {body:previous.body} : {}),
-            ...(sameRevision && record.body===undefined && record.noteExcerpt===undefined && previous.noteExcerpt!==undefined ? {noteExcerpt:previous.noteExcerpt} : {}),
+            ...(sameRevision && record.body===undefined && record.noteExcerpt===undefined && previous.noteExcerpt!==undefined ? {noteExcerpt:previous.noteExcerpt,noteExcerptFormat:previous.noteExcerptFormat} : {}),
             ...(record.fileTags===undefined && previous.fileTags ? {fileTags:previous.fileTags,tagDetails:previous.fileTags,tags:[...new Set([...(record.tags||[]),...previous.fileTags.map(tag=>tag.title)])]} : {})}
         }
         return record.source==='deck' && record.attachmentFileIds===undefined && previous.attachmentFileIds ? {...record,attachmentFileIds:previous.attachmentFileIds} : record

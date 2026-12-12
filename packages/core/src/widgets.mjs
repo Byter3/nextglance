@@ -11,7 +11,7 @@ import {unscheduledRecords} from './unscheduled.mjs'
 import {itemColor,sourceColor} from './record-presentation.mjs'
 import {widgetAppearance} from './theme-cache.mjs'
 import {notePreviewRuns} from './markdown.mjs'
-import {noteAttachments,noteColor,noteExcerpt,noteFolder,selectNotes} from './notes-view.mjs'
+import {needsNotePreview,noteAttachments,noteColor,noteExcerpt,noteFolder,noteFolderPaths,collectionNoteFolder,validNoteFolder,selectNotes} from './notes-view.mjs'
 import {listDueGroups} from './list-groups.mjs'
 import {calendarDateContext as dates,validDay} from './calendar-date-context.mjs'
 
@@ -38,11 +38,13 @@ export function normalizeWidgetConfig(input={},identity={}) {
   const widgetId=identity.widgetId??input.widgetId,accountKey=identity.accountKey??input.accountKey
   if(!number(widgetId)||!id(accountKey))return null
   if(input.generation!==undefined&&!number(input.generation))return null
+  if(input.noteFolder!==undefined && (!validNoteFolder(input.noteFolder) || input.page!=='notes' || input.noteId!==undefined))return null
   if(input.noteId!==undefined && (!id(input.noteId)||input.page!=='notes'))return null
   const page=pick(input.page,pages,'overview'),defaultKinds=page==='notes'?['note']:page==='calendar'?['event']:page==='list'?['task']:page==='board'?['task','card']:kinds
   const creationDefaults={}
   for(const kind of (page==='notes'?['note']:kinds)){const value=input.creationDefaults?.[kind];if(plain(value)&&id(value.collectionId))creationDefaults[kind]={collectionId:value.collectionId,...(kind==='card'&&id(value.stackId)?{stackId:value.stackId}:{})}}
   return {version:1,widgetId,accountKey,generation:input.generation??1,title:text(input.title,80)||pageTitle[page],page,
+    ...(input.noteFolder!==undefined?{noteFolder:input.noteFolder}:{}),
     ...(input.noteId?{noteId:input.noteId}:{}),
     scopeId:id(input.scopeId)?input.scopeId:'all',sourceMode:input.sourceMode==='selected'||list(input.collectionIds).length?'selected':'all',collectionIds:ids(input.collectionIds),
     kinds:[...new Set(Array.isArray(input.kinds)?input.kinds.filter(kind=>page==='notes'?kind==='note':kinds.includes(kind)):defaultKinds)].filter(kind=>page!=='board'||kind!=='event'),
@@ -90,7 +92,7 @@ function catalogFor(index,state,options) {
   return {version:1,accountKey:options.accountKey,spaces,appearance:widgetAppearance(state),defaults:Object.fromEntries(pages.map(page=>[page,normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page})])),
     noteTags:[...noteTags.values()].sort((a,b)=>a.title.localeCompare(b.title)),
     notes:notes.map(record=>({id:record.id,title:text(record.title),collectionId:record.collectionId,scopeIds:spaces.filter(space=>pools.get(space.id).recordIds.has(record.id)).map(space=>space.id)})),
-    sources:index.collections.map(collection=>({id:collection.id,title:text(collection.title),source:collection.source,kind:Object.keys(kindSource).find(kind=>kindSource[kind]===collection.source),color:sourceColor({collectionId:collection.id},index.collections),readonly:collection.readonly===true,scopeIds:spaces.filter(space=>pools.get(space.id).allowed.has(collection.id)).map(space=>space.id),...(collection.source==='deck'?{stacks:list(collection.stacks).filter(stack=>id(stack.id)).map(stack=>({id:stack.id,title:text(stack.title)}))}:{})})),
+    sources:index.collections.map(collection=>({id:collection.id,title:text(collection.title),source:collection.source,kind:Object.keys(kindSource).find(kind=>kindSource[kind]===collection.source),color:sourceColor({collectionId:collection.id},index.collections),readonly:collection.readonly===true,scopeIds:spaces.filter(space=>pools.get(space.id).allowed.has(collection.id)).map(space=>space.id),...(collection.source==='notes'?{noteFolder:collectionNoteFolder(collection)}:{}),...(collection.source==='deck'?{stacks:list(collection.stacks).filter(stack=>id(stack.id)).map(stack=>({id:stack.id,title:text(stack.title)}))}:{})})),
     statuses:spaces.flatMap(space=>[{id:'$unmapped',title:'Unmapped',color:'#8b939f'},...effectiveStatusMapping(index.workspace,space.id,index.collections).columns].map(column=>({...column,scopeId:space.id}))),
     projects:list(index.workspace.projects).filter(project=>!project.archived&&id(project.id)).map(project=>({id:project.id,title:text(project.name),spaceId:project.spaceId})),
     tags:organizationTagOptions(index.records,index.collections).map(tag=>({title:tag.title,...(tag.color?{color:tag.color}:{})}))}
@@ -141,7 +143,7 @@ function displayedRange(range, firstDay, endDay) {
   return scheduled
 }
 
-function contextFor(index,config,options,date) {
+function contextFor(index,config,options,date,desktop=false) {
   const unavailable=message=>({ok:false,message,config,records:[],collections:[],relations:[],settings:{},query:'',statusIds:[],boardGroupTasks:false,calendarMode:'week'})
   if(!config||config.accountKey!==options.accountKey)return unavailable('This widget belongs to an unavailable account. Open NextGlance to reconnect.')
   if(!index)return unavailable('Open NextGlance to load saved planner data.')
@@ -208,12 +210,16 @@ function contextFor(index,config,options,date) {
       return true
     })
   }
+  const noteFolders=desktop&&notesPage&&!config.noteId?noteFolderPaths(new Set([
+    ...collections.filter(c=>c.source==='notes').map(collectionNoteFolder),
+    ...selection.records.map(noteFolder),
+  ].filter(validNoteFolder))):undefined
   const compareTitle=(a,b)=>compare(String(a.title||''),String(b.title||''))||compare(a.id,b.id)
-  if(notesPage)records=selectNotes(records)
+  if(notesPage)records=selectNotes(records,{folder:config.noteFolder})
   else if(config.sort==='title')records=[...records].sort(compareTitle)
   else if(config.page==='timeline')records=orderTimelineRecords(records,index.relations,index.workspace.planner?.arrangements?.[config.scopeId]?.timelineRows)
   else records=[...records].sort((a,b)=>compare(rangeMap.get(a.id)?.start||'9999',rangeMap.get(b.id)?.start||'9999')||compare(String(a.start||a.due||''),String(b.start||b.due||''))||compareTitle(a,b))
-  return {ok:true,config,settings,records,collections,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
+  return {ok:true,config,settings,records,collections,noteFolders,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
 }
 
 /** Unbounded current widget selection for snapshot projection and guarded action checks. */
@@ -480,19 +486,23 @@ function decorateFloatingRows(view,context,bounded) {
 }
 
 function snapshot(index,input,options,date,desktop=false) {
-  const config=normalizeWidgetConfig(input),context=contextFor(index,config,options,date)
+  const config=normalizeWidgetConfig(input),context=contextFor(index,config,options,date,desktop)
   const base={version:1,sourceScopeVersion:1,timeZone:date.timeZone,widgetId:config?.widgetId??input?.widgetId,accountKey:config?.accountKey??'',generation:config?.generation??0,page:config?.page??'overview',scopeId:config?.scopeId??'all',title:config?.title||'NextGlance',state:context.ok?context.records.length?'ready':'empty':'unavailable',generatedAt:date.instant,rows:[],totalCount:context.records.length,truncated:false}
   if(!context.ok)base.message=context.message
   else if(config.page==='notes') {
+    if(context.noteFolders)base.noteFolders=context.noteFolders
     const visible=context.records.slice(0,desktop?400:25)
     const selectedSources=config.sourceMode==='selected'?new Set(config.collectionIds):null
     const linked=noteAttachments(index.records.filter(record=>index.scope.recordIds.has(record.id)&&(!selectedSources||selectedSources.has(record.collectionId))),context.relations)
     base.rows=visible.map(record=>{
       const color=noteColor(record,context.workspace),attachments=linked.get(record.id)||[]
       const attachmentLabel=attachments.length?'Attached · '+attachments.slice(0,2).map(item=>text(item.title,80)).join(', ')+(attachments.length>2?' +'+(attachments.length-2):''):''
-      const summary=noteExcerpt(record)
+      const source=noteExcerpt(record)
+      const noteRuns=!desktop && source ? notePreviewRuns(source) : undefined
+      const summary=noteRuns ? noteRuns.map(run=>run.text).join('') : source
       return {type:'item',kind:'note',source:'notes',id:'record:'+record.id,recordId:record.id,collectionId:record.collectionId,title:text(record.title),subtitle:noteFolder(record),summary,
-        ...(!desktop && summary?{noteRuns:notePreviewRuns(record.body||record.noteExcerpt)}:{}),...(attachmentLabel?{attachmentLabel,...(desktop?{attachmentIds:attachments.slice(0,2).map(item=>item.id)}:{})}:{}),...(color?{color}:{})}
+        ...(noteRuns?{noteRuns}:{}),...(desktop && needsNotePreview(record)?{needsNotePreview:true}:{}),
+        ...(attachmentLabel?{attachmentLabel,...(desktop?{attachmentIds:attachments.slice(0,2).map(item=>item.id)}:{})}:{}),...(color?{color}:{})}
     })
     base.truncated=context.records.length>visible.length
     base.contextLabel=context.scopeTitle

@@ -2,6 +2,7 @@
 import {computed, onBeforeUnmount, onMounted, ref, shallowRef, watch} from 'vue'
 import {AppWindow, Check, ExternalLink, Pencil, Plus, Trash2} from 'lucide-vue-next'
 import {floatingWindowPages,floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core/floating-windows.mjs'
+import {noteFolderPaths,validNoteFolder} from '@nextspace/core/notes-view.mjs'
 import {floatingEditorChoices} from '@nextspace/core/floating-editor.mjs'
 import type {FloatingWindowCatalog,FloatingWindowDefinition,FloatingWindowOptions,PlannerView,WorkspaceApi} from '@nextspace/contracts'
 
@@ -39,6 +40,8 @@ const choices=computed(()=>{
   if(!current)return undefined
   return floatingEditorChoices(page.value==='notes'?{...current,tags:noteTags.value??current.noteTags??[]}:current,config.value)
 })
+const noteFolders=computed(()=>noteFolderPaths((catalog.value?.sources||[]).filter(source=>source.source==='notes' && source.scopeIds.includes(scope.value) &&
+  (config.value.sourceMode!=='selected'||config.value.collectionIds.includes(source.id))).map(source=>source.noteFolder).filter(validNoteFolder)))
 const signature=computed(()=>JSON.stringify([title.value,page.value,scope.value,options.value]))
 const baseline=ref(signature.value)
 const dirty=computed(()=>signature.value!==baseline.value)
@@ -50,7 +53,7 @@ function setOption<K extends keyof FloatingWindowOptions>(key:K,value:FloatingWi
 }
 function changePage(next:PlannerView){
   if(page.value==='notes'||next==='notes'){
-    const {noteId,kinds,statusIds,assignment,dateRange,groupBy,creationDefaults,...shared}=options.value
+    const {noteId,noteFolder,kinds,statusIds,assignment,dateRange,groupBy,creationDefaults,...shared}=options.value
     options.value=shared
   }
   page.value=next
@@ -143,6 +146,11 @@ function savedAction(id:string,remove=false){
       </div>
       <nav class="window-sections" aria-label="Window options"><button v-for="name in tabs" :key="name" type="button" :aria-pressed="tab===name" @click="tab=name">{{name}}</button></nav>
       <section v-if="tab==='Sources'" class="window-options" aria-label="Source settings">
+        <label v-if="page==='notes'&&!options.noteId">Notes folder<select :value="JSON.stringify(options.noteFolder??null)" @change="setOption('noteFolder',JSON.parse(selectValue($event))??undefined)">
+          <option value="null">All notes</option><option :value="JSON.stringify('')">Notes root</option>
+          <option v-if="options.noteFolder&&!noteFolders.includes(options.noteFolder)" :value="JSON.stringify(options.noteFolder)">Unavailable folder</option>
+          <option v-for="name in noteFolders" :key="name" :value="JSON.stringify(name)">{{name}}</option>
+        </select></label>
         <fieldset v-if="page!=='notes'"><legend>Item types</legend><div class="inline-choices"><label v-for="kind in availableKinds" :key="kind" class="option"><input type="checkbox" :checked="config.kinds.includes(kind)" @change="toggleKind(kind,$event)"/>{{kindNames[kind]}}</label></div></fieldset>
         <fieldset><legend>Sources in this Space</legend><div class="inline-choices"><label class="option"><input type="radio" name="windowSources" :checked="config.sourceMode==='all'" @change="setSourceMode(false)"/>All sources</label><label class="option"><input type="radio" name="windowSources" :checked="config.sourceMode==='selected'" @change="setSourceMode(true)"/>Selected sources</label></div>
           <div v-if="config.sourceMode==='selected'" class="choice-list">

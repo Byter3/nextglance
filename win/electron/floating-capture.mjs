@@ -1,3 +1,4 @@
+import {collectionNoteFolder as categoryOf} from '@nextspace/core/notes-view.mjs'
 import {randomUUID} from 'node:crypto'
 import {widgetPlannerContext} from '@nextspace/core/widgets.mjs'
 import {organizationSourcePool} from '@nextspace/core/organization-tags.mjs'
@@ -9,7 +10,7 @@ import {deckDependencyPair} from '@nextspace/core/deck-dependencies.mjs'
 
 const sources={task:'tasks',card:'deck',event:'calendar',note:'notes'}
 const operations={task:'createTask',card:'createCard',event:'createEvent',note:'createNote'}
-const categoryOf=c=>c.remote?.category??(c.title==='Uncategorized (default)'?'':c.title)
+
 const live=(state,source)=>canWriteNativeSource({source,connected:state.connection?.connected,online:true,
   statuses:state.statuses,nativeWriteSources:state.nativeWriteSources})
 
@@ -36,7 +37,8 @@ export function captureOptions(state,{config,item,scopeId,options}) {
   const candidateIds=new Set(candidates.map(r=>r.id))
   const records=candidates.map(({id,kind,source,title,collectionId,collectionTitle,readonly,tags,tagDetails})=>({id,kind,source,title,collectionId,collectionTitle,readonly,tags,tagDetails}))
   const destinations={},availableTypes=[],remoteTypes=[],queuedTypes=[]
-  const freeFolder=scope==='all'&&(!config||config.page==='notes'&&config.sourceMode==='all')
+  const noteAccess=state.statuses.find(row=>row.source==='notes')
+  const freeFolder=scope==='all'&&!noteAccess?.permissionDenied&&!noteAccess?.revokedCollectionIds?.length&&(!config||config.page==='notes'&&config.sourceMode==='all')
   for(const kind of kinds) {
     if(!Object.hasOwn(sources,kind))continue
     const eligible=collections.filter(c=>c.source===sources[kind]&&!c.readonly&&(kind!=='card'||c.stacks?.length))
@@ -46,11 +48,12 @@ export function captureOptions(state,{config,item,scopeId,options}) {
     if(queued)queuedTypes.push(kind)
     if(!queued&&!remoteTypes.includes(kind))continue
     availableTypes.push(kind)
-    const preferred=config?.creationDefaults[kind]?.collectionId||[item?.collectionId,...(project?.collectionIds||category?.collectionIds||[]),
+    const folderDestination=kind==='note'&&config?.noteFolder!==undefined?eligible.find(c=>categoryOf(c)===config.noteFolder)?.id:undefined
+    const preferred=folderDestination||config?.creationDefaults[kind]?.collectionId||[item?.collectionId,...(project?.collectionIds||category?.collectionIds||[]),
       kind==='event'?space?.defaultCalendarId:kind==='task'?space?.defaultTaskListId:kind==='card'?space?.defaultBoardId:null].find(id=>eligible.some(c=>c.id===id))
     destinations[kind]=eligible.find(c=>c.id===preferred)?.id||(eligible.length===1?eligible[0].id:'')
   }
-  return {availableTypes,remoteTypes,queuedTypes,freeFolder,destinations,contextLabel:config?.title||project?.name||category?.name||space?.name||item?.collectionTitle,
+  return {availableTypes,remoteTypes,queuedTypes,freeFolder,initialFolder:config?.noteFolder,destinations,contextLabel:config?.title||project?.name||category?.name||space?.name||item?.collectionTitle,
     initialStackId:config?.creationDefaults.card?.stackId,scopeId:scope,
     generation:config?.generation||0,widget:Boolean(config),project:project?{id:project.id,collectionIds:project.collectionIds}:undefined,
     collections:collections.map(c=>({id:c.id,title:c.title,source:c.source,readonly:c.readonly,color:c.color,
@@ -66,6 +69,7 @@ export function checkedCapture(draft,context) {
   if(!Array.isArray(links)||links.some(link=>!['incoming','outgoing'].includes(link?.direction)||typeof link.targetId!=='string')||links.length&&!['task','card'].includes(kind))throw Error('Choose valid work dependencies.')
   const destination=context.collections.find(c=>c.id===draft.collectionId&&c.source===sources[kind]&&!c.readonly)
   if(!destination&&!(kind==='note'&&!draft.collectionId&&context.freeFolder))throw Error('Choose a writable destination in this window.')
+  if(kind==='note'&&!destination&&context.collections.some(c=>c.source==='notes'&&c.readonly&&categoryOf(c)===draft.category))throw Error('Choose a writable Notes folder.')
   if(kind==='note'&&!context.freeFolder&&draft.category!==categoryOf(destination))throw Error('Choose a folder in this window.')
   if(kind==='card'&&!destination.stacks?.some(s=>s.id===draft.stackId))throw Error('Choose a stack on the selected board.')
   if(links.length){

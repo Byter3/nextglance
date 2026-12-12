@@ -1,6 +1,7 @@
 import {createApp,h,shallowRef,type App as VueApp} from 'vue'
 import {NextspaceApp} from '@nextspace/ui'
 import type {State, WorkspaceApi} from '@nextspace/contracts'
+import {version as bundledVersion} from '../package.json'
 import './web.css'
 
 export type SessionHostState={phase:'opening'|'ready'|'offline'|'expired'|'error';message?:string;loginUrl?:string;sourceUrl?:string;appVersion?:string;userId?:string;plannerReady?:boolean}
@@ -40,7 +41,7 @@ export function mountSessionPlanner(root:HTMLElement,api:SessionApi,nativeOperat
     currentHost.value=host;offline.hidden=host.phase!=='offline'||!app
     if((host.phase==='ready'&&opened)||(host.phase==='offline'&&app)) {
       gate.hidden=true;content.hidden=false
-      if(!app){app=createApp({setup:()=>()=>h(NextspaceApp,{api:plannerApi,sessionHost:true,sessionReadOnly:currentHost.value.phase!=='ready'||currentHost.value.plannerReady===false,portalTarget:'#nextglance-root',nativeConnection:false,manualConnection:false,canExportWorkspace:false,appVersion:host.appVersion||'0.6.12',sourceUrl:localLink(host.sourceUrl),nativeOperations,subscribe:api.subscribe})});app.mount(content)}
+      if(!app){app=createApp({setup:()=>()=>h(NextspaceApp,{api:plannerApi,sessionHost:true,sessionReadOnly:currentHost.value.phase!=='ready'||currentHost.value.plannerReady===false,portalTarget:'#nextglance-root',nativeConnection:false,manualConnection:false,canExportWorkspace:false,appVersion:host.appVersion||bundledVersion,sourceUrl:localLink(host.sourceUrl),nativeOperations,subscribe:api.subscribe})});app.mount(content)}
     } else showGate(host)
   }
   const unsubscribe=api.subscribeHost(present)

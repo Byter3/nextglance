@@ -46,10 +46,13 @@ final class NativeSyncEngine {
     private final List<String> discovery = new ArrayList<>();
     private boolean discovering, reusedAll, canSelectBodies, discoveryComplete=true;
     private int reusedCollections, deltaReports, fullListings, downloadedBodies;
+    private int missingInventory, listingOnly, deltaFallback, unverifiableInventory;
     String readCounts(){
         var local=cache.ioCounts();
         return "reusedCollections="+reusedCollections+" deltaReports="+deltaReports
                 +" fullListings="+fullListings+" downloadedBodies="+downloadedBodies
+                +" missingInventory="+missingInventory+" listingOnly="+listingOnly
+                +" deltaFallback="+deltaFallback+" unverifiableInventory="+unverifiableInventory
                 +" cacheMetadataReads="+local.metadataReads()+" cacheBodyReads="+local.bodyReads();
     }
     private String deniedCollection;
@@ -70,9 +73,9 @@ final class NativeSyncEngine {
         // A replay can ask for previously downloaded bodies after an interrupted
         // projection. Only this run's verified discovery and membership may supply them.
         Set<String> missing=new HashSet<>(requested);
-        Set<NativeSyncPolicy.Locator> selected=new LinkedHashSet<>(changedBodies);
+        Set<NativeSyncPolicy.Locator> selected=new LinkedHashSet<>();
         for(var collection:davMembers.entrySet()){
-            check();
+            guard.check();
             if(missing.isEmpty())break;
             collection.getValue().get().forEach(href->{
                 if(missing.remove(href))selected.add(new NativeSyncPolicy.Locator("dav",collection.getKey(),href));
@@ -112,14 +115,14 @@ final class NativeSyncEngine {
         if ("deck".equals(kind)) {deck();return false;}
         throw NativeSyncPolicy.failure("VALIDATION", "Unknown background source.");
     }
-    void projected()throws Exception{for(var proof:pendingInventories){check();cache.commitInventory(proof);}pendingInventories.clear();}
+    void projected()throws Exception{for(var proof:pendingInventories){guard.check();cache.commitInventory(proof);}pendingInventories.clear();}
     private void listing(String collection, java.util.function.Supplier<String> xml)throws Exception{
         Listing send=()->replay.accept(collection,new Reply(200,Map.of("content-type","application/xml"),xml.get()));
         if(deferReplay)pendingListings.add(send);
         else send.send();
     }
     void replayListings()throws Exception{
-        for(var listing:pendingListings){check();listing.send();}
+        for(var listing:pendingListings){guard.check();listing.send();}
         pendingListings.clear();
     }
     private void check() throws Exception {
@@ -197,9 +200,14 @@ final class NativeSyncEngine {
             cache.invalidateInventory(collection);
             List<DavResource> inventory;
             Delta delta;
-            try { delta = direct && prior!=null && "sync-token".equals(tokenKind) && tokenKind.equals(prior.tokenKind()) ?
-                    readDelta(collection,prior,token) : null;
-                if(delta==null)inventory=listResources(collection);
+            try { boolean canReadDelta=direct && prior!=null && "sync-token".equals(tokenKind) && tokenKind.equals(prior.tokenKind());
+                delta=canReadDelta?readDelta(collection,prior,token):null;
+                if(delta==null){
+                    if(prior==null)missingInventory++;
+                    else if(canReadDelta)deltaFallback++;
+                    else listingOnly++;
+                    inventory=listResources(collection);
+                }
                 else inventory=delta.members;
             }
             catch (NativeLoginFlow.Failure error) {
@@ -243,6 +251,7 @@ final class NativeSyncEngine {
             }
             var proof=cache.prepareInventory(collection,properties,tokenKind,token,inventory.stream().map(item->new NativeResourceCache.Metadata(item.locator.href(),item.etag)).toList());
             if(proof!=null)pendingInventories.add(proof);
+            else unverifiableInventory++;
         }
         return false;
     }

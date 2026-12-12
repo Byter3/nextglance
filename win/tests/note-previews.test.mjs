@@ -9,14 +9,16 @@ function fixture(){
   const tag={id:'8',title:'Review'},members=[{id:'8',title:'Review',fileIds:['7']}],calls=[],client={}
   let published=0,slow=null
   const loader=createNoteWindowPreviews({getClient:()=>client,getStore:()=>owner,changed:()=>published++,
-    hydrate:async input=>{calls.push(input);if(slow)await slow;return {tagMembership:members,patches:[{id:record.id,etag:'v1',fileId:'7',noteExcerpt:'Preview',fileTags:[tag]}]}}})
+    hydrate:async input=>{calls.push(input);if(slow)await slow;return {tagMembership:members,patches:[{id:record.id,etag:'v1',fileId:'7',noteExcerpt:'Preview',noteExcerptFormat:'markdown',fileTags:[tag]}]}}})
   const prepare=()=>loader.prepare(owner,{connection:{connected:true},statuses:owner.value.cache.statuses},[{tagNames:['Review']}],{},['fixture-note'],()=>true)
   return {owner,loader,prepare,client,calls,members,hold:promise=>slow=promise,published:()=>published}
 }
 test('Windows commits verified snippets and chosen memberships together and skips identical writes',async()=>{
   const f=fixture()
+  f.owner.value.cache.records[0].noteExcerpt='Preview'
   await f.prepare()
   assert.equal(f.owner.value.cache.records[0].noteExcerpt,'Preview')
+  assert.equal(f.owner.value.cache.records[0].noteExcerptFormat,'markdown')
   assert.deepEqual(f.owner.value.cache.records[0].tags,['Favorite','Review'])
   assert.deepEqual(f.calls[0].visibleIds,['fixture-note'])
   await f.prepare()

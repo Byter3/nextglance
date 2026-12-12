@@ -377,9 +377,10 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             var optimistic=entry.getAsJsonObject("optimistic").deepCopy();
             if(optimistic.has("body")){
                 var content=optimistic.remove("body");
-                if(content.isJsonPrimitive()&&!optimistic.has("noteExcerpt")){
-                    String text=content.getAsString().strip();
-                    optimistic.addProperty("noteExcerpt",text.substring(0,Math.min(320,text.length())));
+                if(content.isJsonPrimitive() && content.getAsJsonPrimitive().isString()){
+                    String text=content.getAsString();
+                    optimistic.addProperty("noteExcerpt",NativeWidgetPresentation.boundedNoteText(text,512));
+                    optimistic.addProperty("noteExcerptFormat","markdown");
                 }
             }
             display.add("optimistic",optimistic);

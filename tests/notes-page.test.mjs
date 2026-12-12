@@ -49,6 +49,12 @@ test('only identical verified note revisions retain previously opened text',()=>
   delete old.body
   old.noteExcerpt=''
   assert.equal(mergeSourceRefresh(state,{records:[{...old,noteExcerpt:undefined}],collections:[],statuses:[{source:'notes',state:'connected'}]},['notes']).records[0].noteExcerpt,'')
+  old.noteExcerpt='#### Outline\n\nBody';old.noteExcerptFormat='markdown'
+  const {noteExcerpt,noteExcerptFormat,...listed}=old
+  const refreshed=etag=>mergeSourceRefresh(state,{records:[{...listed,etag}],collections:[],statuses:[{source:'notes',state:'connected'}]},['notes']).records[0]
+  assert.equal(refreshed('v1').noteExcerptFormat,'markdown')
+  assert.equal(refreshed('v1').noteExcerpt,noteExcerpt)
+  assert.equal(refreshed('v2').noteExcerptFormat,undefined)
 })
 test('invalid saved sticky identities fail validation',()=>{
   const draft={page:'notes',scopeId:'all',title:'Brief'}

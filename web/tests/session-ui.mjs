@@ -5,6 +5,8 @@ import {readFileSync,mkdirSync} from 'node:fs'
 import {createServer} from 'vite'
 import {chromium} from 'playwright'
 import {plannerFixture} from '../../tests/fixtures.mjs'
+import {formattingNote} from '../../tests/fixtures/note-formatting.mjs'
+import {markdownEquivalent} from '@nextspace/core/markdown.mjs'
 const root=fileURLToPath(new URL('../',import.meta.url))
 const server=await createServer({root,configFile:fileURLToPath(new URL('../vite.config.ts',import.meta.url)),plugins:[{name:'nextcloud-test-shell',configureServer(server){server.middlewares.use('/__host-fixture',(_req,res)=>{res.setHeader('Content-Type','text/html');res.end(readFileSync(new URL('./host-fixture.html',import.meta.url),'utf8').replace('./session-ui-entry.ts','/tests/session-ui-entry.ts'))})}}],server:{port:0,strictPort:false,host:'127.0.0.1',hmr:false},logLevel:'error'})
 await server.listen()
@@ -18,11 +20,12 @@ const fixture=plannerFixture(now);fixture.workspace.appearance.mode='dark';fixtu
 fixture.nativeWriteSources=['tasks','notes']
 fixture.nativeOperations=['createTask','updateNote']
 const brief=fixture.records.find(record=>record.id==='note-brief')
-Object.assign(brief,{remote:{category:'Design/Reviews'},body:'Review the <mark data-color="green">draft</mark>.'})
+const originalBrief='Review the <mark data-color="green">draft</mark>.\n\n'+formattingNote
+Object.assign(brief,{remote:{category:'Design/Reviews'},body:originalBrief})
 fixture.records.push({...brief,id:'note-locked',title:'Published brief',readonly:true})
 fixture.workspace.relations.push({id:'brief-task',type:'reference',fromId:'task-today',toId:brief.id})
 await page.addInitScript(initial=>{
-  let state=structuredClone(initial),host={phase:'ready',userId:'fixture-user',appVersion:'0.6.61',sourceUrl:'/source/source.tar.gz'}
+  let state=structuredClone(initial),host={phase:'ready',userId:'fixture-user',sourceUrl:'/source/source.tar.gz'}
   const listeners=new Set(),hostListeners=new Set(),read=async()=>structuredClone(state)
   window.storageWrites=[];const original=Storage.prototype.setItem;Storage.prototype.setItem=function(key,value){window.storageWrites.push(key);return original.call(this,key,value)}
   window.calendarRequests=[]
@@ -97,9 +100,16 @@ try{
   const notePanel=page.getByRole('complementary',{name:'Item details'})
   const content=notePanel.locator('.description-section')
   await content.getByRole('button',{name:'Edit',exact:true}).click()
-  await content.getByRole('textbox',{name:/formatted text/i}).fill('Reviewed in NextGlance')
+  const rich=content.getByRole('textbox',{name:/formatted text/i})
+  await rich.getByRole('heading',{level:6,name:'Delivery'}).waitFor()
+  assert.equal(await rich.getByRole('link',{name:'mail'}).getAttribute('href'),'mailto:team@example.invalid')
+  await rich.getByRole('checkbox').first().check()
+  await rich.getByRole('heading',{level:4,name:'Resources'}).click()
+  await content.getByRole('combobox',{name:'Paragraph or heading'}).selectOption('3')
   await content.getByRole('button',{name:'Save note',exact:true}).click()
-  await page.waitForFunction(async()=>(await window.fixtureApi.getState()).records.find(r=>r.id==='note-brief').body==='Reviewed in NextGlance')
+  await page.waitForFunction(async()=>(await window.fixtureApi.getState()).records.find(r=>r.id==='note-brief').etag==='note-v2')
+  const savedBrief=await page.evaluate(async()=>(await window.fixtureApi.getState()).records.find(r=>r.id==='note-brief').body)
+  assert.ok(markdownEquivalent(originalBrief.replace('#### Resources','### Resources').replace('- [ ] Share','- [x] Share'),savedBrief))
   await notes.getByRole('button',{name:/Published brief/}).click()
   await content.getByText('Read only',{exact:true}).waitFor()
   assert.equal(await content.getByRole('button',{name:'Edit',exact:true}).count(),0)

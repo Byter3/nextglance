@@ -30,16 +30,19 @@ test('cross-origin, escaped/base-path, unsupported API and authorization header 
   await assert.rejects(transport.fetch(`${serverUrl}/remote.php/dav/`,{headers:{Authorization:'Basic ignored'}}),{code:'SECURITY'})
   assert.equal(calls.length,1);transport.dispose()
 })
-test('the Deck OCS route is limited to reading a card discussion in the signed-in installation',async t=>{
+test('Deck discussion allows list and create, with read-only Nextcloud avatars',async t=>{
   const {transport,calls}=fixture()
   t.after(()=>transport.dispose())
   await transport.verify()
   const cards=`${serverUrl}/ocs/v2.php/apps/deck/api/v1.0/cards`
   await transport.fetch(`${cards}/7/comments?limit=20&offset=20`)
-  for(const [path,method] of [['7/comments','POST'],['7/comments/21','GET'],['unknown/comments','GET'],['7','GET']]){
+  await transport.fetch(`${cards}/7/comments`,{method:'POST',body:'{"message":"Review"}'})
+  await transport.fetch(`${serverUrl}/index.php/avatar/fixture/64`)
+  await assert.rejects(transport.fetch(`${serverUrl}/index.php/avatar/fixture/64`,{method:'POST'}),{code:'SECURITY'})
+  for(const [path,method] of [['7/comments','DELETE'],['7/comments/21','GET'],['unknown/comments','GET'],['7','GET']]){
     await assert.rejects(transport.fetch(`${cards}/${path}`,{method}),{code:'SECURITY'})
   }
-  assert.deepEqual(calls.map(call=>call.method),['GET','GET'])
+  assert.deepEqual(calls.map(call=>call.method),['GET','GET','POST','GET'])
 })
 for(const status of [401,302])test(`native HTTP ${status} hides the session and blocks further requests`,async()=>{
   const {transport,expired}=fixture(()=>new Response(null,{status}));await transport.verify()
@@ -58,6 +61,15 @@ test('login HTML is never mistaken for a source response',async()=>{
 test('native 403 and 412 remain permission/concurrency responses, not forced logout',async()=>{
   for(const status of [403,412]){const {transport,expired}=fixture(()=>json({error:'fixture'},status));await transport.verify();assert.equal((await transport.fetch(`${serverUrl}/remote.php/dav/`)).status,status);assert.equal(expired.length,0);transport.dispose()}
 })
+test('a missing optional avatar can return an HTML 404 while the same session keeps reading comments',async()=>{
+  const {transport,expired}=fixture(url=>url.includes('/avatar/') ? new Response('No picture',{status:404,headers:{'Content-Type':'text/html'}}) : json([]))
+  await transport.verify()
+  assert.equal((await transport.fetch(serverUrl+'/index.php/avatar/sample/64')).status,404)
+  assert.equal((await transport.fetch(serverUrl+'/ocs/v2.php/apps/deck/api/v1.0/cards/7/comments')).status,200)
+  assert.deepEqual(expired,[])
+  transport.dispose()
+})
+
 test('304 validators preserve the authenticated session and empty response body',async()=>{
   const {transport,expired}=fixture(()=>new Response(null,{status:304,headers:{ETag:'"unchanged"'}}));await transport.verify()
   const response=await transport.fetch(`${serverUrl}/remote.php/dav/files/fixture-user/Workspace/Nextspace/manifest.json`,{headers:{'If-None-Match':'"unchanged"'}})
@@ -74,6 +86,30 @@ test('a different authenticated account fences pending work',async()=>{
   let changed=false,expired=false
   const transport=createSessionTransport({origin,sessionUrl,requestToken:()=> 'token',fetch:async()=>json({...bootstrap,userId:changed?'another-user':bootstrap.userId}),onExpired:()=>{expired=true}})
   await transport.verify();changed=true;await assert.rejects(transport.verify(),{code:'AUTH'});assert.equal(expired,true);transport.dispose()
+})
+
+test('session connection failures report a safe transport reason and allow verification after recovery',async t=>{
+  let failure
+  const transport=createSessionTransport({origin,sessionUrl,requestToken:()=> 'token',fetch:async()=>{
+    if(failure) throw failure
+    return json(bootstrap)
+  }})
+  t.after(()=>transport.dispose())
+  for(const [cause,expected] of [
+    [Object.assign(new Error('private request details'),{code:'ENOTFOUND'}),/name could not be resolved/],
+    [new TypeError('private request details',{cause:{code:'CERT_HAS_EXPIRED'}}),/certificate could not be verified/],
+    [Object.assign(new Error('private request details'),{code:'LIMIT'}),/Could not reach Nextcloud/],
+  ]){
+    failure=cause
+    await assert.rejects(transport.verify(),error=>{
+      assert.equal(error.code,'NETWORK')
+      assert.match(error.message,expected)
+      assert.doesNotMatch(error.message,/private request details/)
+      return true
+    })
+  }
+  failure=null
+  assert.equal((await transport.verify()).userId,bootstrap.userId)
 })
 test('offline transport never queues a mutation and transfer budgets are enforced',async()=>{
   let online=true,calls=0

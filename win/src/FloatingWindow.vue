@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import {computed,defineAsyncComponent,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
-import {CalendarDays,Check,ChevronDown,ChevronRight,Circle,Columns3,CornerDownRight,ExternalLink,FileText,LayoutGrid,List,Maximize2,Minimize2,Pin,PinOff,Plus,Settings2,X} from 'lucide-vue-next'
+import {CalendarDays,Check,ChevronDown,ChevronRight,Circle,Columns3,CornerDownRight,ExternalLink,FileText,Folder,LayoutGrid,List,Maximize2,Minimize2,Pin,PinOff,Plus,Settings2,X} from 'lucide-vue-next'
 import type {WidgetRow} from '@nextspace/core/widgets.mjs'
 import type {FloatingPayload} from './floating-types'
 import {floatingSections,zonedClock} from './floating-layout'
@@ -8,8 +8,6 @@ import FloatingTimeline from './FloatingTimeline.vue'
 import FloatingCalendar from './FloatingCalendar.vue'
 
 const MarkdownContent=defineAsyncComponent(()=>import('@nextspace/ui/components/MarkdownContent.vue'))
-const FloatingCapture=defineAsyncComponent(()=>import('./FloatingCapture.vue'))
-const captureKind=ref<'event'|'task'|'card'|'note'>(),capture=ref<InstanceType<typeof FloatingCapture>>(),notice=ref('')
 const port=window.floatingView!
 const data=shallowRef<FloatingPayload>(),error=ref(''),now=ref(new Date())
 const system=matchMedia('(prefers-color-scheme: dark)'),darkSystem=ref(system.matches)
@@ -62,7 +60,7 @@ const compact=computed(()=>config.value?.density!=='comfortable')
 const isBoard=computed(()=>view.value?.page==='board')
 const chart=computed(()=>Boolean(view.value?.timelineAxis||view.value?.month||view.value?.calendarGrid))
 const canFocus=computed(()=>Boolean((view.value?.timelineAxis?.ticks.length||0)>2 || (view.value?.calendarGrid?.days.length||0)>1 || (view.value?.calendarGrid && view.value.calendarGrid.hourEnd-view.value.calendarGrid.hourStart>4)))
-const focus=ref(false),listInstead=ref(false),chooseKind=ref(false)
+const focus=ref(false),listInstead=ref(false)
 const kinds=computed(()=>config.value?.kinds||[])
 const notesList=ref<HTMLElement>()
 watch([view,notesList],([view,element],_,onCleanup)=>{
@@ -82,7 +80,7 @@ watch([view,notesList],([view,element],_,onCleanup)=>{
   for (const node of element.querySelectorAll('[data-preview-id]'))observer.observe(node)
   onCleanup(()=>{observer.disconnect();clearTimeout(timer)})
 },{flush:'post'})
-const names={task:'Task',card:'Deck card',event:'Calendar event',note:'Note'}
+const preferredKind={overview:'task',notes:'note',calendar:'event',board:'card',timeline:'task',list:'task'} as const
 function glyph(row:WidgetRow){return row.kind==='note'?FileText:row.kind==='event'?CalendarDays:row.kind==='card'?Columns3:row.completed?Check:Circle}
 let unsubscribe:(()=>void)|undefined,stopClose:(()=>void)|undefined, stopFreshness:(()=>void)|undefined,timer:ReturnType<typeof setTimeout>|undefined
 const lastChecked=ref('')
@@ -95,7 +93,6 @@ watch([chart,listInstead],updateClock)
 function receive(value:FloatingPayload){
   if(data.value?.windowId!==value.windowId || data.value?.config.generation!==value.config.generation || value.view.state==='unavailable'){
     pendingGroups.value.clear()
-    captureKind.value=undefined
   }
   const saved=new Set(value.config.collapsedListGroups)
   for(const [id,folded] of pendingGroups.value)if(saved.has(id)===folded)pendingGroups.value.delete(id)
@@ -106,11 +103,22 @@ function receive(value:FloatingPayload){
 function appearanceChanged(){darkSystem.value=system.matches}
 async function act(job:()=>Promise<void>){try{await job();error.value=''}catch(reason){error.value=reason instanceof Error?reason.message:'This action could not finish.'}}
 function select(id?:string){void act(()=>view.value?.page==='notes' && id ? port.openSticky(id) : port.openInPlanner(id))}
-function create(kind:'event'|'task'|'card'|'note'){chooseKind.value=false;captureKind.value=kind;error.value=notice.value=''}
-function closeWindow(){if(!captureKind.value||capture.value?.cancel())void act(()=>port.close())}
-function newItem(){if(kinds.value.length===1)create(kinds.value[0]!);else chooseKind.value=!chooseKind.value}
-watch([()=>config.value?.page,()=>config.value?.scopeId,()=>config.value?.calendarLayout],()=>{focus.value=false;listInstead.value=false;chooseKind.value=false})
+function newItem(){
+  const cfg=config.value, page=view.value?.page
+  if(!cfg||!page||!kinds.value.length)return
+  const wanted=preferredKind[page], kind=kinds.value.includes(wanted)?wanted:kinds.value[0]!
+  void act(()=>port.openCapture(kind,cfg.generation))
+}
+function chooseFolder(event:Event){
+  const value=JSON.parse((event.currentTarget as HTMLSelectElement).value)
+  if(config.value)void act(()=>port.setNoteFolder(value??undefined,config.value!.generation))
+}
+function closeWindow(){void act(()=>port.close())}
+watch([()=>config.value?.page,()=>config.value?.scopeId,()=>config.value?.calendarLayout],()=>{focus.value=false;listInstead.value=false})
+const captureNotice=ref('')
+let stopNotice:(()=>void)|undefined
 onMounted(async()=>{
+  stopNotice=port.onCaptureNotice?.(message=>captureNotice.value=message)
   stopClose=port.onCloseRequested?.(closeWindow)
   system.addEventListener('change',appearanceChanged)
   document.addEventListener('visibilitychange',updateClock)
@@ -119,10 +127,10 @@ onMounted(async()=>{
   stopFreshness=port.subscribeFreshness?.(update=>{if(data.value?.windowId===update.windowId)lastChecked.value=update.sourceVerifiedAt||''})
   try{const value=await port.read();if(!published)receive(value)}catch{error.value='The saved window could not open.'}
 })
-onBeforeUnmount(()=>{unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeout(timer);document.removeEventListener('visibilitychange',updateClock);system.removeEventListener('change',appearanceChanged)})
+onBeforeUnmount(()=>{stopNotice?.();unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeout(timer);document.removeEventListener('visibilitychange',updateClock);system.removeEventListener('change',appearanceChanged)})
 </script>
 <template>
-  <main class="float" :class="{night,glass:data?.glass&&config?.transparency,compact,'note-collection':view?.page==='notes'}" :style="theme" @keydown.esc="chooseKind=false">
+  <main class="float" :class="{night,glass:data?.glass&&config?.transparency,compact,'note-collection':view?.page==='notes'}" :style="theme">
     <header>
       <img :src="icon" alt="" width="25" height="25">
       <div class="identity" :title="lastChecked?'Last checked '+new Date(lastChecked).toLocaleString():undefined"><h1>{{view?.title||'NextGlance'}}</h1><p v-if="view?.contextLabel">{{view.contextLabel}}</p></div>
@@ -133,22 +141,25 @@ onBeforeUnmount(()=>{unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeou
         <button title="Close window" aria-label="Close window" @click="closeWindow"><X/></button>
       </nav>
     </header>
-    <FloatingCapture v-if="captureKind && config" ref="capture" :port="port" :kind="captureKind" :generation="config.generation" @close="captureKind=undefined" @saved="message=>{notice=message;captureKind=undefined}"/>
-    <p v-if="notice" class="notice" role="status">{{notice}} <button aria-label="Dismiss" @click="notice=''"><X/></button></p>
-    <div v-if="!captureKind && view && view.state!=='unavailable'" class="tools">
+    <div v-if="view && view.state!=='unavailable'" class="tools">
       <div class="new-action" v-if="kinds.length">
-        <button class="tool-button" :aria-expanded="kinds.length>1?chooseKind:undefined" @click="newItem"><Plus/>{{view.page==='notes'?'Quick note':'New item'}}</button>
-        <div v-if="chooseKind" class="kind-menu">
-          <button v-for="kind in kinds" :key="kind" @click="create(kind)">{{names[kind]}}</button>
-        </div>
+        <button class="tool-button" @click="newItem"><Plus/>{{view.page==='notes'?'Quick note':'New item'}}</button>
       </div>
       <div class="display-actions">
         <button v-if="chart" class="tool-button" :aria-pressed="listInstead" @click="listInstead=!listInstead"><component :is="listInstead?LayoutGrid:List"/>{{listInstead?'Show chart':'Show rows'}}</button>
         <button v-if="canFocus && !listInstead" class="tool-button" :aria-pressed="focus" @click="focus=!focus"><component :is="focus?Minimize2:Maximize2"/>{{focus?'Zoom out':'Zoom in'}}</button>
       </div>
     </div>
+    <label v-if="view?.page==='notes'&&!config?.noteId&&view.state!=='unavailable'" class="note-folder-picker">
+      <Folder aria-hidden="true"/><select aria-label="Notes folder" :value="JSON.stringify(config?.noteFolder??null)" @change="chooseFolder">
+        <option value="null">All notes</option><option :value="JSON.stringify('')">Notes root</option>
+        <option v-if="config?.noteFolder&&!view.noteFolders?.includes(config.noteFolder)" :value="JSON.stringify(config.noteFolder)">Unavailable folder</option>
+        <option v-for="name in view.noteFolders" :key="name" :value="JSON.stringify(name)">{{name}}</option>
+      </select>
+    </label>
+    <div v-if="captureNotice"  class="capture-notice" role="status">{{captureNotice}}<button title="Dismiss" aria-label="Dismiss" @click="captureNotice=''"><X/></button></div>
     <p v-if="error" class="notice problem" role="alert">{{error}}</p>
-    <div v-if="!captureKind && view" class="content" @click="chooseKind=false">
+    <div v-if="view" class="content">
       <p v-if="view.message" class="notice">{{view.message}}</p>
       <template v-if="view.state!=='unavailable' && !listInstead">
         <FloatingTimeline v-if="view.timelineAxis" :view="view" :today="clock.date" :minute="clock.minute" :focus="focus" :comfortable="!compact" :folded-parents="foldedParents" @toggle-parent="toggleParent" @select="select"/>
@@ -159,7 +170,7 @@ onBeforeUnmount(()=>{unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeou
           <h2 v-if="section.heading && view.page==='list'" class="list-group-heading"><button :aria-expanded="!foldedGroups.has(section.heading.id)"
             @click="act(()=>toggleGroup(section.heading!.id))"><component :is="foldedGroups.has(section.heading.id)?ChevronRight:ChevronDown"/><i v-if="section.heading.color"/>{{section.heading.title}}<small>{{section.heading.sectionCount}}</small></button></h2>
           <h2 v-else-if="section.heading"><i v-if="section.heading.color"/>{{section.heading.title}}<small>{{section.heading.sectionCount}}</small></h2>
-          <button v-for="row in section.items" :key="row.id" class="item" :data-preview-id="view.page==='notes' && !row.summary ? row.recordId : undefined" :class="{child:row.parentId,completed:row.completed}" :style="{'--item':row.color,'--status':row.statusColor}" :title="row.title" @click="select(row.recordId)">
+          <button v-for="row in section.items" :key="row.id" class="item" :data-preview-id="view.page==='notes' && (!row.summary||row.needsNotePreview) ? row.recordId : undefined" :class="{child:row.parentId,completed:row.completed}" :style="{'--item':row.color,'--status':row.statusColor}" :title="row.title" @click="select(row.recordId)">
             <span class="item-heading"><CornerDownRight v-if="row.parentId" class="indent"/><component :is="glyph(row)"/><strong>{{row.title}}</strong></span>
             <MarkdownContent v-if="view.page==='notes' && row.summary" class="excerpt" :body="row.summary" excerpt/>
             <span v-if="row.attachmentLabel" class="item-source">{{row.attachmentLabel}}</span>
@@ -177,6 +188,9 @@ onBeforeUnmount(()=>{unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeou
   </main>
 </template>
 <style scoped>
+.note-folder-picker{display:flex;align-items:center;gap:6px;padding:4px 12px;color:var(--muted)}
+.note-folder-picker select{min-width:0;max-width:100%;padding:5px 8px;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:5px}
+.note-folder-picker option{color:var(--text);background:var(--surface)}
 .float.note-collection {box-shadow:none}
 .note-collection.glass {background:color-mix(in srgb,var(--surface) var(--coverage),transparent)}
 @media(forced-colors:active),(prefers-reduced-transparency:reduce){.note-collection.glass{background:var(--surface)}}
@@ -186,9 +200,11 @@ onBeforeUnmount(()=>{unsubscribe?.();stopFreshness?.();stopClose?.();clearTimeou
 .notes-list .item {
   display:grid;grid-template-columns:15px minmax(0,1fr);column-gap:8px;row-gap:3px;
   position:relative;width:100%;min-width:0;margin:0;padding:11px 9px 11px 11px;
-  background:color-mix(in srgb,var(--item,var(--muted)) 9%,var(--surface));border:0;border-radius:2px;color:var(--text);
+  background:color-mix(in srgb,var(--item,var(--surface)) 12%,var(--surface));border:0;border-radius:2px;color:var(--text);
 }
-.notes-list .item::before {content:"";position:absolute;inset:5px auto 5px 0;width:2px;background:color-mix(in srgb,var(--item,var(--accent)) 52%,var(--muted))}
+.notes-list .item::before {content:"";position:absolute;inset:5px auto 5px 0;width:2px;background:color-mix(in srgb,var(--item,var(--muted)) 52%,var(--muted))}
+.note-collection.glass .notes-list .item {background:color-mix(in srgb,var(--item,var(--surface)) 12%,var(--panel))}
+@media(forced-colors:active),(prefers-reduced-transparency:reduce){.note-collection.glass .notes-list .item{background:var(--surface)}}
 .notes-list .item+.item {margin-top:3px}
 .compact .notes-list .item {padding-block:8px}
 .notes-list .item:hover,.notes-list .item:focus-visible {background:color-mix(in srgb,var(--accent) 12%,var(--surface))}

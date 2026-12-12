@@ -3,6 +3,8 @@ import assert from 'node:assert/strict'
 import path from 'node:path'
 import {chromium} from 'playwright'
 import {createServer} from 'vite'
+import {formattingNote} from './fixtures/note-formatting.mjs'
+import {markdownEquivalent} from '@nextspace/core/markdown.mjs'
 
 const root=path.resolve(import.meta.dirname,'..')
 const entry='virtual:markdown-composition-fixture'
@@ -46,6 +48,11 @@ try{
   const fallback=page.locator('.deferred-markdown-source textarea')
   await fallback.waitFor()
   assert.equal(await fallback.getAttribute('autocapitalize'),'off')
+  const raw='First line\r\nSecond line'
+  await page.evaluate(value=>window.fixtureSetDraft(value),raw)
+  await fallback.fill('First line\nChanged line')
+  assert.equal((await updates()).at(-1),'First line\r\nChanged line')
+  await page.evaluate(()=>{window.fixtureSetDraft('Starting text');window.fixtureUpdates.length=0})
   await endOf(fallback)
   await composing(' a');await composing(' ár')
   assert.deepEqual(await updates(),[],'fallback does not publish unfinished composition')
@@ -79,12 +86,28 @@ try{
   await page.getByRole('button',{name:'Text highlighter'}).click()
   await page.getByRole('button',{name:'Remove highlight'}).click()
   assert.equal(await formatted.locator('mark').count(),0)
-  const unsupported='---\ntitle: Brief\n---\n\nKeep original'
+  const beforeMixed=(await updates()).length
+  await page.evaluate(value=>window.fixtureSetDraft(value),formattingNote)
+  const styles=page.getByRole('combobox',{name:'Paragraph or heading',exact:true})
+  await styles.waitFor()
+  await formatted.getByRole('heading',{level:6,name:'Delivery'}).waitFor()
+  assert.equal(await formatted.locator('a').first().getAttribute('href'),'https://example.invalid/path')
+  assert.equal(await formatted.getByRole('link',{name:'mail'}).getAttribute('href'),'mailto:team@example.invalid')
+  assert.equal((await updates()).length,beforeMixed,'Opening mixed Markdown preserves the original text verbatim')
+  await formatted.getByRole('heading',{level:4,name:'Resources'}).click()
+  await styles.selectOption('5')
+  await formatted.getByRole('heading',{level:5,name:'Resources'}).waitFor()
+  assert.ok(markdownEquivalent((await updates()).at(-1),formattingNote.replace('#### Resources','##### Resources')))
+  await formatted.getByRole('heading',{level:5,name:'Resources'}).click()
+  await styles.selectOption('4')
+  await formatted.getByRole('heading',{level:4,name:'Resources'}).waitFor()
+  assert.equal((await updates()).at(-1),formattingNote,'Restoring the original document restores even its literal autolink spelling')
+  const unsupported='---\r\ntitle: Brief\r\n---\r\n\r\nKeep original'
   await page.evaluate(value=>window.fixtureSetDraft(value),unsupported)
   const markdown=page.getByRole('textbox',{name:'Description',exact:true})
-  await markdown.waitFor();assert.equal(await markdown.inputValue(),unsupported)
+  await markdown.waitFor();assert.equal(await markdown.inputValue(),unsupported.replaceAll('\r\n','\n'))
   const count=(await updates()).length
-  await endOf(markdown)
+  await markdown.focus();await markdown.press('Control+End')
   await composing(' c');await composing(' cs')
   assert.equal((await updates()).length,count,'literal fallback preserves unfinished composition')
   await commit(' recorded')
@@ -101,7 +124,7 @@ try{
     const content=page.locator('.markdown-editor-body')
     assert.ok(await content.evaluate(element=>{element.scrollTop=element.scrollHeight;return element.scrollTop}),'the document scrolls within the editing panel')
     assert.equal((await toolbar.boundingBox()).y,top,'formatting stays above scrolling content')
-    assert.equal(await toolbar.getByRole('button',{name:'Heading',exact:true}).isEnabled(),true)
+    assert.equal(await toolbar.getByRole('combobox',{name:'Paragraph or heading',exact:true}).isEnabled(),true)
     assert.equal(await toolbar.getByRole('button',{name:'Task list',exact:true}).isEnabled(),true)
   }
   await verifyPinnedFormatting()

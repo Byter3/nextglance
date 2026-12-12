@@ -1,12 +1,12 @@
-import type {CapturePort} from './floating-capture'
+import type {CaptureLauncher} from './floating-capture'
 import type {RecordTag,WorkspaceRecord} from '@nextspace/contracts'
 import type {FloatingPayload} from './floating-types'
 
 export interface ItemData {
   record: (Pick<WorkspaceRecord,'kind'|'title'|'id'|'start'|'end'|'due'|'allDay'|'body'|'completed'|'location'> & {
-    sourceTitle?:string; color:string; descriptionEditable:boolean; status?:string; tags:RecordTag[]
+    sourceTitle?:string; color?:string; descriptionEditable:boolean; status?:string; tags:RecordTag[]
     editable:boolean; category?:string; etag?:string
-    subtasks:{id:string;title:string;completed:boolean;color:string;sourceTitle?:string;due?:string;status?:string}[]
+    subtasks:(WorkspaceRecord & {color:string;sourceColor:string;displayStatus:string})[]
     dependencies?:{id:string;title:string;completed:boolean;incoming:boolean}[]
     pending?:{key:string;title:string;review?:boolean}[]
     checklist?:{label:string;checked:boolean;offset:number}[]
@@ -15,7 +15,7 @@ export interface ItemData {
   pinned:boolean
   glass:boolean
 }
-export interface ItemPort extends CapturePort {
+export interface ItemPort extends CaptureLauncher {
   saveDescription(input:{id:string;description:string;baseDescription:string;etag?:string}):Promise<void>
   readNote(id:string):Promise<StickyNote>
   readNoteTags(id:string):Promise<RecordTag[]>

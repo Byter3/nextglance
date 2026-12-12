@@ -1,7 +1,8 @@
+import {validNoteFolder} from './notes-view.mjs'
 import {normalizeWidgetConfig} from './widgets.mjs'
 
 export const floatingWindowPages = Object.freeze(['overview', 'calendar', 'timeline', 'board', 'list', 'notes'])
-const optionKeys = ['noteId','sourceMode','collectionIds','kinds','statusIds','projectIds','tagNames','assignment','includeUnassigned','showCompleted',
+const optionKeys = ['noteId','noteFolder','sourceMode','collectionIds','kinds','statusIds','projectIds','tagNames','assignment','includeUnassigned','showCompleted',
   'query','dateRange','hideUnscheduled','groupLinkedTasks','groupBy','sort','boardMode','calendarLayout','transparency','density','theme','creationDefaults']
 
 /** Project with the host's actual account and revision. Saved definitions never supply either identity. */
@@ -30,6 +31,7 @@ export function normalizeFloatingWindowDraft(input) {
     if (Object.hasOwn(options,key) && (!Array.isArray(options[key]) || options[key].length > 5000 ||
       options[key].some(value => typeof value !== 'string' || !value.trim() || value.length > 512 || value.includes('\0')))) return null
   }
+  if(options.noteFolder!==undefined && (input.page!=='notes' || options.noteId!==undefined || !validNoteFolder(options.noteFolder)))return null
   if (options.noteId !== undefined && (input.page !== 'notes' || typeof options.noteId !== 'string' ||
       !options.noteId.trim() || options.noteId.length > 512 || /[\u0000-\u001f\u007f]/.test(options.noteId) ||
       ['__proto__','constructor','prototype'].includes(options.noteId))) return null

@@ -2,6 +2,10 @@
 
 ## Current authorization — WEB-01 (2026-11-14)
 
+RELEASE-64 packages the installed session client at **0.6.64** with recurring appointment edits, Deck discussion retry, assigned-user avatars and connection reporting. Retain the previous local archives. Record fixture results separately from installation on Nextcloud Server 34 and 35.
+
+RELEASE-62 packages the shared Markdown, Notes appearance and preview corrections at **0.6.62**. Keep the installation workflow and online source permissions intact.
+
 RELEASE-61 targets **0.6.61/build63**. Use the shared Notes and dependency flows through the hosted online session. Record browser fixture results separately from live server acceptance. The owner requested a source push and maintainer handoff.
 
 RELEASE-60 packages page and Board performance improvements for the session client at **0.6.60**. The GitHub handoff covers source and documentation. The versioned 0.6.60 and 0.6.59 server archives are local. For the package hash and verification status see [the release record](../docs/RELEASES.md).

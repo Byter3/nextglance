@@ -2,10 +2,12 @@ const { contextBridge,ipcRenderer } = require('electron')
 
 // Each request is bound by the main process to the owning window and account.
 contextBridge.exposeInMainWorld('floatingView',Object.freeze({
-  captureOptions:generation=>ipcRenderer.invoke('nextspace:float:captureOptions',{generation}),
-  captureSave:(generation,draft)=>ipcRenderer.invoke('nextspace:float:captureSave',{generation,draft}),
-  captureRetryTags:(generation,id)=>ipcRenderer.invoke('nextspace:float:captureRetryTags',{generation,id}),
-  captureTags:generation=>ipcRenderer.invoke('nextspace:float:captureTags',{generation}),
+  onCaptureNotice:listener=>{
+    const notice=(_event,message)=>listener(message)
+    ipcRenderer.on('nextspace:captureNotice',notice)
+    return ()=>ipcRenderer.removeListener('nextspace:captureNotice',notice)
+  },
+  openCapture:(kind,generation)=>ipcRenderer.invoke('nextspace:float:openCapture',{kind,generation}),
   external:(url,generation)=>ipcRenderer.invoke('nextspace:float:external',{url,generation}),
   read:()=>ipcRenderer.invoke('nextspace:float:read'),
   setPinned:value=>ipcRenderer.invoke('nextspace:float:pin',value),
@@ -25,6 +27,7 @@ contextBridge.exposeInMainWorld('floatingView',Object.freeze({
   },
   openDate:date=>ipcRenderer.invoke('nextspace:float:date',date),
   configure:()=>ipcRenderer.invoke('nextspace:float:configure'),
+  setNoteFolder:(folder,generation)=>ipcRenderer.invoke('nextspace:float:setNoteFolder',{folder,generation}),
   setListGroupCollapsed:(heading,collapsed,generation)=>ipcRenderer.invoke('nextspace:float:foldGroup',{heading,collapsed,generation}),
   subscribe:listener=>{
     const update=(_event,data)=>listener(data)

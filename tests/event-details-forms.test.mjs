@@ -46,6 +46,13 @@ test('actual calendar forms share defaults, validate edits and preserve frozen l
     const series={...current,eventSeries:{repeat:'weekly',start:'2026-11-08T10:00:00Z',end:'2026-11-08T11:00:00Z',allDay:false}}
     const seriesEditor=await mount('EventDetailsEditor',{record:series,records:[],collections,workspace:state.workspace,busy:false},'onSave')
     assert.equal(seriesEditor.s.draft.start.slice(0,10),'2026-11-08');seriesEditor.s.draft.busy=false;seriesEditor.s.submit();assert.deepEqual(seriesEditor.emitted[0],{id:'event',etag:'"v2"',busy:false})
+    const moved={...series,title:'One special session',eventSeries:{...series.eventSeries,occurrenceId:'2026-11-15T10:00:00Z',masterDetails:{title:'Weekly review',location:'Main studio'}}}
+    const movedEditor=await mount('EventDetailsEditor',{...editProps,record:moved},'onSave')
+    assert.equal(movedEditor.s.scope,'occurrence');assert.equal(movedEditor.s.draft.start.slice(0,10),'2026-11-15')
+    movedEditor.s.scope='series';await nextTick()
+    assert.equal(movedEditor.s.draft.start.slice(0,10),'2026-11-08');assert.equal(movedEditor.s.draft.title,'Weekly review')
+    movedEditor.s.draft.location='Room B';movedEditor.s.submit()
+    assert.deepEqual(movedEditor.emitted[0],{id:'event',etag:'"v2"',location:'Room B',recurrenceScope:'series'})
     const task=await mount('CreateItemForm',{collections:[{id:'tasks',source:'tasks',title:'Tasks'}],initialType:'task',availableTypes:['task','note'],destinations:{task:'tasks'}},'onSubmit')
     task.s.title='Prepare review';task.s.content='## Checklist\n- [ ] First\n- [x] Second';task.s.tags.task=['Review'];task.s.submit();assert.equal(task.emitted[0].content,task.s.content);assert.deepEqual(task.emitted[0].tags,['Review']);task.s.type='note';await nextTick();task.s.submit();assert.equal(Object.hasOwn(task.emitted[1],'tags'),false);task.s.type='task';await nextTick();assert.equal(task.s.content,'## Checklist\n- [ ] First\n- [x] Second');assert.deepEqual([...task.s.tags.task],['Review'])
     const card={...record,identity:{key:'deck:fixture'},body:'- [ ] Board draft\n- [x] Confirm files'}

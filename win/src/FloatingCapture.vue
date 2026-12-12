@@ -7,7 +7,7 @@ import type {CaptureOptions,CapturePort} from './floating-capture'
 
 const props=defineProps<{port:CapturePort;generation:number;kind?:CreateItemKind}>()
 const emit=defineEmits<{close:[];saved:[message:string]}>()
-const retryTagId=ref('')
+const retryTagId=ref(''), savedWarning=ref('')
 const options=shallowRef<CaptureOptions>(),error=ref(''),busy=ref(false),dirty=ref(false)
 const source={event:'calendar',task:'tasks',card:'deck',note:'notes'} as const
 function ready(kind:CreateItemKind,id:string,stack:string,needsServer:boolean) {
@@ -29,7 +29,8 @@ async function submit(draft:CreateItemRequest){
     const result=await props.port.captureSave(props.generation,draft)
     dirty.value=false
     if(result.retryTags && result.createdRecordId){retryTagId.value=result.createdRecordId;error.value=result.warning||'The note was created. Its tags still need to be saved.';return}
-    emit('saved',result.warning||(result.queued?'Saved locally. Syncing to Nextcloud.':'Created in Nextcloud.'))
+    if(result.warning){savedWarning.value=result.warning;return}
+    emit('saved',(result.queued?'Saved locally. Syncing to Nextcloud.':'Created in Nextcloud.'))
   }catch(reason){error.value=reason instanceof Error?reason.message:'The item could not be saved.'}
   finally{busy.value=false}
 }
@@ -52,9 +53,10 @@ defineExpose({cancel})
 </script>
 <template>
   <div class="floating-compose" role="dialog" aria-modal="true" aria-label="Create an item" @keydown.esc.stop="cancel">
-    <div v-if="retryTagId"><p role="status">{{error}}</p><button :disabled="busy" @click="retryTags">Retry tags</button> <button :disabled="busy" @click="cancel">Done</button></div>
+    <div v-if="savedWarning"><p role="status">{{savedWarning}}</p><button @click="cancel">Done</button></div>
+    <div v-else-if="retryTagId"><p role="status">{{error}}</p><button :disabled="busy" @click="retryTags">Retry tags</button> <button :disabled="busy" @click="cancel">Done</button></div>
     <CreateItemForm v-else-if="options?.availableTypes.length" :initial-type="kind" :collections="options.collections"
-      :available-types="options.availableTypes" :destinations="options.destinations" :initial-stack-id="options.initialStackId"
+      :available-types="options.availableTypes" :destinations="options.destinations" :initial-stack-id="options.initialStackId" :initial-folder="options.freeFolder?options.initialFolder:undefined"
       :context-label="options.contextLabel" :restrict-folder="!options.freeFolder" :dependency-records="options.records"
       :dependency-relations="options.relations" :tag-records="options.records" :deck-dependencies="options.deckDependencies"
       :list-note-tags="()=>port.captureTags(generation)" :can-submit="ready" :busy="busy" :error="error"

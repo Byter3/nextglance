@@ -6,8 +6,23 @@ export function noteFolder(record) {
   return record.collectionTitle === 'Uncategorized (default)' ? '' : record.collectionTitle || ''
 }
 
+export function validNoteFolder(path) {
+  return typeof path==='string' && path.length<=200 && !/[\\\u0000-\u001f\u007f]/.test(path) &&
+    (path==='' || path.split('/').every(part=>part.trim() && part!=='.' && part!=='..'))
+}
+
+export function collectionNoteFolder(collection) {
+  return typeof collection.remote?.category==='string' ? collection.remote.category :
+    collection.title==='Uncategorized (default)' ? '' : collection.title
+}
+
 export function noteExcerpt(record) {
-  return (record.body ?? record.noteExcerpt ?? '').slice(0, 512).replace(/\s+/gu, ' ').trim().slice(0, 240)
+  return (record.body ?? record.noteExcerpt ?? '').slice(0, 512).replace(/[\uD800-\uDBFF]$/, '')
+}
+
+export function needsNotePreview(record) {
+  return typeof record.body !== 'string' && record.noteExcerpt !== '' &&
+    (typeof record.noteExcerpt !== 'string' || record.noteExcerptFormat !== 'markdown')
 }
 
 export function noteFolderPaths(paths) {

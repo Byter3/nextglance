@@ -2,8 +2,10 @@ import { utf8, utf8Text, byteLength, bytesEqual, concatBytes, base64, jsonEqual,
 import { XMLParser, XMLValidator } from 'fast-xml-parser';
 import ICAL from 'ical.js';
 import { normalizeColor } from '@nextspace/core/record-presentation.mjs';
+import { networkFailureMessage } from '@nextspace/core/connection-failure.mjs';
 import { taskStatusProgress } from '@nextspace/core/status-mapping.mjs';
 import { taskCreationOptions } from '@nextspace/core/card-tasks.mjs';
+import { validDeckActorId, validDeckCommentMessage } from '@nextspace/core/card-comments.mjs';
 import { deckDateRangeMatches, deckDescriptionMatches } from '@nextspace/core/record-edits.mjs';
 import { normalizeCalDavTags } from '@nextspace/core/caldav-tags.mjs';
 import { DAV_SCAN_LIMITS, davDownloadReservation, roundRobinDavJobs, DavResourceCache } from './dav-scan-policy.mjs';
@@ -15,6 +17,7 @@ import {DAV_PROJECTION_VERSION, davProjectionWindow, checkedDavToken, checkedDav
 import {calendarContentEquivalent, calendarDeletePreflight} from './calendar-representation.mjs';
 import {normalizeEventDetails} from '@nextspace/core/event-details.mjs';
 import {eventAlarmDetails, replaceEventReminders} from './event-alarms.mjs';
+import {editableEventSeries,exceptionForEdit,occurrenceForEdit,seriesMasterDetails,sameSeriesContent} from './event-recurrence.mjs';
 import {eventMailbox, normalizeEventAttendees, normalizeEventParticipation} from '@nextspace/core/event-scheduling.mjs';
 import {eventSchedulingDetails, eventStructureReason, applyEventAuthority, replaceEventAttendees, simpleEventRepeat} from './event-scheduling.mjs';
 import {mergeDavDelta,davMemberHref,davSyncCollectionBody,davMultigetBody} from './dav-delta-policy.mjs';
@@ -336,7 +339,8 @@ async function request(fetcher, serverUrl, target, options = {}) {
     checkActive();
     if (error?.code === 'FILES_TRANSPORT') throw fail('The Nextcloud Files connection was interrupted. Retry shortly or use a direct connection in Settings.', 'FILES_TRANSPORT');
     if (error?.code && ['NEXTCLOUD', 'VALIDATION', 'SECURITY', 'REDIRECT', 'LIMIT', 'CANCELLED', 'TIMEOUT'].includes(error.code)) throw error;
-    throw fail(controller.signal.aborted ? 'The Nextcloud request timed out. Please try again.' : 'Could not reach Nextcloud. Check the server address, network, and certificate.', controller.signal.aborted ? 'TIMEOUT' : 'NETWORK');
+    if (controller.signal.aborted) throw fail('The Nextcloud request timed out. Please try again.', 'TIMEOUT');
+    throw fail(networkFailureMessage(error), 'NETWORK');
   } finally { clearTimeout(timeout); }
 }
 
@@ -515,7 +519,15 @@ function deckCommentText(row, cardId) {
     throw fail('Deck returned an invalid card comment.', 'FORMAT');
   }
   const author = [row.actorDisplayName, row.actorId].find(value => typeof value === 'string' && value.trim());
-  return {id: String(row.id), author: author || 'Unknown author', message: row.message, createdAt: row.creationDateTime};
+  return {id: String(row.id), author: author || 'Unknown author', message: row.message, createdAt: row.creationDateTime,
+    ...(row.actorType === 'users' && validDeckActorId(row.actorId) ? {actorId:row.actorId} : {})};
+}
+
+function commentCardId(record) {
+  if (record?.kind !== 'card' || record.source !== 'deck' || !nativeNumber(record.remote?.nativeId)) {
+    throw fail('Choose a saved Deck card.', 'VALIDATION');
+  }
+  return String(record.remote.nativeId);
 }
 
 function deckLabels(labels) {
@@ -748,6 +760,25 @@ export class NextcloudClient {
     }
     if (!checked) return false;
     const rows = new Map(records.filter(record => record?.identity?.key).map(record => [record.identity.key, record]));
+    // v5 already certifies these exact membership keys, bytes and ETags. Only
+    // the capability descriptor on existing recurring rows needs refreshing.
+    if(checkpoint.projectionVersion===5){
+      const byId=new Map(collections.map(collection=>[collection.id,collection]));
+      for(const entry of checked.collections)for(const resource of entry.resources){
+        const first=rows.get(resource.eventKeys[0]);
+        if(!first?.remote?.recurrenceId)continue;
+        try{
+          const series=editableEventSeries(parseCalendar(first.remote.raw)),collection=byId.get(first.collectionId);
+          if(!series||!collection)continue;
+          const masterDetails=series.overrides.size?seriesMasterDetails(series.master):undefined;
+          for(const key of resource.eventKeys){
+            const row=rows.get(key),occurrenceId=row.remote.recurrenceId;
+            if(!occurrenceId||row.remote.uid!==series.master.uid)continue;
+            rows.set(key,applyEventAuthority({...row,eventSeries:{...series.descriptor,occurrenceId,...(series.overrides.has(occurrenceId)?{masterDetails}:{})}},collection));
+          }
+        }catch{/* Old or unsupported native shapes keep their previous read-only projection. */}
+      }
+    }
     for (const entry of checked.collections) this.#davSnapshots.set(entry.href, davSnapshot(entry, new Map(entry.resources.flatMap(resource => [...resource.taskKeys, ...resource.eventKeys]).map(key => [key, rows.get(key)]))));
     return true;
   }
@@ -2107,6 +2138,8 @@ export class NextcloudClient {
       (event.isRecurrenceException() ? exceptions : masters).push(event);
     }
     const records = new Map(), eventDetails = new WeakMap();
+    const recurring = masters.some(master=>master.isRecurring()) ? editableEventSeries(calendar) : undefined;
+    const masterDetails = recurring?.overrides.size ? seriesMasterDetails(recurring.master) : undefined;
     const put = (event, start, end, occurrenceId) => {
       if (!start || event.component.getFirstPropertyValue('status') === 'CANCELLED') return;
       const first = start.toJSDate().getTime(), last = end?.toJSDate().getTime();
@@ -2114,11 +2147,10 @@ export class NextcloudClient {
       const id = this.id('calendar', `${href}:${event.uid}${occurrenceId ? `:${occurrenceId}` : ''}`);
       const identity = this.identity('calendar', JSON.stringify([collection.id, event.uid, occurrenceId || '']), href, [id, this.id('calendar', JSON.stringify(['uid', event.uid, occurrenceId || '']))]);
       if (!eventDetails.has(event.component)) {
-        const repeat = simpleEventRepeat(calendar, event.component);
-        const series = repeat && event.startDate && event.endDate ? {eventSeries: {repeat, start: dateValue(event.startDate), end: dateValue(event.endDate), allDay: Boolean(event.startDate.isDate)}} : {};
-        eventDetails.set(event.component, {location: String(event.component.getFirstPropertyValue('location') || ''), ...eventAlarmDetails(event.component),...eventSchedulingDetails(calendar,event.component,collection.remote?.scheduling,occurrenceId),...series});
+        eventDetails.set(event.component, {location: String(event.component.getFirstPropertyValue('location') || ''), ...eventAlarmDetails(event.component),...eventSchedulingDetails(calendar,event.component,collection.remote?.scheduling,occurrenceId)});
       }
       const {structuralReason,invalid,...details}=eventDetails.get(event.component);
+      if (recurring && occurrenceId) details.eventSeries = {...recurring.descriptor,occurrenceId,...(event.component !== recurring.master.component ? {masterDetails} : {})};
       records.set(id, applyEventAuthority({ ...common, id, source: 'calendar', kind: 'event', title: event.summary || 'Untitled event', body: event.description || '', ...details, url: this.url('index.php/apps/calendar/'), start: dateValue(start), end: dateValue(end), allDay: Boolean(start.isDate), busy: String(event.component.getFirstPropertyValue('transp') || '').toUpperCase() !== 'TRANSPARENT', readonly: Boolean(collection.readonly) || !etag || Boolean(occurrenceId) || isComplexEvent(calendar, event.component), tags: tagsOf(event.component), color: normalizeColor(event.component.getFirstPropertyValue('color')), identity, remote: { href, raw, uid: event.uid, eventStructure:structuralReason,invalidScheduling:invalid,...(occurrenceId ? { recurrenceId: occurrenceId } : {}) } },collection));
     };
     for (const master of masters) {
@@ -2384,15 +2416,11 @@ export class NextcloudClient {
   attachmentUrl(record) { return `${this.deckCardUrl(record, '1.1')}/attachments`; }
 
   async readDeckComments(record, {offset = 0, checkActive} = {}) {
-    const nativeId = record?.remote?.nativeId;
-    if (record?.kind !== 'card' || record.source !== 'deck' || !nativeNumber(nativeId)) {
-      throw fail('Select a saved Deck card to read its comments.', 'VALIDATION');
-    }
+    const cardId = commentCardId(record);
     const limit = 20;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > Number.MAX_SAFE_INTEGER - limit) {
       throw fail('Invalid comment page.', 'VALIDATION');
     }
-    const cardId = String(nativeId);
     const url = this.url(`ocs/v2.php/apps/deck/api/v1.0/cards/${cardId}/comments?format=json&limit=${limit}&offset=${offset}`);
     const rows = ocsData(await this.request(url, {method: 'GET', cache: 'no-store', headers: {'Cache-Control':'no-store'}, maxBytes: 1024 * 1024, checkActive}));
     if (!Array.isArray(rows) || rows.length > limit) throw fail('Deck returned an unexpected comment list.', 'FORMAT');
@@ -2405,6 +2433,24 @@ export class NextcloudClient {
   }
 
   attachmentMemberUrl(record, type, id) { return `${this.attachmentUrl(record)}/${encode(type)}/${encode(id)}`; }
+
+  async createDeckComment(record, {message,checkActive} = {}) {
+    const cardId = commentCardId(record);
+    if (!validDeckCommentMessage(message)) throw fail('Enter a comment of up to 1,000 characters.', 'VALIDATION');
+    const url = this.url(`ocs/v2.php/apps/deck/api/v1.0/cards/${cardId}/comments?format=json`);
+    const row = ocsData(await this.request(url,{method:'POST',headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({message}),maxBytes:128*1024,checkActive}));
+    return deckCommentText(row,cardId);
+  }
+
+  async readDeckCommentAvatar(record, {actorId,checkActive} = {}) {
+    commentCardId(record);
+    if (!validDeckActorId(actorId)) throw fail('Invalid comment author.', 'VALIDATION');
+    const response = assertStatus(await this.request(this.url(`index.php/avatar/${encode(actorId)}/64`),{
+      method:'GET',binary:true,cache:'no-store',headers:{Accept:'image/png,image/jpeg,image/webp,image/gif'},
+      maxBytes:128*1024,checkActive}));
+    return {dataUrl:rasterDataUrl(response)};
+  }
 
   normalizeDeckAttachments(raw, record) {
     if (!Array.isArray(raw)) throw fail('Deck returned an unexpected attachment list.', 'FORMAT');
@@ -3310,11 +3356,19 @@ export class NextcloudClient {
     return {...collection,readonly:false,...calendarSchedulingFields(found,'calendar')};
   }
 
-  async eventWriteContext(record,collection,etag,needsScheduling=false,editSeries=false) {
+  async eventWriteContext(record,collection,etag,needsScheduling=false,recurrenceScope) {
     if(record?.source!=='calendar'||record.kind!=='event'||!record.remote?.raw||!record.remote?.href||!record.remote.uid)throw fail('Refresh this calendar event before editing.','VALIDATION');
     if(!strongEtag(record.etag)||etag!==undefined&&etag!==record.etag)throw fail('Refresh this event before editing; its version changed or is unavailable.','CONFLICT');
-    const calendar=parseCalendar(record.remote.raw),event=calendar.getFirstSubcomponent('vevent');
-    const series = editSeries && record.eventSeries && simpleEventRepeat(calendar,event) === record.eventSeries.repeat;
+    const calendar=parseCalendar(record.remote.raw);
+    const series = recurrenceScope && record.eventSeries && editableEventSeries(calendar);
+    let event=series?.master?.component || calendar.getFirstSubcomponent('vevent');
+    let slot;
+    if(recurrenceScope){
+      if(!series || series.descriptor.repeat!==record.eventSeries.repeat || !record.remote.recurrenceId ||
+        record.eventSeries.occurrenceId && record.eventSeries.occurrenceId!==record.remote.recurrenceId ||
+        !(slot=occurrenceForEdit(series,record.remote.recurrenceId)))throw fail('The original occurrence could not be verified. Refresh Calendar before editing.','VALIDATION');
+      if(series.overrides.get(record.remote.recurrenceId)?.getFirstPropertyValue('status')==='CANCELLED')throw fail('This occurrence was cancelled. Refresh Calendar before editing.','CONFLICT');
+    }
     if(!event||!series&&eventStructureReason(calendar,event,record.remote.recurrenceId))throw fail('This calendar resource must be edited in Nextcloud.','VALIDATION');
     if(event.getFirstPropertyValue('uid')!==record.remote.uid)throw fail('The event identity changed. Refresh before editing.','CONFLICT');
     const invited=event.hasProperty('organizer')||event.hasProperty('attendee');
@@ -3333,22 +3387,22 @@ export class NextcloudClient {
     }
     const evidence=eventSchedulingDetails(calendar,event,collection.remote?.scheduling);
     const projected=applyEventAuthority({...record,eventScheduling:evidence.eventScheduling,remote:{...record.remote,eventStructure:evidence.structuralReason,invalidScheduling:evidence.invalid}},collection);
+    if(recurrenceScope==='occurrence')event=exceptionForEdit(calendar,series,slot);
     return {calendar,event,collection,access:projected.eventAccess,scheduling:projected.eventScheduling,invited};
   }
 
-  async eventWriteReadback(record,response,verifiedCollection) {
+  async eventWriteReadback(record,response,verifiedCollection,expectedCalendar) {
     try{
-      const revision=strongEtag(response.headers.get('ETag'));
-      const readback=assertStatus(await this.request(record.remote.href,{headers:{Accept:'text/calendar','Cache-Control':'no-cache',...(revision?{'If-Match':revision}:{})},maxBytes:2*1024*1024}));
+      const revision=strongEtag(response.headers.get('ETag')) || (record.eventSeries && await this.#calendarResourceEtag(record.remote.href,verifiedCollection.remote.href));
+      const readback=assertStatus(await this.request(record.remote.href,{headers:{...calendarReadHeaders,...(revision?{'If-Match':revision}:{})},maxBytes:2*1024*1024}));
       if(revision&&readback.headers.get('ETag')&&readback.headers.get('ETag')!==revision)throw new Error('Changed after saving');
-      const latest=parseCalendar(readback.body),event=latest.getFirstSubcomponent('vevent');
+      const latest=parseCalendar(readback.body),actualSeries=record.eventSeries && editableEventSeries(latest),event=actualSeries?.master.component || latest.getFirstSubcomponent('vevent');
       if(!event||event.getFirstPropertyValue('uid')!==record.remote.uid)throw new Error('Unexpected saved resource');
+      const savedEtag=readback.headers.get('ETag') || (record.eventSeries ? revision : undefined);
       if (record.eventSeries) {
-        const master = new ICAL.Event(event);
-        const series = record.eventSeries;
-        if (!strongEtag(readback.headers.get('ETag')) || simpleEventRepeat(latest,event)!==series.repeat || dateValue(master.startDate)!==series.start || dateValue(master.endDate)!==series.end) throw new Error('The saved series pattern changed');
+        if (!strongEtag(savedEtag) || !actualSeries || !sameSeriesContent(expectedCalendar,latest)) throw new Error('The saved series contents changed');
       } else if(eventStructureReason(latest,event))throw new Error('Unexpected saved resource');
-      return {etag:readback.headers.get('ETag')||undefined,raw:readback.body,...(verifiedCollection?{verifiedCollection}:{})};
+      return {etag:savedEtag||undefined,raw:readback.body,...(verifiedCollection?{verifiedCollection}:{})};
     }catch{throw fail('Event was saved but could not be verified. Refresh before retrying.','UNAVAILABLE');}
   }
 
@@ -3437,12 +3491,13 @@ export class NextcloudClient {
   }
 
   #savedCalendarEvent(raw, href, etag, collection, uid, previous) {
-    const calendar = parseCalendar(raw), event = calendar.getFirstSubcomponent('vevent');
-    const repeat = simpleEventRepeat(calendar,event);
+    const calendar = parseCalendar(raw), series = editableEventSeries(calendar), event = series?.master.component || calendar.getFirstSubcomponent('vevent');
+    const repeat = series?.descriptor.repeat;
     if (!event || event.getFirstPropertyValue('uid') !== uid || eventStructureReason(calendar,event) && !repeat || previous?.eventSeries && !repeat) throw fail('The saved calendar event could not be verified. Refresh Calendar before editing again.', 'UNAVAILABLE');
     const start = new ICAL.Event(event).startDate;
-    const from = repeat && previous?.remote?.recurrenceId
-      ? previous.allDay ? ICAL.Time.fromString(previous.start).toJSDate().getTime() : Date.parse(previous.start)
+    const slotKey=previous?.remote?.recurrenceId;
+    const from = repeat && slotKey
+      ? series.overrides.get(slotKey)?.getFirstPropertyValue('dtstart')?.toJSDate().getTime() ?? occurrenceForEdit(series,slotKey)?.toJSDate().getTime()
       : start?.toJSDate().getTime();
     if (!Number.isFinite(from)) throw fail('The saved calendar event has no valid start.', 'FORMAT');
     const items = this.calendarRecords(raw, href, etag, collection, new Date(from), new Date(from + 1));
@@ -3459,15 +3514,28 @@ export class NextcloudClient {
     const dates = input.start !== undefined || input.end !== undefined;
     if (!dates && input.allDay !== undefined || dates && (input.start === undefined || input.end === undefined) || !dates && !Object.keys(details).length&&attendees===undefined) throw fail('Choose event details, or both a start and end date.', 'VALIDATION');
     const interval = dates ? calendarInterval(input.start, input.end, input.allDay ?? Boolean(record.allDay)) : null;
-    if (details.repeat !== undefined || record.eventSeries && (dates || attendees !== undefined || !strongEtag(input.etag))) throw fail('Edit recurrence patterns and invitations in Nextcloud.','VALIDATION');
-    const {calendar,event,access,scheduling,invited,collection:verifiedCollection}=await this.eventWriteContext(record,collection,input.etag,Boolean(attendees?.length),true);
+    const recurrenceScope=input.recurrenceScope ?? (record.eventSeries ? 'series' : undefined);
+    if(record.eventSeries && input.recurrenceScope===undefined){
+      const previous=parseCalendar(record.remote.raw);
+      if(!simpleEventRepeat(previous,previous.getFirstSubcomponent('vevent')))throw fail('Choose this occurrence or the entire series before saving.','VALIDATION');
+    }
+    if (details.repeat !== undefined || recurrenceScope && (!record.eventSeries || !['occurrence','series'].includes(recurrenceScope) ||
+       dates && recurrenceScope==='series' || attendees !== undefined || !strongEtag(input.etag)) ||
+       input.recurrenceScope!==undefined && !['occurrence','series'].includes(input.recurrenceScope)) throw fail('Choose an editable occurrence or series. Change the recurrence pattern and invitations in Nextcloud.','VALIDATION');
+    const {calendar,event,access,scheduling,invited,collection:verifiedCollection}=await this.eventWriteContext(record,collection,input.etag,Boolean(attendees?.length),recurrenceScope);
     if(!access.editDetails&&!access.editReminders&&!access.editAttendees)throw fail('This event cannot be edited for your current calendar identity. Open it in Nextcloud.','PERMISSION');
     if((dates||['title','description','location','busy'].some(key=>details[key]!==undefined))&&!access.editDetails||details.reminders!==undefined&&!access.editReminders||attendees!==undefined&&(attendees.length||event.hasProperty('attendee'))&&!access.editAttendees)throw fail('These event changes are not allowed for your calendar role. Open the event in Nextcloud.','PERMISSION');
     if(attendees!==undefined)try{replaceEventAttendees(event,attendees,verifiedCollection.remote?.scheduling);}catch(error){throw fail(error.message,'VALIDATION');}
     if (dates) {
       const [first, last] = interval;
-      replaceCalendarTime(event, 'dtstart', first);
-      replaceCalendarTime(event, 'dtend', last);
+      if(recurrenceScope==='occurrence'){
+        const zone=event.getFirstPropertyValue('dtstart');
+        writeCalendarBound(event,'dtstart',first,zone);
+        writeCalendarBound(event,'dtend',last,zone);
+      }else{
+        replaceCalendarTime(event, 'dtstart', first);
+        replaceCalendarTime(event, 'dtend', last);
+      }
       event.removeAllProperties('duration');
     }
     for (const [key, property] of [['title', 'summary'], ['description', 'description'], ['location', 'location']]) if (details[key] !== undefined) {
@@ -3480,7 +3548,7 @@ export class NextcloudClient {
       const stamp=ICAL.Time.fromJSDate(this.#now(),true);event.updatePropertyWithValue('last-modified',stamp);event.updatePropertyWithValue('dtstamp',stamp);
     }else touchCalendarItem(event, this.#now());
     const response = assertStatus(await this.request(record.remote.href, { method: 'PUT', headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-Match': record.etag }, body: calendar.toString() }));
-    if (Object.keys(details).length||attendees!==undefined||invited) return this.eventWriteReadback(record,response,verifiedCollection);
+    if (Object.keys(details).length||attendees!==undefined||invited||recurrenceScope) return this.eventWriteReadback(record,response,verifiedCollection,calendar);
     return { etag: response.headers.get('ETag'), raw: calendar.toString() };
   }
 

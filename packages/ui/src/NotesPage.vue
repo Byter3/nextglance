@@ -53,7 +53,7 @@ watch([tagId,()=>props.online,()=>props.tagRevision],async([id,online],_,cleanup
     <div v-else class="note-grid">
       <button v-for="record in notes.slice(0,limit)" :key="record.id" class="note-tile" :style="{'--note-color':noteColor(record,workspace)}" :aria-pressed="record.id===selected" @click="emit('open',record)">
         <strong>{{record.title}} <Star v-if="record.favorite" :size="13" aria-label="Favorite"/></strong>
-        <MarkdownContent v-if="record.body||record.noteExcerpt" class="excerpt" excerpt :body="record.body||record.noteExcerpt||''"/>
+        <MarkdownContent v-if="record.body??record.noteExcerpt" class="excerpt" excerpt :body="record.body??record.noteExcerpt??''"/>
         <small><Folder :size="12"/>{{noteFolder(record)||'Notes root'}}</small>
         <span v-if="attachments.has(record.id)" class="note-attachments"><span v-for="item in attachments.get(record.id)" :key="item.id" :title="item.title"><component :is="item.kind==='card'?Columns3:item.kind==='event'?CalendarDays:CheckSquare" :size="13"/><span class="sr-only">Attached {{item.kind}} · </span>{{item.title}}</span></span>
       </button>
@@ -63,7 +63,7 @@ watch([tagId,()=>props.online,()=>props.tagRevision],async([id,online],_,cleanup
   </section>
 </template>
 <style scoped>
-.notes-page{min-height:0;overflow:auto;flex:1;padding:12px}.notes-page header{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-bottom:16px}.notes-page label{display:grid;gap:4px;color:var(--muted);font-size:12px}.notes-page select{max-width:min(19rem,74vw)}.quick-note{margin-inline-start:auto}.note-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,215px),1fr));gap:10px}.note-tile{background:var(--panel);color:var(--text);border:1px solid var(--border);border-top:3px solid var(--primary);border-radius:8px;display:flex;flex-direction:column;align-items:start;gap:8px;text-align:start;padding:14px;min-height:100px;overflow-wrap:anywhere}.note-tile[aria-pressed=true]{outline:2px solid var(--primary);outline-offset:-2px}.note-tile strong{font-size:15px}.excerpt{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.note-tile small,.note-empty{color:var(--muted)}.note-tile small{display:flex;align-items:center;gap:5px;margin-top:auto}.more{margin-top:12px}
+.notes-page{min-height:0;overflow:auto;flex:1;padding:12px}.notes-page header{display:flex;align-items:end;gap:12px;flex-wrap:wrap;margin-bottom:16px}.notes-page label{display:grid;gap:4px;color:var(--muted);font-size:12px}.notes-page select{max-width:min(19rem,74vw)}.quick-note{margin-inline-start:auto}.note-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,215px),1fr));gap:10px}.note-tile{background:var(--panel);color:var(--text);border:1px solid var(--border);border-top:3px solid var(--border-strong,var(--border));border-radius:8px;display:flex;flex-direction:column;align-items:start;gap:8px;text-align:start;padding:14px;min-height:100px;overflow-wrap:anywhere}.note-tile[aria-pressed=true]{outline:2px solid var(--primary);outline-offset:-2px}.note-tile strong{font-size:15px}.excerpt{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.note-tile small,.note-empty{color:var(--muted)}.note-tile small{display:flex;align-items:center;gap:5px;margin-top:auto}.more{margin-top:12px}
 </style>
 <style scoped>
 .notes-page{display:flex;padding:0;gap:0;overflow:hidden}
@@ -73,7 +73,7 @@ watch([tagId,()=>props.online,()=>props.tagRevision],async([id,online],_,cleanup
 .note-folder-pane nav svg,.note-attachments svg{flex:none}
 .note-folder-pane nav button:hover,.note-folder-pane nav button[aria-current]{background:var(--primary-soft);color:var(--primary-soft-text,var(--primary))}
 .folder-toggle{display:none}.note-list{flex:1;min-width:0;padding:12px;overflow:auto}
-.note-tile{background:color-mix(in srgb,var(--note-color,var(--primary)) 9%,var(--surface));border-top-color:var(--note-color,var(--primary))}
+.note-tile{background:color-mix(in srgb,var(--note-color,var(--surface)) 9%,var(--surface));border-top-color:var(--note-color,var(--border-strong,var(--border)))}
 .note-attachments{display:flex;flex-wrap:wrap;gap:4px}.note-attachments>span{display:flex;align-items:center;gap:4px;padding:2px 6px;border:1px solid var(--border);border-radius:4px;font-size:12px}
 .note-attachments .sr-only{position:absolute;inline-size:1px;block-size:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 @media(max-width:680px){.notes-page{flex-direction:column}.note-folder-pane{min-width:0;flex:none;max-height:40%;border-inline-end:0;border-bottom:1px solid var(--border)}.folder-toggle{display:flex}.note-folder-pane nav:not(.expanded){display:none}}

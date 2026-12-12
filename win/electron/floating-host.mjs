@@ -12,6 +12,7 @@ import security from './security.cjs'
 
 const icon = fileURLToPath(new URL('./icon.ico',import.meta.url))
 const preload = fileURLToPath(new URL('./floating-preload.cjs',import.meta.url))
+const capturePreload = fileURLToPath(new URL('./capture-preload.cjs',import.meta.url))
 const itemPreload = fileURLToPath(new URL('./item-preload.cjs',import.meta.url))
 const itemKey = id => 'item:'+id
 const itemAccount = snapshot => JSON.stringify([snapshot.connection?.serverUrl,snapshot.connection?.username])
@@ -23,7 +24,7 @@ export function floatingAcrylicEnabled(windowsBuild,transparency,nativeTheme) {
 }
 
 export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTheme,ipcMain,dialog,getMain,getEntryUrl,getStore,getState,writeJson,itemOperation,captureOperation,hydrateNotes,createWorker=()=>new FloatingWorker(),windowsBuild=Number(release().split('.')[2])}) {
-  const children = new Map()
+  const children = new Map(), composers = new Map()
   let items, pendingItem
   let library, owner, tray, pendingAction, lastState, publishTimer, midnightTimer, quitting = false, quitReady = false
   let worker, publication, version=0, snapshotVersion=0, seenCache, seenPresentation, seenDenials
@@ -137,7 +138,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     const appearance = widgetAppearance(snapshot)
     const configs = rows.map(config)
     const openItems=items.windows.filter(row=>requested.has(itemKey(row.id)))
-    const work=projector().run(snapshot,configs,{...options(),itemIds:openItems.map(row=>row.recordId || row.id)},undefined,'project',lastState ? snapshotVersion : undefined).then(result=>{
+    const work=projector().run(snapshot,configs,{...options(),itemIds:openItems.map(row=>row.recordId||row.id),itemScopes:Object.fromEntries(openItems.map(row=>[row.recordId||row.id,row.scopeId]))},undefined,'project',lastState ? snapshotVersion : undefined).then(result=>{
       if (!current(lib)) return
       const projections=openItems.length ? result.pages : result
       openItems.forEach((row,index)=>{
@@ -307,6 +308,8 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     owner = next
     pendingAction = pendingItem = lastState = undefined
     stopProjection()
+    for (const session of composers.values()) session.window.destroy()
+    composers.clear()
     for (const {window} of [...children.values()]) window.destroy()
     children.clear()
     if (!next?.directory || !next.scope) {items=library=undefined;trayMenu();return}
@@ -403,16 +406,69 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
   }
   for (const [name,act] of Object.entries({listFloatingWindows:'list',listFloatingWindowOptions:'catalog',createFloatingWindow:'create',updateFloatingWindow:'update',openFloatingWindow:'open',removeFloatingWindow:'remove',takeFloatingAction:'take',openItemWindow:'openItem',takeItemWindowNavigation:'takeItem'}))
     ipcMain.handle('nextspace:'+name,(event,value,input,scopeId)=>manage(event,act,value,input,scopeId))
-  function handleCapture(child,lib,action,input) {
-    const currentOptions=()=>{
-      if (!current(lib) || children.get(child.item?itemKey(child.id):child.id)!==child || child.window.isDestroyed()) throw Error('This window closed or the account changed.')
+  function captureContext(origin,lib,generation) {
+    const row=origin.item?items.windows.find(row=>row.id===origin.id):lib.windows.find(row=>row.id===origin.id)
+    if(!row || (!origin.item && generation!==row.generation))throw Error('This window changed. Reopen the create form.')
+    const scopeId=row.scopeId
+    return ()=>{
+      if(!current(lib))throw Error('The active account changed.')
       const snapshot=readable(getState())
-      const row=!child.item && lib.windows.find(row=>row.id===child.id)
-      const item=child.item && availableRecord(snapshot,child.recordId)
-      if(child.item?!item:!row || input?.generation!==row.generation)throw Error('This window changed. Reopen the create form.')
-      const scopeId=child.item?items.windows.find(row=>row.id===child.id)?.scopeId:row.scopeId
-      return captureOptions(snapshot,{config:row?config(row):null,item,scopeId,options:options()})
+      const configRow=!origin.item && lib.windows.find(row=>row.id===origin.id)
+      const item=origin.item && availableRecord(snapshot,origin.recordId)
+      if(origin.item?!item:!configRow || configRow.generation!==generation)throw Error('This window changed. Review its current settings and reopen the form.')
+      return captureOptions(snapshot,{config:configRow?config(configRow):null,item,scopeId,options:options()})
     }
+  }
+  async function openCapture(origin,lib,{generation,kind}={}) {
+    const currentOptions=captureContext(origin,lib,generation)
+    if(!['task','event','card','note'].includes(kind))throw Error('Invalid item type.')
+    const key=origin.item?itemKey(origin.id):origin.id
+    const existing=composers.get(key)
+    if(existing&&!existing.window.isDestroyed()){
+      if(existing.window.isMinimized())existing.window.restore()
+      existing.window.show();existing.window.focus()
+      return
+    }
+    const bounds=origin.window.getNormalBounds(),areas=workAreas()
+    const position=visibleBounds({...bounds,x:bounds.x+24,y:bounds.y+24,width:560,height:720},areas)
+    const win=new BrowserWindow({...position,minWidth:Math.min(360,position.width),minHeight:Math.min(280,position.height),show:false,
+      icon,title:'Create an item — NextGlance',autoHideMenuBar:true,alwaysOnTop:Boolean(origin.data?.pinned),
+      webPreferences:{preload:capturePreload,contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,devTools:!app.isPackaged}})
+    const session={window:win,currentOptions,lib,kind,generation,origin}
+    composers.set(key,session)
+    const url=new URL('capture.html',getEntryUrl()).href
+    win.removeMenu()
+    win.webContents.setWindowOpenHandler(()=>({action:'deny'}))
+    win.webContents.on('will-attach-webview',event=>event.preventDefault())
+    const guard=(event,target)=>{if(target!==url)event.preventDefault()}
+    win.webContents.on('will-navigate',guard);win.webContents.on('will-redirect',guard)
+    win.once('ready-to-show',()=>{if(current(lib))win.show()})
+    win.on('close',event=>{
+      if(!quitting && !session.closeAccepted && win.webContents.getURL()===url){
+        event.preventDefault();win.webContents.send('nextspace:captureCloseRequested')
+      }
+    })
+    win.on('closed',()=>{if(composers.get(key)===session)composers.delete(key)})
+    try {await win.loadURL(url)} catch(error){win.destroy();throw error}
+  }
+  for(const action of ['read','captureOptions','captureSave','captureTags','captureRetryTags','external','close']){
+    ipcMain.handle('nextspace:capture:'+action,async(event,input)=>{
+      const url=new URL('capture.html',getEntryUrl()).href
+      const session=[...composers.values()].find(s=>security.trustedSender(event,s.window.webContents,url))
+      if(!session || !current(session.lib))throw Error('Creation window access denied.')
+      const {origin,generation,kind}=session
+      if(action==='read')return {generation,kind,appearance:widgetAppearance(getState()),theme:origin.data?.config?.theme}
+      if(action==='close'){if(!session.captureSaving){session.closeAccepted=true;session.window.close()}return}
+      if(input?.generation!==generation)throw Error('The creation window changed.')
+      const result=await handleCapture(session,session.currentOptions,action,input)
+      if((action==='captureSave'||action==='captureRetryTags') && current(session.lib) && !origin.window.isDestroyed()){
+        const message=action==='captureRetryTags'?'Note tags saved.':result.warning||(result.queued?'Saved locally. Syncing to Nextcloud.':'Created in Nextcloud.')
+        origin.window.webContents.send('nextspace:captureNotice',message)
+      }
+      return result
+    })
+  }
+  function handleCapture(child,currentOptions,action,input) {
     if(action==='captureOptions')return currentOptions()
     if(action==='captureRetryTags') {
       const selection=child.tagRetries?.get(input?.id)
@@ -440,7 +496,8 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     if (!current(lib) || !found) throw Error('Floating window access denied.')
     const [id,child] = found, row = lib.windows.find(item => item.id===id)
     if (!row) throw Error('This floating window was removed.')
-    if (['captureOptions','captureSave','captureTags','captureRetryTags','external'].includes(action))return handleCapture(child,lib,action,value)
+    if(action==='openCapture')return openCapture(child,lib,value)
+    if(action==='external')return captureOperation(action,value,captureContext(child,lib,value?.generation))
     if (action === 'configure') {
       showMain(); getMain()?.webContents.send('nextspace:floatingSettings',id)
       return
@@ -464,6 +521,14 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
         !Array.isArray(value.ids) || value.ids.length>24) throw Error('This Notes window changed.')
       const visible=new Set(child.data.view.rows.filter(item=>item.kind==='note').map(item=>item.recordId))
       if(value.ids.every(id=>visible.has(id)))scheduleNotes(value.ids)
+      return
+    }
+    if(action==='setNoteFolder'){
+      const {folder,generation}=value||{}
+      if(row.page!=='notes'||row.options?.noteId||row.generation!==generation||child.data?.config.generation!==generation ||
+          child.data.view.state==='unavailable'||folder!==undefined && folder!=='' && !child.data.view.noteFolders?.includes(folder))throw Error('This Notes folder is unavailable.')
+      await lib.setNoteFolder(id,generation,folder)
+      if(current(lib)&&children.get(id)===child)invalidateChild(child)
       return
     }
     if (action === 'foldGroup') {
@@ -497,7 +562,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     pendingAction = {id,payload:{action:intent,config:checked,accountKey:opts.accountKey}}
     showMain(); getMain()?.webContents.send('nextspace:floatingNavigation')
   }
-  for (const act of ['read','pin','close','navigate','sticky','previews','date','configure','foldGroup','captureOptions','captureSave','captureTags','captureRetryTags','external']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','sticky','previews','date','configure','foldGroup','setNoteFolder','openCapture','external']) ipcMain.handle('nextspace:float:'+act,(event,value)=>childAction(event,act,value))
   function checkItemNavigation(child,recordId,snapshot) {
     if (children.get(itemKey(child.id))!==child) return null
     const card=availableRecord(snapshot,child.recordId)
@@ -513,7 +578,8 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     const lib=library
     const child=[...children.values()].find(child=>child.item && security.trustedSender(event,child.window.webContents,entry(true)))
     if (!current(lib) || !child) throw Error('Item window access denied.')
-    if (['captureOptions','captureSave','captureTags','captureRetryTags','external'].includes(action))return handleCapture(child,lib,action,value)
+    if(action==='openCapture')return openCapture(child,lib,value)
+    if(action==='external')return captureOperation(action,value,captureContext(child,lib,value?.generation))
     if (action==='close') {child.closeAccepted=true;child.window.close(); return}
     if (action==='pin') {
       if (typeof value!=='boolean') throw Error('Invalid pin setting.')
@@ -544,7 +610,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     pendingItem={child,recordId:record.id}
     showMain();getMain()?.webContents.send('nextspace:itemWindowNavigation')
   }
-  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription','captureOptions','captureSave','captureTags','captureRetryTags','external']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription','openCapture','external']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
   tray = new Tray(icon)
   tray.setToolTip('NextGlance'); tray.on('click',showMain); trayMenu()
   app.on('before-quit',event=>{

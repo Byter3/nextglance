@@ -2,6 +2,17 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {markdownTasks,toggleMarkdownTask,markdownVisualIssue,markdownEquivalent,markdownNoteTitle} from '@nextspace/core/markdown.mjs'
 import {readHighlight} from '@nextspace/core/markdown-highlights.mjs'
+import {applyTextareaEdit,textareaMarkdown} from '@nextspace/core/markdown-source.mjs'
+
+test('source edits preserve untouched mixed line endings and insert native breaks',()=>{
+  const native='first\r\nsecond\nthird\rlast'
+  assert.equal(applyTextareaEdit(native,textareaMarkdown(native)),native)
+  assert.equal(applyTextareaEdit(native,'first\n2\nthird\nlast'),'first\r\n2\nthird\rlast')
+  assert.equal(applyTextareaEdit(native,'firstsecond\nthird\nlast'),'firstsecond\nthird\rlast')
+  assert.equal(applyTextareaEdit(native,'first\nsecond\nthird\nlast!'),native+'!')
+  assert.equal(applyTextareaEdit('first\r\nlast','first\nnew\nlast'),'first\r\nnew\r\nlast')
+  assert.equal(applyTextareaEdit(native,''),'')
+})
 
 test('named inline highlights retain nested formatting and reject custom HTML attributes',()=>{
   const body='<mark data-color="green">**Review**</mark>'
@@ -55,4 +66,14 @@ test('round-trip comparison permits equivalent Markdown syntax and detects lost 
   assert.equal(markdownEquivalent('# Heading\n\nText','## Heading\n\nText'),false)
   assert.equal(markdownEquivalent('Text\nnext','Text next'),false)
   assert.equal(markdownEquivalent('[Link](https://one.example)','[Link](https://two.example)'),false)
+})
+
+test('autolinks and explicit links compare by label, destination and optional title',()=>{
+  const url='https://example.invalid/path',mail='team@example.invalid'
+  assert.ok(markdownEquivalent(`<${url}>`,`[${url}](${url})`))
+  assert.ok(markdownEquivalent(`<${mail}>`,`[${mail}](mailto:${mail})`))
+  assert.equal(markdownEquivalent(`<${url}>`,`[other label](${url})`),false)
+  assert.equal(markdownEquivalent(`<${url}>`,`[${url}](${url}/other)`),false)
+  assert.equal(markdownEquivalent(`<${url}>`,`[${url}](${url} "description")`),false)
+  assert.equal(markdownEquivalent('<https://example.invalid/path>', 'unchanged text'),false)
 })

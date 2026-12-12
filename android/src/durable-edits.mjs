@@ -54,7 +54,7 @@ export function canQueueDurableOperation(operation, input, record, collection) {
     (source !== 'calendar' || noAttendees && (input.repeat===undefined || input.repeat === 'none')) &&
     (source !== 'tasks' || !input.requestId)
   return Object.hasOwn(editableSources,operation) && editableSources[operation].includes(record?.source) && durableRecord(record,collection) &&
-    (operation !== 'updateEvent' || noAttendees && input.repeat === undefined)
+    (operation !== 'updateEvent' || noAttendees && input.repeat === undefined && input.recurrenceScope === undefined)
 }
 
 function dateValue(value, label) {

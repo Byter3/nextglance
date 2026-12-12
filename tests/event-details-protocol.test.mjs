@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import ICAL from 'ical.js';
 import {nativePermissionResponse} from './native-permission-fixtures.mjs';
 import {NextcloudClient} from '@nextspace/nextcloud-node/nextcloud.mjs';
+import {validRecord} from '@nextspace/core/source-refresh.mjs';
 import {adoptCalendarSeriesEdit,normalizeEventDetails,normalizeEventReminders,linkedEventDescription,newEventDetails} from '@nextspace/core/event-details.mjs';
 
 const server='https://cloud.example.test', href=server+'/remote.php/dav/calendars/alex/work/event.ics';
@@ -15,8 +16,10 @@ function fixture(raw=document()) {
   const client=new NextcloudClient({serverUrl:server,username:'alex',appPassword:'fixture'},{now:()=>new Date('2026-11-13T12:00:00Z'),fetch:async(url,options)=>{
     state.calls.push({url,...options});
     const authority=nativePermissionResponse(url,options);if(authority)return authority;
-    if(options.method==='PUT'){state.raw=options.body;return new Response(null,{status:204,headers:{ETag:'"updated"'}})}
-    return new Response(state.readRaw??state.raw,{status:state.readStatus,headers:{ETag:'"updated"'}});
+    if(options.method==='PROPFIND' && options.body.includes('<d:getetag/>'))return new Response(`<d:multistatus xmlns:d="DAV:"><d:response><d:href>${url}</d:href><d:propstat><d:prop><d:getetag>"updated"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,{status:207});
+    const headers=state.hideEtags?{}:{ETag:'"updated"'};
+    if(options.method==='PUT'){state.raw=options.body;return new Response(null,{status:204,headers})}
+    return new Response(state.readRaw??state.raw,{status:state.readStatus,headers});
   }});
   const parse=body=>client.calendarRecords(body,href,'"original"',collection,new Date('2026-11-01'),new Date('2026-12-01'))[0];
   return {client,state,record:parse(raw),parse};
@@ -144,8 +147,8 @@ test('a simple series edit preserves all occurrence identities and native dates'
   assert.deepEqual(state.calls.map(value=>value.method||'GET'),['PROPFIND','PUT','GET']);
 });
 
-test('recurrence patterns, exceptions and invitations stay outside the series edit path',async()=>{
-  for(const extra of ['RRULE:FREQ=WEEKLY;BYDAY=MO,WE\r\n','RRULE:FREQ=DAILY\r\nEXDATE:20261121T100000\r\n','RRULE:FREQ=DAILY\r\nORGANIZER:mailto:owner@example.test\r\n']){
+test('unsupported recurrence and invitations stay outside the series edit path',async()=>{
+  for(const extra of ['RRULE:FREQ=HOURLY\r\n','RRULE:FREQ=DAILY\r\nRDATE:20261121T100000\r\n','RRULE:FREQ=DAILY\r\nORGANIZER:mailto:owner@example.test\r\n']){
     const {client,state,record}=fixture(document('',extra));
     assert.equal(record.eventSeries,undefined);
     await assert.rejects(client.updateEvent({id:record.id,etag:record.etag,busy:false},record,collection),{code:'VALIDATION'});
@@ -154,4 +157,60 @@ test('recurrence patterns, exceptions and invitations stay outside the series ed
   const {client,state,record}=fixture(document('','RRULE:FREQ=DAILY\r\n'));
   for(const input of [{repeat:'none'},{start:record.start,end:record.end},{attendees:[]},{busy:false,etag:'"stale"'}])await assert.rejects(client.updateEvent({id:record.id,etag:record.etag,...input},record,collection));
   assert.equal(state.calls.length,0);
+});
+
+test('move an original slot across DST, edit it again, and update the master without touching its exception',async()=>{
+  const raw=document(alarm(15),'RRULE:FREQ=WEEKLY;BYDAY=FR;INTERVAL=1\r\nEXDATE;TZID=Europe/Budapest:20261127T100000\r\n');
+  const {client,state,record}=fixture(raw);
+  const read=(body,etag,from,to)=>client.calendarRecords(body,href,etag,collection,new Date(from),new Date(to));
+  const [sibling]=read(raw,record.etag,'2026-12-03','2026-12-06');
+  const save=async(row,scope,fields)=>client.savedRecord(row,collection,await client.updateEvent({id:row.id,etag:row.etag,recurrenceScope:scope,...fields},row,collection));
+  const exception=await save(record,'occurrence',{title:'Moved session',start:'2027-04-04T10:00:00Z',end:'2027-04-04T11:30:00Z',allDay:false});
+  assert.ok(validRecord(record) && validRecord(exception),'recurring projections survive host source/cache validation');
+  assert.equal(exception.id,record.id);assert.equal(exception.start,'2027-04-04T10:00:00.000Z');assert.equal(exception.end,'2027-04-04T11:30:00.000Z');
+  assert.equal(exception.eventSeries.masterDetails.title,'Original');assert.equal(exception.eventSeries.occurrenceId,record.eventSeries.occurrenceId);
+  assert.equal(read(state.raw,exception.etag,'2026-11-20','2026-11-21').length,0);
+  assert.equal(read(state.raw,exception.etag,'2026-11-27','2026-11-28').length,0);
+  const override=body=>new ICAL.Component(ICAL.parse(body)).getAllSubcomponents('vevent').find(e=>e.hasProperty('recurrence-id'));
+  const moved=override(state.raw);assert.equal(moved.getFirstProperty('dtstart').getParameter('tzid'),'Europe/Budapest');
+  assert.equal(moved.getFirstProperty('dtstart').getFirstValue().toString(),'2027-04-04T12:00:00');
+  assert.equal(moved.getFirstProperty('recurrence-id').toICALString(),'RECURRENCE-ID;TZID=Europe/Budapest:20261120T100000');
+  assert.equal(moved.hasProperty('exdate'),false);assert.equal(moved.hasProperty('rrule'),false);
+  const unchangedSibling=adoptCalendarSeriesEdit(sibling,record,exception);
+  assert.equal(unchangedSibling.title,'Original');assert.equal(unchangedSibling.start,sibling.start);assert.equal(unchangedSibling.remote.raw,state.raw);
+  const updated=await save(exception,'occurrence',{location:'Studio',busy:false});
+  assert.equal(updated.location,'Studio');assert.equal(updated.busy,false);assert.equal(new ICAL.Component(ICAL.parse(state.raw)).getAllSubcomponents('vevent').length,2);
+  const frozen=override(state.raw).toString();
+  const changed=await save(updated,'series',{title:'All workshops',location:'Hall'});
+  assert.equal(override(state.raw).toString(),frozen);
+  assert.equal(changed.title,'Moved session');assert.equal(changed.eventSeries.masterDetails.title,'All workshops');
+  assert.equal(changed.eventSeries.masterDetails.location,'Hall');assert.equal(changed.location,'Studio');
+  const siblingAfterMaster=adoptCalendarSeriesEdit(unchangedSibling,updated,changed);
+  assert.equal(siblingAfterMaster.title,'All workshops');assert.equal(siblingAfterMaster.location,'Hall');assert.equal(siblingAfterMaster.start,sibling.start);
+  assert.equal(event(state.raw).getFirstPropertyValue('exdate').toString(),'2026-11-27T10:00:00');
+  assert.equal(state.calls.filter(call=>call.method==='PUT').length,3);
+});
+
+test('all-day occurrence retains original DATE key and exclusive ends, enforces validators and verifies readback',async()=>{
+  const raw=document('','RRULE:FREQ=WEEKLY\r\n').replace('DTSTART;TZID=Europe/Budapest:20261120T100000\r\nDURATION:PT1H','DTSTART;VALUE=DATE:20261120\r\nDTEND;VALUE=DATE:20261121');
+  const {client,state,record}=fixture(raw);
+  for(const input of [{etag:'"old"'},{recurrenceScope:'future'},{start:'2026-11-19',end:'2026-11-19',allDay:true}]){
+    await assert.rejects(client.updateEvent({id:record.id,title:'Test',etag:record.etag,recurrenceScope:'occurrence',...input},record,collection));
+  }
+  assert.equal(state.calls.length,0);
+  const result=await client.savedRecord(record,collection,await client.updateEvent({id:record.id,etag:record.etag,recurrenceScope:'occurrence',start:'2026-11-21',end:'2026-11-24',allDay:true},record,collection));
+  assert.equal(result.start,'2026-11-21');assert.equal(result.end,'2026-11-24');assert.equal(result.eventSeries.occurrenceId,'2026-11-20');
+  assert.match(state.raw,/RECURRENCE-ID;VALUE=DATE:20261120/);
+  state.readRaw=raw;
+  await assert.rejects(client.updateEvent({id:result.id,etag:result.etag,title:'Missing on readback',recurrenceScope:'occurrence'},result,collection),{code:'UNAVAILABLE'});
+  assert.equal(state.calls.filter(call=>call.method==='PUT').length,2);
+});
+
+test('a recurrence write under Files with hidden response headers verifies a DAV revision and exact conditional readback',async()=>{
+  const {client,state,record}=fixture(document('','RRULE:FREQ=WEEKLY\r\n'));
+  state.hideEtags=true;
+  const saved=await client.updateEvent({id:record.id,etag:record.etag,title:'Check in',recurrenceScope:'occurrence'},record,collection);
+  const item=await client.savedRecord(record,collection,saved);
+  assert.equal(item.id,record.id);assert.equal(item.title,'Check in');assert.equal(item.etag,'"updated"');
+  assert.equal(state.calls.filter(call=>call.method==='PUT').length,1);assert.equal(state.calls.at(-1).headers['If-Match'],'"updated"');
 });

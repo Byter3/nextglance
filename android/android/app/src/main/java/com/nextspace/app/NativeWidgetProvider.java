@@ -158,8 +158,8 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             for(int image:new int[]{R.id.widget_calendar_image,R.id.widget_timeline_axis,R.id.widget_timeline_split_axis})views.setImageViewBitmap(image,null);
             views.removeAllViews(R.id.widget_calendar_actions);
             views.setImageViewResource(R.id.widget_background,dark?R.drawable.widget_shell_dark:R.drawable.widget_shell_light);
-            boolean highContrast=false;try{highContrast=android.provider.Settings.Secure.getInt(c.getContentResolver(),"high_text_contrast_enabled",0)==1;}catch(Exception ignored){}
-            views.setInt(R.id.widget_background,"setImageAlpha",highContrast?255:(int)Math.round(255*(1-Math.max(0,Math.min(50,NativeWidgetPolicy.number(config,"transparency",32)))/100.0)));
+            int shellAlpha=widgetAlpha(c,config);
+            views.setInt(R.id.widget_background,"setImageAlpha",shellAlpha);
             views.setTextColor(R.id.widget_title,ink);
             for(int view:new int[]{R.id.widget_context,R.id.widget_empty,R.id.widget_freshness,R.id.widget_freshness_compact})views.setTextColor(view,muted);
             views.setTextColor(R.id.widget_open,blue);
@@ -278,12 +278,12 @@ public class NativeWidgetProvider extends AppWidgetProvider {
                 if(grid && !canShowBoth){views.setViewVisibility(R.id.widget_content,View.GONE);return views;}
                 rows=NativeWidgetMonth.itinerary(snapshot,state.monthDate());
                 renderMonthAgenda(c,views,config,NativeWidgetMonth.cell(month,state.monthDate()),state.monthDate(),rows.size(),height,ink,muted,blue);
-                bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,true,null);
-            }else bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,false,timeline);
+                bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,true,null,shellAlpha);
+            }else bindRows(c,id,views,config,snapshot,rows,layout.width(),budget,false,timeline,shellAlpha);
             return views;
     }
     private static void bindRows(Context c,int id,RemoteViews views,JsonObject config,JsonObject snapshot,JsonArray rows,int width,long budget,
-                                 boolean monthAgenda, NativeWidgetPresentation.Timeline timeline){
+                                 boolean monthAgenda, NativeWidgetPresentation.Timeline timeline,int shellAlpha){
         int flags=PendingIntent.FLAG_UPDATE_CURRENT|(Build.VERSION.SDK_INT>=31?PendingIntent.FLAG_MUTABLE:0);
         Intent tap=action(c,config,"item");
         if(Set.of("timeline","list").contains(NativeWidgetPolicy.text(config,"page","")))
@@ -292,7 +292,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         if(Build.VERSION.SDK_INT>=31){
             RemoteViews.RemoteCollectionItems.Builder items=new RemoteViews.RemoteCollectionItems.Builder().setHasStableIds(false).setViewTypeCount(NativeWidgetPresentation.ROW_LAYOUT_COUNT);
             for(int position=0;position<rows.size();position++)if(rows.get(position).isJsonObject())
-                items.addItem(position,row(c,rows.get(position).getAsJsonObject(),config,snapshot,width,budget/26,timeline,position));
+                items.addItem(position,row(c,rows.get(position).getAsJsonObject(),config,snapshot,width,budget/26,timeline,position,shellAlpha));
             views.setRemoteAdapter(R.id.widget_list,items.build());
         }else{
             Intent service=new Intent(c,NativeWidgetCollectionService.class).putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID,id).putExtra("contentWidth",width)
@@ -470,14 +470,24 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         }
         if(week!=null)views.addView(R.id.widget_month,week);
     }
+    static int widgetAlpha(Context context, JsonObject config) {
+        boolean highContrast=false;
+        try { highContrast=android.provider.Settings.Secure.getInt(context.getContentResolver(),"high_text_contrast_enabled",0)==1; }
+        catch (SecurityException ignored) {}
+        return NativeWidgetPresentation.surfaceAlpha(config,highContrast);
+    }
+
     static RemoteViews row(Context c,JsonObject value,JsonObject config,JsonObject snapshot,int contentWidth,long bitmapBudget,
-                           NativeWidgetPresentation.Timeline timeline,int position){
+                           NativeWidgetPresentation.Timeline timeline,int position,int shellAlpha){
         String page=NativeWidgetPolicy.text(config,"page","calendar");
         if(timeline!=null&&timeline.split())return splitTimelineRow(c,value,config,snapshot,timeline,position);
         if("notes".equals(page)&&"item".equals(NativeWidgetPolicy.text(value,"type",""))){
             RemoteViews sticky=new RemoteViews(c.getPackageName(),R.layout.nextglance_widget_note);
-            var colors=NativeWidgetPresentation.noteColors(value,dark(c,config));
-            sticky.setInt(R.id.widget_row,"setBackgroundColor",colors.surface());
+            var colors=NativeWidgetPresentation.noteColors(value,dark(c,config),config.has("noteId"),shellAlpha);
+            sticky.setInt(R.id.widget_note_surface,"setColorFilter",colors.tint());
+            sticky.setInt(R.id.widget_note_surface,"setImageAlpha",colors.alpha());
+            sticky.setInt(R.id.widget_note_accent,"setBackgroundColor",colors.accent());
+            sticky.setViewVisibility(R.id.widget_note_accent,colors.accent()==0?View.GONE:View.VISIBLE);
             sticky.setTextColor(R.id.widget_row_title,colors.title());
             sticky.setTextColor(R.id.widget_row_subtitle,colors.excerpt());
             sticky.setTextViewText(R.id.widget_row_title,NativeWidgetPolicy.text(value,"title",""));
@@ -488,6 +498,8 @@ public class NativeWidgetProvider extends AppWidgetProvider {
                 int flags=Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
                 if(run.bold()||run.italic())excerpt.setSpan(new StyleSpan(run.bold()&&run.italic()?Typeface.BOLD_ITALIC:run.bold()?Typeface.BOLD:Typeface.ITALIC),start,end,flags);
                 if(run.code())excerpt.setSpan(new TypefaceSpan("monospace"),start,end,flags);
+                if(run.link())excerpt.setSpan(new UnderlineSpan(),start,end,flags);
+                if(run.strike())excerpt.setSpan(new StrikethroughSpan(),start,end,flags);
                 if(run.highlight()!=0){
                     excerpt.setSpan(new BackgroundColorSpan(run.highlight()),start,end,flags);
                     excerpt.setSpan(new ForegroundColorSpan(0xff171717),start,end,flags);

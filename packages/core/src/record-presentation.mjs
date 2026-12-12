@@ -15,6 +15,14 @@ export function itemColor(record, collections, fallback = '#0082c9') {
   return normalizeColor(record?.color) || sourceColor(record, collections, fallback);
 }
 
+export function safeColor(value) {
+  return typeof value === 'string' && /^#(?:[\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(value) ? value : undefined;
+}
+
+export function boardItemColor(record, workspace, sourceTint) {
+  return normalizeColor(record.color) || safeColor(workspace?.appearance?.calendarColors?.[record.collectionId || '']) || sourceTint;
+}
+
 export function tagColorKey(collectionId, title) { return JSON.stringify([collectionId || '', title]); }
 
 export function recordTags(record, workspace) {

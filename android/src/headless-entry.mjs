@@ -21,7 +21,17 @@ let timer = 0
 const scheduled = new Set()
 globalThis.setTimeout ||= (callback, delay = 0) => {const id = ++timer; scheduled.add(id); if (delay===0) Promise.resolve().then(()=>{if(scheduled.delete(id))callback()}); return id}
 globalThis.clearTimeout ||= id => scheduled.delete(id)
-globalThis.nextglanceBackground = async input => prepareHeadlessReadStore(input)
+let recoverCalendar
+globalThis.nextglanceBackground = async input => {
+  recoverCalendar=undefined
+  return prepareHeadlessReadStore(input,{offerRecovery:resume=>{recoverCalendar=resume}})
+}
+globalThis.nextglanceRecoverCalendar = async ({snapshot}) => {
+  const resume=recoverCalendar
+  recoverCalendar=undefined
+  if(!resume)throw new Error('The previous calendar pass has ended.')
+  return resume(snapshot?.resources)
+}
 globalThis.AbortController ||= class {
   signal = {aborted:false}
   abort() { this.signal.aborted = true }

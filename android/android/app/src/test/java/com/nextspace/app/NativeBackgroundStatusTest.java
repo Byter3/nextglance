@@ -6,6 +6,11 @@ import org.junit.Test;
 import static org.junit.Assert.*;
 
 public class NativeBackgroundStatusTest {
+    @Test public void calendarDownloadAndPublicationHaveSeparateBoundedDeadlines(){
+        assertEquals(176_000,NativeSyncPolicy.publicationDeadline("dav",1_000,86_000));
+        assertEquals(181_000,NativeSyncPolicy.publicationDeadline("dav",1_000,96_000));
+        assertEquals(91_000,NativeSyncPolicy.publicationDeadline("deck",1_000,86_000));
+    }
     private JsonObject family(boolean enabled,boolean scheduled,String projection,String downloaded,String published){
         return NativeBackgroundStatus.family(enabled,scheduled,Map.of("projection",projection,"downloadedAt",downloaded,"readGenerationAt",published));
     }

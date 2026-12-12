@@ -35,7 +35,9 @@ export function createNoteWindowPreviews({getClient,getStore,hydrate,changed}) {
         if (!patch || !prior || row.source!=='notes' || String(row.remote?.nativeId)!==String(patch.fileId) || row.etag!==patch.etag ||
           deniedSource(current.statuses,'notes',row.collectionId))return row
         let next=row
-        if (typeof patch.noteExcerpt==='string' && row.body===undefined && row.noteExcerpt!==patch.noteExcerpt) next={...row,noteExcerpt:patch.noteExcerpt}
+        if (typeof patch.noteExcerpt==='string' && row.body===undefined &&
+          (row.noteExcerpt!==patch.noteExcerpt || row.noteExcerptFormat!==patch.noteExcerptFormat))
+          next={...row,noteExcerpt:patch.noteExcerpt,noteExcerptFormat:patch.noteExcerptFormat}
         // A concurrent picker save or an authoritative per-note read wins.
         if (patch.fileTags && equal(row.fileTags,prior.fileTags) && !equal(row.fileTags,patch.fileTags))
           next={...next,fileTags:patch.fileTags,tagDetails:patch.fileTags,tags:[...new Set([...(row.favorite===true?['Favorite']:[]),...patch.fileTags.map(tag=>tag.title)])]}

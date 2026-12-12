@@ -184,7 +184,7 @@ public class NativeSourceSyncTest {
         var changed=new NativeSyncPolicy.Locator("dav",calendar,fresh);
         assertEquals(List.of(fresh),reads);
         assertEquals(List.of(changed),run.changedBodies());
-        assertEquals(List.of(changed,new NativeSyncPolicy.Locator("dav",calendar,old)),run.missingDavBodies(Set.of(old)));
+        assertEquals(List.of(new NativeSyncPolicy.Locator("dav",calendar,old)),run.missingDavBodies(Set.of(old)));
         assertEquals("CONFLICT",assertThrows(NativeLoginFlow.Failure.class,()->run.missingDavBodies(Set.of(calendar+"revoked.ics"))).code);
         assertNull(resources.verifiedInventory(calendar));
         run.projected();

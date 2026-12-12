@@ -1,10 +1,12 @@
 const {contextBridge,ipcRenderer}=require('electron')
 
 contextBridge.exposeInMainWorld('itemWindow',Object.freeze({
-  captureOptions:generation=>ipcRenderer.invoke('nextspace:item:captureOptions',{generation}),
-  captureSave:(generation,draft)=>ipcRenderer.invoke('nextspace:item:captureSave',{generation,draft}),
-  captureRetryTags:(generation,id)=>ipcRenderer.invoke('nextspace:item:captureRetryTags',{generation,id}),
-  captureTags:generation=>ipcRenderer.invoke('nextspace:item:captureTags',{generation}),
+  onCaptureNotice:listener=>{
+    const notice=(_event,message)=>listener(message)
+    ipcRenderer.on('nextspace:captureNotice',notice)
+    return ()=>ipcRenderer.removeListener('nextspace:captureNotice',notice)
+  },
+  openCapture:(kind,generation)=>ipcRenderer.invoke('nextspace:item:openCapture',{kind,generation}),
   external:(url,generation)=>ipcRenderer.invoke('nextspace:item:external',{url,generation}),
   saveDescription:input=>ipcRenderer.invoke('nextspace:item:saveDescription',input),
   read:()=>ipcRenderer.invoke('nextspace:item:read'),

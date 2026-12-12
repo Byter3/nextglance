@@ -1,4 +1,5 @@
 import {hydrateWidgetNotes} from '@nextspace/nextcloud-client/widget-notes.mjs'
+import {noteExcerpt} from '@nextspace/core/notes-view.mjs'
 import {applyReadDenials,readDenialsForStatuses} from './read-denials.mjs'
 import {createSourceArchiveWriter} from './segmented-source-archive.mjs'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
@@ -2355,6 +2356,49 @@ export function createMobileController({native, cache, openExternal, widgets, ti
     // optional side gets at most two short queries between foreground work.
     timers.setTimeout(()=>void step(0).catch(()=>{}),50)?.unref?.()
   }
+  function deckCommentOperation(input,send){
+    const context = {active: account, epoch: generation, client}, session = loginEpoch
+    return gate.observe(async () => {
+      inputObject(input)
+      const id = boundedString(input.id, 'Deck card', 2048)
+      const checkAccess = () => {
+        assertContext(context)
+        if (loginEpoch !== session) throw problem('The account selection changed.', 'CANCELLED')
+        if (!hostAvailable || !appActive || disposed || loginPaused() || !authorized || !client || client !== context.client ||
+            state.connection.reconnectRequired || state.connection.recoveryOnly)
+          throw problem('Connect to Nextcloud to read Deck comments.', 'UNAVAILABLE')
+        const resolvedId = resolveId(id)
+        const card = state.records.find(item => item.id === resolvedId && item.source === 'deck' && item.kind === 'card')
+        if (!card) throw problem('This Deck card is no longer available.', 'UNAVAILABLE')
+        if (!canReadCardComments(state, card)) throw problem('This Deck board is unavailable for reading.', 'UNAVAILABLE')
+        return card
+      }
+      checkAccess()
+      if(!(await networkStatus()).connected)throw problem('Connect to Nextcloud to use Deck comments.', 'UNAVAILABLE')
+      const selected = checkAccess()
+      let card = selected
+      if (!card.remote && indexedLaunchActive && indexedView) {
+        const detail = await indexedView.readDetail(account, selected, () => checkAccess() === selected)
+        card = detail || checkAccess()
+      }
+      const checkActive = () => {
+        const current = checkAccess()
+        if (current.collectionId !== card.collectionId || (current.identity && card.identity && nativeKey(current) !== nativeKey(card)) ||
+            (current.remote && String(current.remote.nativeId) !== String(card.remote?.nativeId)))
+          throw problem('This Deck card changed. Reopen its comments.', 'CANCELLED')
+      }
+      try {
+        checkActive()
+        const result = await send(context.client,card,checkActive)
+        checkActive()
+        return result
+      } catch (error) {
+        await deniedAuthentication(context, error)
+        throw error
+      }
+    })
+  }
+
   const api = {
     isNative,
     startDiagnostics: () => diagnostics.start(),
@@ -2615,7 +2659,7 @@ export function createMobileController({native, cache, openExternal, widgets, ti
         if(!latest||sourceDenied(state.statuses,'notes',latest.collectionId))throw problem('This note is unavailable.','PERMISSION')
         // Only add the full text to the inventory revision that certified it.
         if(latest.etag===note.etag && latest.body!==note.content){
-          const updated={...latest,body:note.content,noteExcerpt:note.content.slice(0,320)}
+          const updated={...latest,body:note.content,noteExcerpt:noteExcerpt({body:note.content}),noteExcerptFormat:'markdown'}
           state={...state,records:state.records.map(item=>item===latest?updated:item)}
           lastReconciliation=undefined
           queueLaunch(active,epoch)
@@ -2652,46 +2696,9 @@ export function createMobileController({native, cache, openExternal, widgets, ti
       const record = currentRecord(input.id, 'notes')
       return rememberTags(record, await context.client.setNoteTags(input, record), context)
     }),
-    readDeckComments: input => {
-      const context = {active: account, epoch: generation, client}, session = loginEpoch
-      return gate.observe(async () => {
-        inputObject(input)
-        const id = boundedString(input.id, 'Deck card', 2048)
-        const checkAccess = () => {
-          assertContext(context)
-          if (loginEpoch !== session) throw problem('The account selection changed.', 'CANCELLED')
-          if (!hostAvailable || !appActive || disposed || loginPaused() || !authorized || !client || client !== context.client ||
-              state.connection.reconnectRequired || state.connection.recoveryOnly)
-            throw problem('Connect to Nextcloud to read Deck comments.', 'UNAVAILABLE')
-          const resolvedId = resolveId(id)
-          const card = state.records.find(item => item.id === resolvedId && item.source === 'deck' && item.kind === 'card')
-          if (!card) throw problem('This Deck card is no longer available.', 'UNAVAILABLE')
-          if (!canReadCardComments(state, card)) throw problem('This Deck board is unavailable for reading.', 'UNAVAILABLE')
-          return card
-        }
-        const selected = checkAccess()
-        let card = selected
-        if (!card.remote && indexedLaunchActive && indexedView) {
-          const detail = await indexedView.readDetail(account, selected, () => checkAccess() === selected)
-          card = detail || checkAccess()
-        }
-        const checkActive = () => {
-          const current = checkAccess()
-          if (current.collectionId !== card.collectionId || (current.identity && card.identity && nativeKey(current) !== nativeKey(card)) ||
-              (current.remote && String(current.remote.nativeId) !== String(card.remote?.nativeId)))
-            throw problem('This Deck card changed. Reopen its comments.', 'CANCELLED')
-        }
-        try {
-          checkActive()
-          const result = await context.client.readDeckComments(card, {offset: input.offset, checkActive})
-          checkActive()
-          return result
-        } catch (error) {
-          await deniedAuthentication(context, error)
-          throw error
-        }
-      })
-    },
+    readDeckComments: input=>deckCommentOperation(input,(client,card,checkActive)=>client.readDeckComments(card,{offset:input.offset,checkActive})),
+    createDeckComment: input=>deckCommentOperation(input,(client,card,checkActive)=>client.createDeckComment(card,{message:input.message,checkActive})),
+    readDeckCommentAvatar: input=>deckCommentOperation(input,(client,card,checkActive)=>client.readDeckCommentAvatar(card,{actorId:input.actorId,checkActive})),
     readRelatedResources: input => gate.observe(async () => {
       await initialize(); inputObject(input)
       const record = currentRecord(input.id, undefined, false), context = {active: account, epoch: generation, client}

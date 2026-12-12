@@ -14,7 +14,7 @@ export interface RecordTag { id: string; title: string; color?: string }
 export interface FileTag extends RecordTag { assignable: boolean }
 export interface CloudFile { id: string; name: string; path: string; directory: boolean; size?: number; mimeType?: string }
 export interface DeckAttachment { id: string; type: string; name: string; fileId?: string; path?: string; url: string; size?: number; mimeType?: string }
-export interface DeckCommentText { id: string; author: string; createdAt: string; message: string }
+export interface DeckCommentText { id: string; author: string; actorId?: string; createdAt: string; message: string }
 export interface DeckComment extends DeckCommentText { replyTo?: DeckCommentText }
 export interface DeckCommentPage { comments: DeckComment[]; nextOffset: number | null }
 export interface RelatedResource { providerId: string; itemId: string; title: string; subtitle?: string; url: string }
@@ -35,7 +35,7 @@ export interface EventAccess {
 export interface CalendarScheduling {canInvite: boolean; organizer?: {uri: string; name?: string}; reason?: string}
 export interface WorkspaceRecord {
   id: string; source: Source; kind: 'task'|'event'|'card'|'note'|'page'; title: string
-  favorite?: boolean; noteExcerpt?: string
+  favorite?: boolean; noteExcerpt?: string; noteExcerptFormat?: 'markdown'
   body?: string; url?: string; collectionId?: string; collectionTitle?: string
   due?: string; start?: string; end?: string; allDay?: boolean; busy?: boolean; completed?: boolean; completedAt?: string; priority?: number; percentComplete?: number
   tags?: string[]; tagDetails?: RecordTag[]; color?: string; status?: string; updatedAt?: string; readonly?: boolean; etag?: string
@@ -43,7 +43,7 @@ export interface WorkspaceRecord {
   fileId?: string; attachmentFileIds?: string[]; fileTags?: FileTag[]
   location?: string; reminders?: number[]; unsupportedReminderCount?: number
   eventScheduling?: EventScheduling; eventAccess?: EventAccess
-  eventSeries?: {repeat:Exclude<EventRepeat,'none'>;start:string;end:string;allDay:boolean}
+  eventSeries?: {repeat:Exclude<EventRepeat,'none'>;start:string;end:string;allDay:boolean;occurrenceId?:string;masterDetails?:Pick<WorkspaceRecord,'title'|'body'|'location'|'busy'|'reminders'|'unsupportedReminderCount'>}
   localEdit?: boolean
   identity?: NativeIdentity; remote?: Record<string, unknown>
 }
@@ -150,7 +150,7 @@ export interface DiagnosticInput {
   code?:string;durationMs?:number;count?:number;bytes?:number;completed?:number;total?:number;cacheHits?:number;cacheMisses?:number;downloads?:number;frames?:number;maxDelayMs?:number;status?:number;success?:boolean
 }
 export interface FloatingWindowOptions {
-  noteId?:string
+  noteId?:string;noteFolder?:string
   sourceMode?:'all'|'selected';collectionIds?:string[];kinds?:('event'|'task'|'card'|'note')[];statusIds?:string[];projectIds?:string[];tagNames?:string[]
   assignment?:'all'|'me';includeUnassigned?:boolean;showCompleted?:boolean;query?:string;dateRange?:'all'|'today'|'week'|'month'|'overdue'
   hideUnscheduled?:boolean;groupLinkedTasks?:boolean;groupBy?:'date'|'source'|'project'|'status'|'none'|'planner';sort?:'date'|'title'
@@ -159,7 +159,7 @@ export interface FloatingWindowOptions {
 }
 export interface FloatingWindowCatalog {
   spaces:{id:string;title:string}[]
-  sources:{id:string;title:string;source:string;kind:string;color:string;readonly:boolean;scopeIds:string[];stacks?:{id:string;title:string}[]}[]
+  sources:{id:string;title:string;source:string;kind:string;color:string;readonly:boolean;noteFolder?:string;scopeIds:string[];stacks?:{id:string;title:string}[]}[]
   statuses:{id:string;title:string;color:string;scopeId:string}[];tags:{title:string;color?:string}[];noteTags?:{title:string;color?:string}[]
   projects:{id:string;title:string;spaceId:string}[]
 }
@@ -216,6 +216,8 @@ export interface WorkspaceApi {
   listFiles?(input: {path?: string}): Promise<{path: string; files: CloudFile[]}>
   readDeckAttachments?(input: {id: string}): Promise<{attachments: DeckAttachment[]}>
   readDeckComments?(input: {id: string; offset?: number}): Promise<DeckCommentPage>
+  createDeckComment?(input: {id:string;message:string}): Promise<DeckComment>
+  readDeckCommentAvatar?(input: {id:string;actorId:string}): Promise<{dataUrl:string}>
   attachDeckFile?(input: {id: string; path?: string; noteId?: string}): Promise<{attachments: DeckAttachment[]}>
   removeDeckAttachment?(input: {id: string; attachmentId: string}): Promise<{attachments: DeckAttachment[]}>
   uploadDeckAttachment?(input: {id: string}): Promise<{attachments: DeckAttachment[]; cancelled?: boolean}>
@@ -232,7 +234,7 @@ export interface WorkspaceApi {
   setTaskDue?(input: {id: string; due?: string}): Promise<State>
   createEvent?(input: {title: string; collectionId: string; start: string; end: string; allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; repeat?: EventRepeat; tags?: string[]; requireRemote?: boolean}): Promise<State>
   createLinkedEvent?(input: ScheduleRequest & {expectedRevision: number}): Promise<State>
-  updateEvent?(input: {id: string; start?: string; end?: string; allDay?: boolean; title?: string; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; etag?: string}): Promise<State>
+  updateEvent?(input: {id: string; start?: string; end?: string; allDay?: boolean; title?: string; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; etag?: string;recurrenceScope?:'occurrence'|'series'}): Promise<State>
   respondToEvent?(input: {id: string; etag: string; participation: 'ACCEPTED'|'TENTATIVE'|'DECLINED'}): Promise<State>
   deleteEvent?(input: {id: string}): Promise<State>
   deleteTask?(input: {id: string; etag: string; expectedAccount: {serverUrl: string; username: string}}): Promise<State>

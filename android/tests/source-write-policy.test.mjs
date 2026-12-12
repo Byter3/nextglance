@@ -7,6 +7,13 @@ import {checkedRequest, publicResponseHeaders} from '../dev/preview-policy.mjs'
 const account = {name: 'fixture', serverUrl: 'https://cloud.example.test/nextcloud', username: 'tester'}
 const base = account.serverUrl
 const edits = {nativeEdits: 'notes-dates-scheduling'}
+test('Deck comment creation admits only the card comments route and a bounded message',()=>{
+  const url=base+'/ocs/v2.php/apps/deck/api/v1.0/cards/5/comments?format=json'
+  const send=(target,fields)=>checkNativeWrite(account,target,'POST',{'content-type':'application/json'},JSON.stringify(fields))
+  send(url,{message:'🙂'.repeat(1000)})
+  for(const fields of [{message:'🙂'.repeat(1001)},{message:' '},{message:'ok',actorId:'other'}])assert.throws(()=>send(url,fields),{code:'VALIDATION'})
+  for(const target of [url.replace('/5/','/0/'),url+'&id=2',url.replace('?format=json','')])assert.throws(()=>send(target,{message:'Hello'}),{code:'SECURITY'})
+})
 const json = {'content-type': 'application/json'}
 const version = {...json, 'if-match': '"current"'}
 const note = `${base}/index.php/apps/notes/api/v1/notes`

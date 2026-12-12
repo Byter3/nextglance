@@ -93,6 +93,19 @@ export class FloatingLibrary extends WindowLibrary {
         ...(keepFolds ? {collapsedListGroups:current.collapsedListGroups} : {})} : row)
     })
   }
+  setNoteFolder(id,generation,folder) {
+    return this.change(rows=>{
+      const current=rows.find(row=>row.id===id)
+      if(current?.page!=='notes'||current.options?.noteId||current.generation!==generation || generation>=2147483647)throw Error('This Notes window changed. Choose the folder again.')
+      if(current.options?.noteFolder===folder)return rows
+      const options={...current.options}
+      if(folder===undefined)delete options.noteFolder
+      else options.noteFolder=folder
+      const updated=normalizeFloatingWindowDraft({...current,options})
+      if(!updated)throw Error('Choose a valid Notes folder.')
+      return rows.map(row=>row===current?{...row,...updated,generation:generation+1}:row)
+    })
+  }
   setListGroupCollapsed(id,generation,heading,collapsed) {
     return this.change(rows=>{
       const current=rows.find(row=>row.id===id)

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId, watch } from 'vue'
-import { Highlighter, Bold, Italic, Heading2, List, ListOrdered, ListTodo, Quote, Code2, Link, Table2, Undo2, Redo2 } from 'lucide-vue-next'
+import { Highlighter, Bold, Italic, List, ListOrdered, ListTodo, Quote, Code2, Link, Table2, Undo2, Redo2 } from 'lucide-vue-next'
 import { EditorContent, useEditor, type Editor } from '@tiptap/vue-3'
 import StarterKit from '@tiptap/starter-kit'
 import { Markdown } from '@tiptap/markdown'
@@ -9,16 +9,18 @@ import TaskItem from '@tiptap/extension-task-item'
 import { TableKit } from '@tiptap/extension-table'
 import DOMPurify from 'dompurify'
 import { markdownEquivalent, markdownVisualIssue } from '@nextspace/core/markdown.mjs'
+import {applyTextareaEdit,textareaMarkdown} from '@nextspace/core/markdown-source.mjs'
 import {highlightColors} from '@nextspace/core/markdown-highlights.mjs'
 import {NoteHighlight} from './note-highlight'
 import './markdown-highlights.css'
 
 const props=withDefaults(defineProps<{modelValue:string;label?:string;disabled?:boolean;placeholder?:string;rows?:number;pinToolbar?:boolean;allowHighlight?:boolean;maxLength?:number;autofocus?:boolean}>(),{label:'Markdown',disabled:false,placeholder:'Write a description…',rows:12})
 const emit=defineEmits<{'update:modelValue':[value:string];link:[url:string]}>()
-type Action='bold'|'italic'|'heading'|'bullet'|'numbered'|'task'|'quote'|'code'|'link'|'table'|'undo'|'redo'
+type Action='bold'|'italic'|'bullet'|'numbered'|'task'|'quote'|'code'|'link'|'table'|'undo'|'redo'
+const headingLevels=[1,2,3,4,5,6] as const
 const visualIssue=ref(''),lengthNotice=ref(''),paletteOpen=ref(false)
 const literalFocused=ref(false),showLiteral=computed(()=>Boolean(visualIssue.value)||literalFocused.value)
-const sourceBody=computed({get:()=>props.modelValue,set:value=>emit('update:modelValue',value)})
+const sourceBody=computed({get:()=>textareaMarkdown(props.modelValue),set:value=>emit('update:modelValue',applyTextareaEdit(props.modelValue,value))})
 const linkOpen=ref(false),linkUrl=ref(''),linkError=ref('')
 const id=useId(),inputId=`markdown-input-${id}`,visualId=`markdown-visual-${id}`,paletteId=`markdown-colors-${id}`
 let loading=false,lastVisualEmission:string|undefined,originalBody='',originalDocument:Editor['state']['doc']|undefined
@@ -77,13 +79,13 @@ function loadVisual(body:string){
     let issue=markdownVisualIssue(body)
     if(!issue){
       editor.commands.setContent(body,{contentType:'markdown',emitUpdate:false})
-      if(!markdownEquivalent(body,editor.getMarkdown()))issue='This description has formatting that needs Markdown source to preserve it.'
+      if(!markdownEquivalent(body,editor.getMarkdown()))issue='The formatted editor would change this document. Edit its original Markdown below.'
       originalDocument=editor.state.doc
     }
     originalBody=body;visualIssue.value=issue
     editor.setEditable(!props.disabled&&!issue,false)
   }catch{
-    visualIssue.value='This description needs Markdown source to preserve its formatting.'
+    visualIssue.value='Edit this document in its original Markdown below.'
     editor.setEditable(false,false)
   }finally{loading=false}
 }
@@ -96,14 +98,14 @@ watch([richEditor,()=>props.modelValue],([editor,body])=>{
 watch(()=>props.disabled,value=>richEditor.value?.setEditable(!value&&!visualIssue.value,false))
 const tools:{label:string;icon:typeof Bold;action:Action}[]=[
   {label:'Bold',icon:Bold,action:'bold'},{label:'Italic',icon:Italic,action:'italic'},
-  {label:'Heading',icon:Heading2,action:'heading'},{label:'Bulleted list',icon:List,action:'bullet'},
+  {label:'Bulleted list',icon:List,action:'bullet'},
   {label:'Numbered list',icon:ListOrdered,action:'numbered'},{label:'Task list',icon:ListTodo,action:'task'},
   {label:'Quote',icon:Quote,action:'quote'},{label:'Code block',icon:Code2,action:'code'},
   {label:'Insert link',icon:Link,action:'link'},{label:'Table',icon:Table2,action:'table'},
   {label:'Undo',icon:Undo2,action:'undo'},{label:'Redo',icon:Redo2,action:'redo'},
 ]
 function active(action:Action){
-  const names:Partial<Record<Action,string>>={bold:'bold',italic:'italic',heading:'heading',bullet:'bulletList',numbered:'orderedList',task:'taskList',quote:'blockquote',code:'codeBlock',link:'link',table:'table'}
+  const names:Partial<Record<Action,string>>={bold:'bold',italic:'italic',bullet:'bulletList',numbered:'orderedList',task:'taskList',quote:'blockquote',code:'codeBlock',link:'link',table:'table'}
   return !visualIssue.value&&Boolean(names[action]&&richEditor.value?.isActive(names[action]!))
 }
 function run(action:Action){
@@ -113,7 +115,6 @@ function run(action:Action){
   const chain=editor.chain().focus()
   if(action==='bold')chain.toggleBold().run()
   else if(action==='italic')chain.toggleItalic().run()
-  else if(action==='heading')chain.toggleHeading({level:2}).run()
   else if(action==='bullet')chain.toggleBulletList().run()
   else if(action==='numbered')chain.toggleOrderedList().run()
   else if(action==='task')chain.toggleTaskList().run()
@@ -123,6 +124,13 @@ function run(action:Action){
   else if(action==='undo')chain.undo().run()
   else if(action==='redo')chain.redo().run()
   else {linkUrl.value=editor.getAttributes('link').href||'https://';linkError.value='';linkOpen.value=true}
+}
+function chooseHeading(event:Event){
+  if(props.disabled||showLiteral.value)return
+  const level=headingLevels.find(value=>value===Number((event.target as HTMLSelectElement).value))
+  const chain=richEditor.value?.chain().focus()
+  if(level)chain?.setHeading({level}).run()
+  else chain?.setParagraph().run()
 }
 function applyLink(){
   const href=linkUrl.value.trim()
@@ -146,8 +154,12 @@ function highlight(color?:typeof highlightColors[number]){
       <label :for="showLiteral?inputId:visualId">{{label}}</label>
     </header>
     <p v-if="lengthNotice" role="alert" class="markdown-editor-notice">{{lengthNotice}}</p>
-    <p v-if="showLiteral" class="markdown-editor-notice">This text uses formatting the editor cannot represent. You can edit the original Markdown here.</p>
-    <div v-else class="markdown-editor-toolbar" role="toolbar" aria-label="Markdown formatting">
+    <p v-if="visualIssue" class="markdown-editor-notice">{{visualIssue}}</p>
+    <div v-if="!showLiteral" class="markdown-editor-toolbar" role="toolbar" aria-label="Markdown formatting">
+      <label class="heading-style" title="Paragraph or heading">
+        <span aria-hidden="true">{{richEditor?.getAttributes('heading').level?'H'+richEditor.getAttributes('heading').level:'¶'}} ▾</span>
+        <select aria-label="Paragraph or heading" :value="richEditor?.getAttributes('heading').level||0" :disabled="disabled" @change="chooseHeading"><option value="0">Paragraph</option><option v-for="level in headingLevels" :key="level" :value="level">Heading {{level}}</option></select>
+      </label>
       <button v-for="tool in tools" :key="tool.label" type="button" :aria-label="tool.label" :aria-controls="visualId" :aria-pressed="active(tool.action)" :title="tool.label" :disabled="disabled" @mousedown.prevent @click="run(tool.action)"><component :is="tool.icon" :size="17" aria-hidden="true"/></button>
       <button v-if="allowHighlight" type="button" aria-label="Text highlighter" title="Text highlighter" :aria-expanded="paletteOpen" :aria-controls="paletteId" :disabled="disabled" @mousedown.prevent @click="paletteOpen=!paletteOpen"><Highlighter :size="17"/></button>
       <div v-if="allowHighlight&&paletteOpen" :id="paletteId" class="highlight-palette" role="group" aria-label="Highlight color">
@@ -189,6 +201,9 @@ function highlight(color?:typeof highlightColors[number]){
 .markdown-editor-toolbar button:hover:not(:disabled){background:var(--hover);color:var(--primary)}
 .markdown-editor-toolbar button[aria-pressed=true]{background:var(--primary-soft);color:var(--primary-soft-text,var(--primary))}
 .markdown-editor-toolbar button:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}
+.heading-style{position:relative;display:grid;place-items:center;min-width:36px;border-radius:5px;font-weight:650;color:var(--text);font-size:.875rem}
+.heading-style:hover,.heading-style:focus-within{color:var(--primary);background:var(--hover)}.heading-style:focus-within{outline:2px solid var(--primary);outline-offset:-2px}
+.heading-style select{position:absolute;inset:0;width:100%;height:100%;min-height:0;opacity:0;cursor:pointer}
 .markdown-editor-source textarea{display:block;width:100%;min-height:240px;resize:vertical;border:0;border-radius:0;margin:0;padding:14px;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:15px;line-height:1.65;background:var(--surface);color:var(--text);tab-size:2}
 .markdown-editor-source textarea:focus{outline:2px solid var(--primary);outline-offset:-2px;box-shadow:none}
 .markdown-editor-source textarea:disabled{opacity:.7}
@@ -198,6 +213,7 @@ function highlight(color?:typeof highlightColors[number]){
 .markdown-editor-visual :deep(p){margin:0 0 .9em}
 .markdown-editor-visual :deep(h1),.markdown-editor-visual :deep(h2),.markdown-editor-visual :deep(h3),.markdown-editor-visual :deep(h4),.markdown-editor-visual :deep(h5),.markdown-editor-visual :deep(h6){font-weight:650;line-height:1.35;margin:1.2em 0 .5em;color:var(--heading)}
 .markdown-editor-visual :deep(h1){font-size:1.6em}.markdown-editor-visual :deep(h2){font-size:1.35em}.markdown-editor-visual :deep(h3){font-size:1.15em}
+.markdown-editor-visual :deep(h4),.markdown-editor-visual :deep(h5),.markdown-editor-visual :deep(h6){font-size:1em}
 .markdown-editor-visual :deep(ul),.markdown-editor-visual :deep(ol){padding-left:1.5em;margin:.75em 0 1em}
 .markdown-editor-visual :deep(li){margin:.25em 0}
 .markdown-editor-visual :deep(li p){margin:.2em 0}

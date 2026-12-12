@@ -4,7 +4,7 @@ import {normalizeCalendarHistoryDays, normalizeCalendarWindow} from '@nextspace/
 import {DAV_SCAN_LIMITS} from './dav-scan-policy.mjs';
 
 const DAY = 86_400_000;
-export const DAV_PROJECTION_VERSION = 5;
+export const DAV_PROJECTION_VERSION = 6;
 const sources = {VTODO: 'tasks', VEVENT: 'calendar'};
 const keyField = {tasks: 'taskKeys', calendar: 'eventKeys'};
 const text = value => typeof value === 'string' && value.length > 0 && value.length <= 16384 && !/[\u0000-\u001f]/.test(value);
@@ -56,7 +56,7 @@ export function davInventoryCompatible(checkpoint, calendar, selected = ['tasks'
  * is discarded independently of valid user records and drafts.
  */
 export function checkedDavCheckpoint(value, {accountKey, serverUrl, records = [], collections = []} = {}) {
-  if (!value || value.version !== 1 || value.projectionVersion !== DAV_PROJECTION_VERSION || value.accountKey !== accountKey || !text(accountKey) || !Array.isArray(value.collections) || value.collections.length > 64 || !Array.isArray(records) || !Array.isArray(collections)) return null;
+  if (!value || value.version !== 1 || ![5,DAV_PROJECTION_VERSION].includes(value.projectionVersion) || value.accountKey !== accountKey || !text(accountKey) || !Array.isArray(value.collections) || value.collections.length > 64 || !Array.isArray(records) || !Array.isArray(collections)) return null;
   const recordMap = new Map(), duplicates = new Set(), collectionRecords = new Map();
   for (const record of records) if (record && ['tasks', 'calendar'].includes(record.source) && text(record.identity?.key)) {
     if (recordMap.has(record.identity.key)) duplicates.add(record.identity.key);
@@ -115,7 +115,7 @@ export function checkedDavCheckpoint(value, {accountKey, serverUrl, records = []
   };
   const checked = value.collections.map(checkCollection).filter(Boolean);
   if (value.collections.length && !checked.length) return null;
-  return {version: 1, projectionVersion: DAV_PROJECTION_VERSION, accountKey, collections: checked};
+  return {version: 1, projectionVersion: value.projectionVersion, accountKey, collections: checked};
 }
 
 /** Metadata is only a scheduling hint; remote inventory remains authoritative. */

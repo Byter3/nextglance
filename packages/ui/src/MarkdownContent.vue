@@ -98,11 +98,12 @@ function clicked(event: MouseEvent) {
 }
 </script>
 
-<template><span v-if="excerpt" class="markdown-content markdown-excerpt"><component :is="run.highlight?'mark':run.code?'code':'span'" v-for="(run,index) in preview" :key="index" :data-color="run.highlight" :class="{bold:run.bold,italic:run.italic}">{{run.text}}</component></span><div v-else ref="container" class="markdown-content" @click="clicked" v-html="rendered"></div></template>
+<template><span v-if="excerpt" class="markdown-content markdown-excerpt"><component :is="run.highlight?'mark':run.code?'code':'span'" v-for="(run,index) in preview" :key="index" :data-color="run.highlight" :class="{bold:run.bold,italic:run.italic,link:run.link,strike:run.strike}">{{run.text}}</component></span><div v-else ref="container" class="markdown-content" @click="clicked" v-html="rendered"></div></template>
 
 <style scoped>
 .markdown-content{min-width:0;max-width:100%;max-height:none;overflow:visible;font-size:15.5px;line-height:1.65;color:var(--text);overflow-wrap:anywhere}
 .markdown-excerpt{white-space:pre-line}.markdown-excerpt .bold{font-weight:650}.markdown-excerpt .italic{font-style:italic}
+.markdown-excerpt .link{text-decoration:underline;text-underline-offset:.12em}.markdown-excerpt .strike{text-decoration:line-through}.markdown-excerpt .link.strike{text-decoration:underline line-through}
 .markdown-content :deep(p){margin:0 0 .9em}
 .markdown-content :deep(h1),.markdown-content :deep(h2),.markdown-content :deep(h3),.markdown-content :deep(h4),.markdown-content :deep(h5),.markdown-content :deep(h6){font-weight:650;line-height:1.35;color:var(--heading);margin:1.3em 0 .55em;overflow-wrap:anywhere}
 .markdown-content :deep(h1){font-size:1.6em}.markdown-content :deep(h2){font-size:1.35em}.markdown-content :deep(h3){font-size:1.15em}.markdown-content :deep(h4),.markdown-content :deep(h5),.markdown-content :deep(h6){font-size:1em}

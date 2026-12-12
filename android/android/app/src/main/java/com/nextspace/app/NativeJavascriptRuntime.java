@@ -61,6 +61,14 @@ final class NativeJavascriptRuntime implements AutoCloseable {
     }
     String evaluate(String script, InputStream payload, Remaining remaining) throws Exception {
         load(script, remaining);
+        return evaluateInput("nextglanceBackground",payload,remaining);
+    }
+
+    String recoverCalendar(InputStream payload, Remaining remaining) throws Exception {
+        return evaluateInput("nextglanceRecoverCalendar",payload,remaining);
+    }
+
+    private String evaluateInput(String receiver, InputStream payload, Remaining remaining) throws Exception {
         load("globalThis.nextglanceInput = ''; globalThis.nextglanceDecoder = new TextDecoder('utf-8', {ignoreBOM:true});", remaining);
         NativeProjectionChunks.send(payload, bytes -> {
             remaining.get();
@@ -71,7 +79,7 @@ final class NativeJavascriptRuntime implements AutoCloseable {
             load("android.consumeNamedDataAsArrayBuffer('" + name + "').then(bytes => {" +
                     "globalThis.nextglanceInput += nextglanceDecoder.decode(bytes); return ''; })", remaining);
         });
-        String expression = "nextglanceBackground((() => { const text = nextglanceInput;" +
+        String expression = receiver+"((() => { const text = nextglanceInput;" +
                 " delete globalThis.nextglanceInput; return JSON.parse(text); })()).then(JSON.stringify)";
         return isolate.evaluateJavaScriptAsync(expression).get(remaining.get(), TimeUnit.MILLISECONDS);
     }

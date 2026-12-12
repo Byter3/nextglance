@@ -17,9 +17,9 @@ h1,h2,p{margin:0}
 .float.glass{background:radial-gradient(ellipse at 2% 0%,color-mix(in srgb,var(--accent) 10%,transparent),transparent 52%),color-mix(in srgb,var(--surface) var(--coverage),transparent)}
 .float.night{--accent:#65b5ec;--surface:#172128;--text:#f1f5f7;--muted:#afc1cb;--border:#394853;color-scheme:dark}
 .float.compact{--hour:48px}
-header{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 12px;border-bottom:1px solid var(--line);-webkit-app-region:drag;user-select:none;background:color-mix(in srgb,var(--surface) 18%,transparent)}
-header img{border-radius:6px}.identity{flex:1;min-width:0}
-h1{font-size:15px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}header p{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.float>header{display:flex;align-items:center;gap:10px;padding:8px 8px 8px 12px;border-bottom:1px solid var(--line);-webkit-app-region:drag;user-select:none;background:color-mix(in srgb,var(--surface) 18%,transparent)}
+.float>header img{border-radius:6px}.identity{flex:1;min-width:0}
+h1{font-size:15px;line-height:1.35;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.float>header p{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 nav,.tools,.display-actions,.section-bar,.section-bar span,.item-heading,.item-meta,.item-meta small,.event-label,.event-lanes button,.axis>strong,.month-grid button,.tool-button,.itinerary-row,.more{display:flex;align-items:center}
 nav{gap:2px;-webkit-app-region:no-drag}
 nav button,.tool-button,.event-label button,.inline,.more{background:transparent;border:0}
@@ -127,3 +127,5 @@ h2 small{margin-left:auto;color:var(--muted);font-size:11px}
 @media(min-width:700px){.compact .board section{flex-basis:190px}}
 @media(forced-colors:active),(prefers-reduced-transparency:reduce){.float.glass{background:var(--surface)}}
 @media(forced-colors:active){.panel,.item,.booking,.cal-mark{border:1px solid CanvasText}.rail .bar,.rail .milestone,.timeline-now,.now-time{forced-color-adjust:none}.month-grid button[aria-pressed=true],.today{outline:1px solid Highlight}}
+
+.capture-notice{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:6px 12px;color:var(--text);background:var(--panel)}.capture-notice button{color:inherit;border:0;background:transparent}

@@ -530,10 +530,10 @@ const handlers = {
     const record = readableRecord(input, 'deck')
     return rememberAttachments(record, await client.readDeckAttachments(record))
   },
-  readDeckComments: createDeckCommentsHandler(() => {
+  ...Object.fromEntries(['readDeckComments','createDeckComment','readDeckCommentAvatar'].map(name=>[name,createDeckCommentsHandler(()=>{
     requireLiveConnection()
-    return {store, client}
-  }),
+    return {store,client}
+  },name)])),
   attachDeckFile: async input => {
     inputObject(input)
     const record = currentRecord(input.id, 'deck')
@@ -704,11 +704,12 @@ const handlers = {
     const collection=currentCollection(record.collectionId,'calendar')
     const details = normalizeEventDetails(input)
     const dates = input.start !== undefined || input.end !== undefined
+    if(input.recurrenceScope!==undefined&&!['series','occurrence'].includes(input.recurrenceScope))throw Error('Choose a valid recurring event scope.')
     const start = dates ? boundedString(input.start, 'Event start', 80) : undefined, end = dates ? boundedString(input.end, 'Event end', 80) : undefined
     if (dates && (!Number.isFinite(Date.parse(start)) || !Number.isFinite(Date.parse(end)) || Date.parse(end) <= Date.parse(start))) throw new Error('Choose an end after the event start.')
     if (input.allDay !== undefined && typeof input.allDay !== 'boolean') throw new Error('Choose a valid event date mode.')
     const attendees=input.attendees===undefined?{}:{attendees:normalizeEventAttendees(input.attendees)}
-    return commitSourceEdit(record, await client.updateEvent({ id: record.id, ...details,...attendees, ...(dates ? {start, end} : {}), ...(input.allDay !== undefined ? {allDay: input.allDay} : {}), ...(input.etag !== undefined ? {etag: input.etag} : {}) }, record,collection))
+    return commitSourceEdit(record, await client.updateEvent({ id: record.id, ...details,...attendees, ...(input.recurrenceScope!==undefined?{recurrenceScope:input.recurrenceScope}:{}), ...(dates ? {start, end} : {}), ...(input.allDay !== undefined ? {allDay: input.allDay} : {}), ...(input.etag !== undefined ? {etag: input.etag} : {}) }, record,collection))
   },
   respondToEvent: async input => {
     inputObject(input)
@@ -763,23 +764,27 @@ function installBridge() {
   for (const [name, handler] of Object.entries(handlers)) ipcMain.handle(`nextspace:${name}`, async (event, ...args) => {
     if (!trustedSender(event, window?.webContents, entryUrl)) throw new Error('This page is not allowed to access the workspace.')
     const generation = ['beginLogin', 'connect', 'disconnect'].includes(name) ? loginFlows.begin() : undefined
-    const dateOwner = name === 'updateRecordDates' || name === 'refreshRecordForEdit' ? {store,client} : undefined
+    const requestOwner = ['updateRecordDates','refreshRecordForEdit','readDeckComments','createDeckComment','readDeckCommentAvatar','updateEvent'].includes(name) ? {store,client} : undefined
     const operation = operations.run(async () => {
       try {
-        if (dateOwner && (store !== dateOwner.store || client !== dateOwner.client)) throw new Error('The active account changed. Your draft was kept.')
+        if (requestOwner && (store !== requestOwner.store || client !== requestOwner.client)) throw new Error('The active account changed. Your draft was kept.')
         return await (name === 'beginLogin' ? handler(args[0], generation) : handler(...args))
       }
       catch (error) {
+        if (name === 'readDeckComments') {
+          const {cardCommentReadFailure} = await import('@nextspace/core/card-comments.mjs')
+          return {discussionReadError: cardCommentReadFailure(error)}
+        }
         // Native fs errors can contain paths; network errors can contain headers. Only known safe messages reach the UI.
         if (error.code && ['EACCES', 'EPERM', 'ENOSPC', 'ENOENT', 'EROFS', 'EIO'].includes(error.code)) throw new Error('The local workspace could not be saved or read. Check available disk space and folder permissions. Existing data was preserved.')
         const message = typeof error.message === 'string' ? error.message : 'The action could not finish. Please try again.'
         if (/authorization|basic [a-z0-9+/=]+|password[=:]|token[=:]/i.test(message)) throw new Error('The Nextcloud request failed. Check your connection and sign in again if necessary.')
         // Electron drops custom Error properties on invoke and contextBridge.
-        // Only a sanitized, known date conflict crosses as structured data.
+        // Keep the native date editor's conflict category across the bridge.
         if (name === 'updateRecordDates' && error.code === 'CONFLICT') return {dateEditConflict:true,message:message.slice(0,1200)}
         throw new Error(message.slice(0, 1200))
       }
-    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'checkTimeline', 'refreshTimeline', 'readCalendarWindow', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readDeckComments', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
+    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'checkTimeline', 'refreshTimeline', 'readCalendarWindow', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readDeckComments', 'readDeckCommentAvatar', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
     return operation
   })
 }

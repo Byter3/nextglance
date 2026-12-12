@@ -12,6 +12,11 @@ final class NativeSyncPolicy {
     static final long CACHE_BYTES = 256L * 1024 * 1024;
     static final int DAV_BYTES = 2 * 1024 * 1024, RESPONSE_BYTES = 24 * 1024 * 1024;
     static final long REQUEST_MILLIS = 45_000, JOB_MILLIS = 90_000;
+    static long publicationDeadline(String kind,long started,long downloaded) {
+        return "dav".equals(kind)
+                ? Math.min(started + 2 * JOB_MILLIS, downloaded + JOB_MILLIS)
+                : started + JOB_MILLIS;
+    }
     private static final List<Double> SYNC_INTERVALS = List.of(0d, 15d, 30d, 60d, 240d, 360d);
     record Settings(int caldavMinutes, int deckMinutes, boolean wifiOnly) {
         static Settings defaults() { return new Settings(360, 360, false); }

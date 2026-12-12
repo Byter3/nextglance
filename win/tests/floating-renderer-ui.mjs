@@ -5,7 +5,6 @@ import {chromium} from 'playwright'
 import {createServer} from 'vite'
 import {plannerFixture} from '../../tests/fixtures.mjs'
 import {floatingWindowConfig} from '@nextspace/core/floating-windows.mjs'
-import {captureOptions} from '../electron/floating-capture.mjs'
 import {projectFloatingWindows} from '@nextspace/core/widgets.mjs'
 import {setSubtaskParent} from '@nextspace/core/subtasks.mjs'
 
@@ -47,14 +46,13 @@ try {
     else foldedGroups.delete(id)
     return dataset('list',{},[...foldedGroups])
   })
-  await page.exposeFunction('composeOptions',config=>captureOptions(state,{config,options:{accountKey:key,now:instant,locale:'en-GB',timeZone:'UTC'}}))
   await page.addInitScript(payload=>{
     let current=payload,listener
     window.updateFixture=value=>{current=value;listener?.(value)}
     window.intents=[]
     window.floatingView={read:async()=>current,subscribe:fn=>{listener=fn;return()=>{listener=undefined}},
       openInPlanner:async id=>window.intents.push(id),openDate:async date=>window.intents.push(date),
-      captureOptions:()=>window.composeOptions(current.config),captureSave:async(_generation,draft)=>{window.intents.push(draft);return {queued:false}},configure:async()=>window.intents.push('configure'),setPinned:async()=>{},close:async()=>{},
+      openCapture:async(kind,generation)=>window.intents.push({kind,generation}),configure:async()=>window.intents.push('configure'),setPinned:async()=>{},close:async()=>{},
       setListGroupCollapsed:async(id,folded)=>window.updateFixture(await window.foldListGroup(id,folded))}
   },dataset('calendar'))
   await page.goto('http://127.0.0.1:'+server.httpServer.address().port+'/floating.html')
@@ -74,15 +72,8 @@ try {
   await page.locator('.dates button').click()
   assert.ok((await readIntents()).includes(today))
   await page.getByRole('button',{name:'New item'}).click()
-  await page.getByRole('button',{name:'Deck card',exact:true}).click()
-  const capture=page.getByRole('dialog',{name:'Create an item'})
-  await capture.getByLabel('Title',{exact:true}).fill('Fixture card')
-  const board=capture.getByLabel('Deck board')
-  await board.selectOption({index:1})
-  await capture.getByRole('button',{name:'Create card'}).click()
-  await capture.waitFor({state:'hidden'})
-  assert.equal((await readIntents()).at(-1).title,'Fixture card')
-  assert.equal((await readIntents()).at(-1).type,'card')
+  assert.deepEqual((await readIntents()).at(-1),{kind:'event',generation:dataset('calendar').config.generation})
+  assert.equal(await page.getByRole('dialog',{name:'Create an item'}).count(),0)
   await page.getByRole('button',{name:'Configure window'}).click()
   assert.ok((await readIntents()).includes('configure'))
 

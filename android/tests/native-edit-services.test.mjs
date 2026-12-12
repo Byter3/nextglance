@@ -105,8 +105,14 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
     if(url===`${dav}systemtags-relations/files/7/9`&&input.method==='DELETE'){f.tags=f.tags.filter(tag=>tag.id!=='9');return new Response(null,{status:204})}
     if(url.endsWith('/deck/api/v1.0/boards?details=true'))return Response.json([{id:1,title:'Board',labels:f.labels,permissions:{PERMISSION_EDIT:!f.denyDeckEdit}}])
     if(new URL(url).pathname.endsWith('/ocs/v2.php/apps/deck/api/v1.0/cards/3/comments')){
+      if(input.method==='POST'){
+        const row={id:7,objectId:3,actorType:'users',actorId:'reviewer',actorDisplayName:'Reviewer',creationDateTime:'2030-06-01T15:15:00Z',message:JSON.parse(input.body).message}
+        f.comments=[row,...(f.comments||[])]
+        return Response.json({ocs:{meta:{status:'ok',statuscode:200},data:row}})
+      }
       return Response.json({ocs:{meta:{status:'ok',statuscode:200},data:f.comments||[]}})
     }
+    if(new URL(url).pathname.endsWith('/index.php/avatar/reviewer/64'))return new Response(Uint8Array.from([137,80,78,71,13,10,26,10]),{headers:{'Content-Type':'image/png'}})
     if(url.endsWith('/deck/api/v1.0/boards/1'))return Response.json({id:1,title:'Board',labels:f.labels,permissions:{PERMISSION_EDIT:!f.denyDeckEdit}})
     if(url.endsWith('/deck/api/v1.0/boards/1/stacks'))return Response.json([{id:2,title:'Doing',cards:[f.card,...f.extraCards].filter(card=>card.stackId===2)},{id:6,title:'Done',cards:[f.card].filter(card=>card.stackId===6)}])
     if(url.endsWith('/deck/api/v1.0/boards/1/stacks/2'))return Response.json({id:2,boardId:1,title:'Doing'})
@@ -211,6 +217,13 @@ for (const [host,isNative,davReadMode] of [['direct',true,'report'],['Files',tru
     assert.ok(!JSON.stringify([...f.cacheValues.values()]).includes('Frame looks good.'))
     await assert.rejects(f.api.readDeckComments({id:f.record('note').id}),{code:'UNAVAILABLE'})
     assert.equal(commentCalls().length,1)
+    const posted=await f.api.createDeckComment({id:card.id,message:'Ready for review.'})
+    assert.equal(posted.message,'Ready for review.')
+    assert.equal(commentCalls().filter(call=>call.method==='POST').length,1)
+    const {dataUrl}=await f.api.readDeckCommentAvatar({id:card.id,actorId:'reviewer'})
+    assert.equal(dataUrl,'data:image/png;base64,iVBORw0KGgo=')
+    assert.ok(!JSON.stringify([...f.cacheValues.values()]).includes('Ready for review.'))
+    await assert.rejects(f.api.createDeckComment({id:f.record('note').id,message:'Unavailable'}),{code:'UNAVAILABLE'})
   })
 }
 
@@ -228,6 +241,22 @@ test('a held comments read does not block disconnect or deliver the previous acc
   assert.equal((await f.api.disconnect()).connection.connected,false)
   release.resolve()
   await assert.rejects(read,{code:'CANCELLED'})
+})
+
+test('a lost comment response keeps one native post and adds no replayable edit',async t=>{
+  const f=await fixture({isNative:true,durable:true,readonlyBoard:true});t.after(f.close)
+  const request=f.native.request
+  f.native.request=async input=>{
+    const result=await request(input)
+    if(input.method==='POST' && new URL(input.url).pathname.endsWith('/comments'))throw Object.assign(new Error('Lost response'),{code:'NETWORK'})
+    return result
+  }
+  await assert.rejects(f.api.createDeckComment({id:f.record('card').id,message:'Check delivery.'}))
+  assert.equal(f.comments.length,1)
+  assert.equal(f.pendingNative.size,0)
+  const result=await f.api.readDeckComments({id:f.record('card').id})
+  assert.equal(result.comments[0].message,'Check delivery.')
+  assert.equal(f.comments.length,1)
 })
 
 test('Android controller closes between durable save and upload, then adopts the confirmed edit once',async t=>{
@@ -1032,6 +1061,12 @@ test('editing a series from an occurrence durably replaces projected details wit
   f.api.dispose();f.api=f.create()
   const restored=await f.api.getState()
   for(const previous of occurrences)assert.equal(restored.records.find(record=>record.id===previous.id)?.title,'Project briefing')
+  await f.api.refresh()
+  const member=(await f.api.getState()).records.find(record=>record.id===selected.id)
+  const one=await f.api.updateEvent({id:member.id,etag:member.etag,title:'One briefing',recurrenceScope:'occurrence'})
+  assert.equal(one.records.find(record=>record.id===member.id)?.title,'One briefing')
+  assert.equal(one.records.find(record=>record.id===occurrences[0].id)?.title,'Project briefing')
+  assert.match(f.sources.get(href).body,/RECURRENCE-ID/)
 })
 
 test('scheduling attendees freeze in journal while absent legacy input retains its exact fingerprint',()=>{

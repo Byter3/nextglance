@@ -20,13 +20,27 @@ export function notePreviewRuns(body) {
   let remaining=240
   function append(text,style={}){
     if(!text || !remaining)return
-    const part=text.slice(0,remaining)
-    runs.push({text:part,...style})
-    remaining-=part.length
+    const slice=text.slice(0,remaining)
+    const part=slice.replace(/[\uD800-\uDBFF]$/,'')
+    if(part)runs.push({text:part,...style})
+    remaining-=slice.length
   }
-  let heading=false
+  let heading=false, itemMarker=''
+  const lists=[]
   for(const token of tokens){
     if(!remaining)break
+    if(token.type==='bullet_list_open')lists.push(null)
+    if(token.type==='ordered_list_open')lists.push(Number(token.attrGet('start')||1))
+    if(token.type==='bullet_list_close'||token.type==='ordered_list_close')lists.pop()
+    if(token.type==='list_item_open'){
+      const last=lists.length-1
+      if(lists[last]===null)itemMarker='• '
+      else {
+        itemMarker=String(lists[last])+'. '
+        lists[last]++
+      }
+    }
+    if(token.type==='list_item_close')itemMarker=''
     if(token.type==='heading_open')heading=true
     if(token.type==='heading_close')heading=false
     if(token.type==='fence'||token.type==='code_block'){
@@ -35,7 +49,15 @@ export function notePreviewRuns(body) {
     }
     if(token.type!=='inline')continue
     if(runs.length)append('\n')
-    let strong=false,em=false,highlight
+    if(itemMarker){
+      const check=/^\[([ xX])\](?: |$)/.exec(token.children?.[0]?.type==='text'?token.children[0].content:'')
+      if(check){
+        append(check[1]===' '?'☐ ':'☑ ')
+        token.children[0].content=token.children[0].content.slice(check[0].length)
+      }else append(itemMarker)
+      itemMarker=''
+    }
+    let strong=false,em=false,link=false,strike=false,highlight
     for(const word of token.children||[]){
       if(!remaining)break
       switch(word.type){
@@ -43,11 +65,15 @@ export function notePreviewRuns(body) {
         case 'strong_close':strong=false;break
         case 'em_open':em=true;break
         case 'em_close':em=false;break
+        case 'link_open':link=true;break
+        case 'link_close':link=false;break
+        case 's_open':strike=true;break
+        case 's_close':strike=false;break
         case 'note_highlight_open':highlight=word.attrGet('data-color');break
         case 'note_highlight_close':highlight=undefined;break
         case 'softbreak':case 'hardbreak':append('\n');break
         case 'text':case 'code_inline':case 'image':
-          append(word.content,{...(heading||strong?{bold:true}:{}),...(em?{italic:true}:{}),...(highlight?{highlight}:{}),...(word.type==='code_inline'?{code:true}:{})})
+          append(word.content,{...(heading||strong?{bold:true}:{}),...(em?{italic:true}:{}),...(link?{link:true}:{}),...(strike?{strike:true}:{}),...(highlight?{highlight}:{}),...(word.type==='code_inline'?{code:true}:{})})
           break
       }
     }
@@ -86,20 +112,24 @@ function normalizedTokens(tokens){
     const type=token.type==='softbreak'?'hardbreak':token.type
     const attrs=(token.attrs||[]).filter(([name,value])=>!(name==='start'&&String(value)==='1')).sort(([a],[b])=>a.localeCompare(b))
     const content=token.children?undefined:token.type==='text'?token.content.replace(/^\[[xX]\](?=\s|$)/,'[x]'):token.content
-    return {type,tag:token.tag,nesting:token.nesting,attrs,content,info:token.info||'',children:token.children?normalizedTokens(token.children):undefined}
+    // markdown-it marks only auto-detected links with info="auto". Tiptap
+    // serializes the same link as [label](href). Its children and attributes
+    // retain the displayed label, destination and optional title.
+    const info=token.info==='auto'&&(type==='link_open'||type==='link_close')?'':token.info||''
+    return {type,tag:token.tag,nesting:token.nesting,attrs,content,info,children:token.children?normalizedTokens(token.children):undefined}
   })
 }
 
 /** A conservative guard: fall back to source when rich editing could discard meaning. */
 export function markdownVisualIssue(body){
   const source=String(body??''),env={},tokens=parser.parse(source,env)
-  if(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(source))return 'This description contains front matter. Use Markdown source to preserve it.'
-  if(env.references&&Object.keys(env.references).length)return 'This description uses reference links. Use Markdown source to preserve their definitions.'
+  if(/^---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/.test(source))return 'Front matter is preserved in the original Markdown below.'
+  if(env.references&&Object.keys(env.references).length)return 'Reference links and their definitions are preserved in the original Markdown below.'
   const visit=items=>{
     for(const token of items){
-      if(token.type==='image')return 'This description contains an image. Use Markdown source to preserve its reference.'
-      if(token.type==='text'&&(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s|\/?>)/.test(token.content)||/<!--/.test(token.content)))return 'This description contains HTML or custom tags. Use Markdown source to preserve them.'
-      if(token.type==='text'&&/\[\^[^\]]+\]|^:::[\w-]|\$\$/.test(token.content))return 'This description uses custom Markdown syntax. Use Markdown source to preserve it.'
+      if(token.type==='image')return 'Image references are preserved in the original Markdown below.'
+      if(token.type==='text'&&(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s|\/?>)/.test(token.content)||/<!--/.test(token.content)))return 'HTML and custom tags are preserved in the original Markdown below.'
+      if(token.type==='text'&&/\[\^[^\]]+\]|^:::[\w-]|\$\$/.test(token.content))return 'Custom syntax is preserved in the original Markdown below.'
       if(token.children){const issue=visit(token.children);if(issue)return issue}
     }
     return ''

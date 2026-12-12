@@ -21,6 +21,7 @@ import {mergeBackgroundState,reuseUnchangedState} from '@nextspace/core/backgrou
 import {creationRequiresRemote,isDeviceViewPatch,plannerNavigationAvailable} from '@nextspace/core/view-updates.mjs'
 import {hasSavedSourceRead,sourceReadLabel,syncPresentationState} from '@nextspace/core/cached-sources.mjs'
 import {canRefreshSources,sourceConnectionLabel} from '@nextspace/core/source-refresh.mjs'
+import {ipcNetworkFailureMessage} from '@nextspace/core/connection-failure.mjs'
 import {pendingUploadSummary,syncNotice,syncNoticePresentation} from '@nextspace/core/sync-notice.mjs'
 import SyncNotice from './SyncNotice.vue'
 import SyncPreferences from './SyncPreferences.vue'
@@ -54,7 +55,7 @@ import type {EventEditorChanges} from '@nextspace/core/event-editor.mjs'
 import {calendarPeriod,calendarPeriodDays,shiftCalendarAnchor,normalizeCalendarMode,type CalendarMode} from '@nextspace/core/calendar-period.mjs'
 import {CloudAlert,CloudUpload,CloudOff,CalendarSearch,MoreVertical} from 'lucide-vue-next'
 import { deckDependencyConfirmed, deckDependencyPair, deckDependencyProblem, pendingDeckDependencies } from '@nextspace/core/deck-dependencies.mjs'
-import { normalizeColor, tagColorKey } from '@nextspace/core/record-presentation.mjs'
+import { boardItemColor, tagColorKey } from '@nextspace/core/record-presentation.mjs'
 import {listDueGroups,listDateValue,listPageRecords,visibleListGroups} from '@nextspace/core/list-groups.mjs'
 import './list-groups.css'
 import {localDay} from '@nextspace/core/planner.mjs'
@@ -81,6 +82,7 @@ const NoteConflictReview=deferredComponent(()=>import('./NoteConflictReview.vue'
 import StatusSelect from './StatusSelect.vue'
 import NativeResourcesPanel from './NativeResourcesPanel.vue'
 import DeckCommentsPanel from './DeckCommentsPanel.vue'
+import DeckAssignees from './DeckAssignees.vue'
 import {canReadCardComments} from '@nextspace/core/card-comments.mjs'
 import './notes-resources.css'
 import DependencyPanel from './DependencyPanel.vue'
@@ -378,7 +380,13 @@ const connected=computed(()=>Boolean(state.value?.connection.connected))
 const plannerRetryReady=computed(()=>Boolean(api.syncWorkspace)&&plannerSyncReady({connection:state.value?.connection,online:networkOnline.value,restoring:deviceSync.value?.restoring,syncing:syncing.value||deviceSync.value?.plannerSyncing,busy:busy.value||capturing.value||loginWaiting.value,protectedChanges:Boolean(saving.value||sourceSaving.value||resourceBusy.value||noteLinkBusy.value||modal.value&&modal.value!=='settings'||editingNote.value||inspectorDirty.value||sourceFailures.value.length||saveError.value)}))
 const hasSavedAccount=computed(()=>Boolean(state.value?.connection.serverUrl&&state.value?.connection.username))
 const sourceAuthorized=computed(()=>canRefreshSources(state.value?.connection))
-const canReadSelectedComments=computed(()=>Boolean(api.readDeckComments)&&sourceAuthorized.value&&!accountChanging.value&&!loginWaiting.value&&canReadCardComments(state.value,selected.value))
+const canReadSelectedCard=computed(()=>sourceAuthorized.value&&!accountChanging.value&&!loginWaiting.value&&canReadCardComments(state.value,selected.value))
+const canReadSelectedComments=computed(()=>Boolean(api.readDeckComments)&&canReadSelectedCard.value)
+const canLoadAssigneeAvatars=computed(()=>{
+  const deck=state.value?.statuses.find(status=>status.source==='deck')
+  const unreachable=deck?.state==='error'&&(deck.errorCode==='NETWORK'||deck.errorCode==='TIMEOUT')
+  return networkOnline.value&&canReadSelectedCard.value&&!unreachable
+})
 const sourceRefreshReady=computed(()=>canRefreshSources(state.value?.connection,{networkOnline:networkOnline.value}))
 const dark=computed(()=>{const mode=state.value?.workspace.appearance.mode;const inherited=state.value?.theme?.mode;return mode==='dark'||mode!=='light'&&(inherited==='dark'||inherited!=='light'&&systemDark.value)})
 const primary=computed(()=>safeColor(state.value?.theme?.color)||'#0082c9')
@@ -508,7 +516,7 @@ const scopeCollections=computed(()=>state.value?.collections.filter(c=>!scopeSea
 const dateTitle=computed(()=>now.value.toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric'}))
 const contextIds=computed(()=>new Set(model.value?.contextRecordIds||[]))
 function msg(err:unknown){
-  if(err instanceof Error)return err.message
+  if(err instanceof Error)return ipcNetworkFailureMessage(err.message) || err.message
   if(err&&typeof err==='object'&&'code' in err&&err.code==='CONFLICT'&&'message' in err&&typeof err.message==='string')return err.message
   return 'The operation could not finish. Try again.'
 }
@@ -856,7 +864,10 @@ async function saveSpaceDefinition(next:Workspace){
 }
 const recordPresentation=createRecordPresentation({collections:()=>state.value?.collections||[],workspace:()=>state.value?.workspace,fallback:()=>primary.value})
 function sourceColorFor(record:WorkspaceRecord){return recordPresentation.sourceColorFor(record)}
-function colorFor(record:WorkspaceRecord){return noteColor(record,state.value?.workspace)||normalizeColor(record.color)||safeColor(state.value?.workspace.appearance.calendarColors[record.collectionId||''])||sourceColorFor(record)}
+function colorFor(record:WorkspaceRecord){
+  if(record.kind==='note')return noteColor(record,state.value?.workspace)||'var(--muted)'
+  return boardItemColor(record,state.value?.workspace,sourceColorFor(record))
+}
 function setNoteColor(record:WorkspaceRecord,value:string){
   if(record.kind!=='note'||!state.value||metadataLocked.value)return
   state.value.workspace.properties=withNoteColor(state.value.workspace.properties,record,value)
@@ -887,8 +898,10 @@ async function openEventEditor(){const record=selected.value;if(!record||!canEdi
 async function saveEvent(input:EventEditorChanges){
   const record=state.value?.records.find(item=>item.id===input.id);if(!record||!canEditEvent(record)||!api.updateEvent)return
   const patch:Partial<WorkspaceRecord>={}
-  for(const key of ['title','start','end','allDay','location','reminders','busy'] as const)if(key in input)Object.assign(patch,{[key]:input[key]})
-  if('description' in input)patch.body=input.description
+  if(input.recurrenceScope!=='series'||!record.eventSeries?.masterDetails){
+    for(const key of ['title','start','end','allDay','location','reminders','busy'] as const)if(key in input)Object.assign(patch,{[key]:input[key]})
+    if('description' in input)patch.body=input.description
+  }
   error.value='';const okay=await saveSourceEdit(record.id,patch,()=>api.updateEvent!(input))
   if(okay){componentDraftDirty.value=false;modal.value=null;if(!pendingNativeEdits.value.some(edit=>edit.recordId===record.id&&edit.operation==='updateEvent'))notify('Event saved in Nextcloud')}else error.value=sourceFailures.value.find(item=>item.id===record.id)?.message||'Could not save. Your draft is kept.'
 }
@@ -2296,7 +2309,7 @@ onBeforeUnmount(()=>{unmounted=true;preferenceSync?.close();clearTimeout(prefere
         </div>
         <div v-if="!state.workspace.spaces.length" class="sidebar-empty"><p>Bring your calendars, boards and task lists together.</p><button class="text-button" @click="openScope('space')"><Plus :size="13"/>Create your first Space</button></div>
       </nav>
-      <div class="sidebar-bottom"><button v-if="api.listFloatingWindows&&!props.mobileHost&&!props.sessionHost&&state?.connection.username" class="sidebar-main" @click="showFloatingSettings()"><Layers :size="17"/><span>Floating windows</span></button><div class="source-summary"><span class="connection-dot" :class="{online:connected&&networkOnline}"></span><div><strong>{{connectionLabel}}</strong><small>{{connected?`${connectedSources} sources available`:state?.connection.username||'Your data stays on your server'}}</small></div></div><button class="sidebar-settings" @click="openSettings()"><Settings2 :size="17"/><span>Settings & connection</span><span v-if="sourceIssues.length" class="issue-count">{{sourceIssues.length}}</span></button><div class="sidebar-save"><span :class="{'save-warning':saveError}">{{saving?'Saving…':saveError?'Changes not saved':cloudStatus}}</span><span>{{props.appVersion?`v${props.appVersion}`:'Development'}}</span></div></div>
+      <div class="sidebar-bottom"><button v-if="api.listFloatingWindows&&!props.mobileHost&&!props.sessionHost&&state?.connection.username" class="sidebar-main" @click="showFloatingSettings()"><Layers :size="17"/><span>Floating windows</span></button><div class="source-summary"><span class="connection-dot" :class="{online:connected&&networkOnline&&!sourceIssues.length}"></span><div><strong>{{connectionLabel}}</strong><small>{{connected?`${connectedSources} sources available`:state?.connection.username||'Your data stays on your server'}}</small></div></div><button class="sidebar-settings" @click="openSettings()"><Settings2 :size="17"/><span>Settings & connection</span><span v-if="sourceIssues.length" class="issue-count">{{sourceIssues.length}}</span></button><div class="sidebar-save"><span :class="{'save-warning':saveError}">{{saving?'Saving…':saveError?'Changes not saved':cloudStatus}}</span><span>{{props.appVersion?`v${props.appVersion}`:'Development'}}</span></div></div>
     </aside>
     <main ref="appMain" class="app-main">
       <header class="app-topbar">
@@ -2406,12 +2419,15 @@ onBeforeUnmount(()=>{unmounted=true;preferenceSync?.close();clearTimeout(prefere
         <p v-if="selectedLocation" class="inspector-location">{{selectedLocation}}</p><p v-if="contextIds.has(selected.id)" class="field-hint scope-linked-context"><Link2 :size="13"/>Linked context · this source is outside the selected view.</p>
         <ItemAppearanceEditor compact v-if="['card','task','event'].includes(selected.kind)" ref="appearanceEditor" :key="selected.id" :record="selected" :records="state.records" :collections="state.collections" :collection="state.collections.find(c=>c.id===selected?.collectionId)" :workspace="state.workspace" :source-color="sourceColorFor(selected)" :busy="appearanceSaving" :disabled="!sourceWritable(selected.source,'updateRecordAppearance')" :error="appearanceError" :save-changes="saveAppearance" :save-tag-colors="saveTagColors" :create-native-tag="selected.kind==='card'&&sourceWritable('deck','createDeckLabel')?createBoardTag:undefined" @discard="discardAppearance" @dirty="appearanceDirty=$event"/>
         <template v-else><Teleport v-if="inspectorContentReady&&selected.kind==='note'" :to="expandedNoteTagsHost||'body'" :disabled="modal!=='note-editor'||!expandedNoteTagsHost"><NoteTagsEditor ref="noteTagsEditor" :key="selected.id" :tags="selected.tagDetails||[]" :options="noteTagChoices" :suggestions="noteSuggestions" :disabled="selected.readonly||!sourceWritable('notes','setNoteTags')" :busy="noteTagsLoading" :error="noteTagsError" :save-changes="saveNoteTags" @dirty="noteTagsDirty=$event" @discard="discardNoteTags"/></Teleport><button v-if="selected.kind==='note'&&noteTagsError" class="text-button" @click="loadNoteTags">Reload note tags</button></template>
-        <div v-if="selected.kind==='note'" class="calendar-color-setting"><label>Note color <input type="color" :value="noteColor(selected,state.workspace)||primary" :disabled="metadataLocked" @change="setNoteColor(selected,($event.target as HTMLInputElement).value)"/></label><button v-if="noteColor(selected,state.workspace)" type="button" class="text-button" :disabled="metadataLocked" @click="setNoteColor(selected,'')">Reset color</button></div>
+        <div v-if="selected.kind==='note'" class="calendar-color-setting"><label>Note color <input type="color" :value="noteColor(selected,state.workspace)||'#808080'" :disabled="metadataLocked" @change="setNoteColor(selected,($event.target as HTMLInputElement).value)"/></label><button v-if="noteColor(selected,state.workspace)" type="button" class="text-button" :disabled="metadataLocked" @click="setNoteColor(selected,'')">Reset color</button></div>
         <LinkedJump v-if="['task','card','event'].includes(selected.kind)" class="selected-item-jump" :record-id="selected.id" :title="selected.title" :view="settings.view" @jump="jumpLinked"/>
         <div v-if="selected.kind==='task'||selected.kind==='card'||selected.kind==='event'" class="detail-properties">
           <div v-if="selected.kind==='card'" class="inspector-status-field"><span>Deck stack</span><StatusSelect v-if="selectedDeck?.stacks?.length" :options="statusOptions(selected)" :model-value="selected.stackId||''" label="Deck stack" :title="'Board column: '+mappedStatus(selected).title" :disabled="!canEditNative(selected,'moveCard')" @update:model-value="moveCard(selected.id,$event)"/><strong v-else class="inspector-status-control" :style="statusControlStyle(selected)" :title="'Board column: '+mappedStatus(selected).title">{{statusLabel(selected)}}</strong></div>
           <div v-if="selected.kind==='task'" class="inspector-status-field"><span>Status</span><StatusSelect :options="statusOptions(selected)" :model-value="nativeStatus(selected)||'NEEDS-ACTION'" label="Task status" :title="'Board column: '+mappedStatus(selected).title" :disabled="!canChangeTaskStatus(selected)" @update:model-value="changeTaskStatus(selected,$event)"/></div>
-          <div v-if="selected.kind==='card'"><span>Assigned to</span><strong>{{!selected.assignmentKnown?'Unknown — refresh Deck':selected.assigneeIds?.length?selected.assigneeIds.map(id=>id===state?.connection.username?'You':id).join(', '):selected.assignmentCount?'Group / team':'Unassigned'}}</strong></div>
+          <DeckAssignees v-if="selected.kind==='card' && selected.source==='deck'"
+            :key="JSON.stringify([inspectorAccount,selected.id,selected.collectionId,selected.assignmentKnown,selected.assigneeIds])"
+            :card="selected" :username="state.connection.username" :active="inspectorTab==='Details'"
+            :can-read="canLoadAssigneeAvatars" :read-avatar="api.readDeckCommentAvatar"/>
         </div>
         <p v-if="!selectedNativeEditingSupported" class="field-hint native-readonly-hint">Source editing is not available on this device yet. Open the item in Nextcloud to make changes.</p><p v-else-if="selected.kind==='task'&&taskReadOnly(selected)" class="field-hint">This task is read only here. Open it in Nextcloud to change its status.</p><p v-else-if="selected.kind==='task'&&!nativeOperationImplemented('updateTaskStatus')" class="field-hint">Task status changes are not available on this device yet.</p><p v-else-if="selected.kind==='task'&&!canChangeTaskStatus(selected)" class="field-hint">Connect and refresh Tasks to change its status.</p>
         <section v-if="inspectorContentReady||editingNote" class="inspector-section description-section">
@@ -2502,7 +2518,7 @@ onBeforeUnmount(()=>{unmounted=true;preferenceSync?.close();clearTimeout(prefere
       <CreateItemForm v-else-if="modal==='capture'" :key="captureKey" :collections="captureCollectionOptions" :quick-note="quickNote" :initial-folder="captureFolder" :initial-dependency="capturePeer?.link" :initial-tags="capturePeer?.tags" :restrict-folder="!freeNoteFolder" :list-note-tags="api.listNoteTags ? ()=>api.listNoteTags!() : undefined" :initial-type="captureType" :initial-range="captureRange" :initial-stack-id="widgetCapture?.config.creationDefaults.card?.stackId" :destinations="captureDestinations" :context-label="captureContextLabel" :dependency-records="captureDependencyRecords" :dependency-relations="relations" :tag-records="state.records" :tag-collections="state.collections" :deck-dependencies="sourceWritable('deck','setDeckDependency')" :available-types="captureTypeOptions" :can-submit="captureSubmitReady" :unavailable-hint="captureUnavailableHint" :busy="Boolean(capturing||busy&&!allowCachedCapture)" :error="error" @link="external" @submit="capture" @cancel="closeModal" @dirty="componentDraftDirty=$event"/>
       <CardTasksForm v-else-if="modal==='card-tasks'&&panelRecord" :background-checklist="checklistQueueReady" :pending-edits="state.pendingNativeEdits" :lookup="getCardTaskLookup" :key="cardTaskFormKey" :card="panelRecord" :workspace="state.workspace" :records="state.records" :relations="relations" :collections="cardTaskLists" :calendar-collections="state.collections" :destination="cardTaskDestination" :mode="cardTasksMode" :busy="busy||cardTaskBackground" :error="error" :progress="cardTaskProgress" @submit="submitCardTasks" @cancel="closeModal" @dirty="componentDraftDirty=$event" @link="external"/>
       <RecordDatesEditor v-else-if="modal==='dates'&&panelRecord" :key="panelRecord.id" :record="panelRecord" :records="state.records" :relations="relations" :busy="busy" :color-for="colorFor" :source-color-for="sourceColorFor" :tags-for="tagsFor" :error="error" @save="saveDates" @cancel="closeModal" @dirty="componentDraftDirty=$event"/>
-      <EventDetailsEditor v-else-if="modal==='edit-event'&&panelRecord" :key="panelRecord.id" :record="panelRecord" :records="state.records" :collections="state.collections" :workspace="state.workspace" :busy="Boolean(busy||sourceSaving)" :error="error" @save="saveEvent" @cancel="closeModal" @dirty="componentDraftDirty=$event"/>
+      <EventDetailsEditor v-else-if="modal==='edit-event'&&panelRecord" :key="panelRecord.id" :record="panelRecord" :records="state.records" :collections="state.collections" :workspace="state.workspace" :busy="Boolean(busy||sourceSaving)" :error="error" @save="saveEvent" @open-native="external" @cancel="closeModal" @dirty="componentDraftDirty=$event"/>
       <NoteConflictReview v-else-if="modal==='note-conflict'&&noteConflict" :draft="noteDraft" :current="noteConflict" :busy="noteConflictBusy" @back="backToNoteDraft" @use-current="useCurrentNote" @save-changes="saveReviewedNote" @link="external"/>
       <NoteEditorDialog v-else-if="modal==='note-editor'&&expandedContentKind" v-model="noteDraft" :kind="expandedContentKind" :busy="busy||noteConflictBusy" :error="contentError" :can-review="expandedContentKind==='note'&&Boolean(api.readNote)" @tags-host="expandedNoteTagsHost=$event" @review="reviewNoteConflict" @save="saveContent" @cancel="cancelContent" @collapse="modal=null" @link="external"/>
       <NoteLinkPicker v-else-if="modal==='relation'&&relationMode==='note'&&panelRecord" :key="panelRecord.id" :record="panelRecord" :records="state.records" :relations="relations" :busy="metadataLocked||noteLinkBusy" :error="error" :can-create="sourceWritable('notes','createNote')" :categories="noteCategories" :tags-for="tagsFor" :created-note="createdPickerNote" :api="api" :can-attach-files="canAttachDeck(panelRecord)" :can-attach-notes="panelRecord.kind!=='card'||canAttachDeck(panelRecord)" :can-upload-file="canAttachDeck(panelRecord,'uploadDeckAttachment')" :can-browse-files="sourceAvailable('deck')&&nativeOperationAvailable('listFiles')" @changed="adoptNativeResources();nativeResources?.reload()" @done="componentDraftDirty=false;modal=null;nativeResources?.reload()" @operation-busy="resourceBusy=$event" @add="addNotes" @create="createPickerNote" @cancel="closeModal" @dirty="componentDraftDirty=$event"/>

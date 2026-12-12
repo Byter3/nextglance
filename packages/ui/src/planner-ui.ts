@@ -42,7 +42,7 @@ export function inputDateTime(value?: string) {
   return `${dayKey(date)}T${String(date.getHours()).padStart(2,'0')}:${String(date.getMinutes()).padStart(2,'0')}`
 }
 export function excerpt(value?: string) { return (value || '').replace(/[#*_>`\[\]]/g, '').replace(/\s+/g, ' ').trim().slice(0,140) }
-export function safeColor(value?: string) { return value && /^#(?:[\da-f]{3}|[\da-f]{6}|[\da-f]{8})$/i.test(value) ? value : undefined }
+export { safeColor } from '@nextspace/core/record-presentation.mjs'
 
 type RGB = [number, number, number]
 function rgb(value: string): RGB | null {

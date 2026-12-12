@@ -1,5 +1,6 @@
 /** Framework-independent native-edit transport boundary. The source service still
  * resolves loaded records, checks permissions and performs field validation. */
+import {validDeckCommentMessage} from '@nextspace/core/card-comments.mjs'
 const MAX_BODY = 8 * 1024 * 1024
 const fail = (message, code = 'SECURITY') => Object.assign(new Error(message), {code})
 const bytes = value => new TextEncoder().encode(value).length
@@ -76,9 +77,16 @@ export function checkDeckDetachDeadline(account, target, method, deadlineAt, now
 export function checkNativeWrite(account, target, method, headers, body) {
   const path = relativePath(account, target), query = new URL(target).search
   const share=method==='POST'&&path==='ocs/v2.php/apps/files_sharing/api/v1/shares'&&query==='?format=json'
+  const comment=method==='POST'&&/^ocs\/v2\.php\/apps\/deck\/api\/v1\.0\/cards\/[1-9]\d{0,15}\/comments$/.test(path)&&query==='?format=json'
   const detach=method==='DELETE'&&detachMember.test(path)
-  if(query&&!share)throw fail('Unsupported native query parameters.')
+  if(query&&!share&&!comment)throw fail('Unsupported native query parameters.')
   if (body != null && (typeof body !== 'string' || bytes(body) > MAX_BODY)) throw fail('The native write exceeds its body limit.', 'LIMIT')
+  if(comment){
+    const data=objectBody(headers,body)
+    onlyFields(data,['message'],['message'])
+    if(!validDeckCommentMessage(data.message))throw fail('Invalid Deck comment.', 'VALIDATION')
+    return
+  }
 
   const deckCard = /^index\.php\/apps\/deck\/api\/v1\.0\/boards\/[1-9]\d*\/stacks\/[1-9]\d*\/cards\/[1-9]\d*\//
   if (['POST', 'DELETE'].includes(method) && new RegExp(deckCard.source + 'dependentCards/[1-9]\\d*$').test(path)) {

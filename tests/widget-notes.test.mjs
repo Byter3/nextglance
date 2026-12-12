@@ -30,6 +30,27 @@ test('a cold collection fetches eight visible summaries once across two windows 
   assert.deepEqual((await hydrateWidgetNotes({...args,visibleIds:['public-57','public-66']})).patches.map(row=>row.fileId),['57','66'])
 })
 
+test('a visible legacy excerpt is refreshed once with intact Markdown and only at the verified revision',async()=>{
+  const {state,records}=data(3)
+  const source='#### Outline\n\n1. Review\n2. [Reference](https://example.invalid/guide)'
+  state.records[0].noteExcerpt='#### Outline 1. Review 2. Reference'
+  state.records[1].noteExcerpt=''
+  state.records[2].body='Complete document'
+  let revision='other'
+  const reads=[]
+  const client={async readNote(row){reads.push(row.fileId);return {id:row.fileId,etag:revision,content:source}}}
+  const args={client,state,records,options,configs:[config(1)]}
+  assert.deepEqual((await hydrateWidgetNotes(args)).patches,[])
+  revision='v1'
+  const {patches}=await hydrateWidgetNotes(args)
+  assert.equal(patches.length,1)
+  assert.equal(patches[0].noteExcerpt,source)
+  assert.equal(patches[0].noteExcerptFormat,'markdown')
+  Object.assign(state.records[0],patches[0])
+  assert.deepEqual((await hydrateWidgetNotes(args)).patches,[])
+  assert.deepEqual(reads,['1','1'])
+})
+
 test('live tag filtering checks a tag once, before choosing note details, and handles remote additions/removals/deleted tags',async()=>{
   const {state,records}=data(12)
   const kept={id:'2',title:'Unrelated',assignable:true},old={id:'5',title:'Review',assignable:true},deleted={id:'6',title:'Deleted',assignable:true}

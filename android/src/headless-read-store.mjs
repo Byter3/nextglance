@@ -16,7 +16,7 @@ import {headlessArchiveParts} from './headless-archive-parts.mjs'
 import {createIndexedHeaderFields} from './indexed-source-header.mjs'
 
 /** Pure background transaction: existing foreground rules, no network or filesystem authority. */
-export async function prepareHeadlessReadStore(input, {project = projectHeadlessSources} = {}) {
+export async function prepareHeadlessReadStore(input, {project = projectHeadlessSources, offerRecovery} = {}) {
   const account = checkedAccount(input.account)
   if (!account || !Number.isFinite(input.now) || typeof input.seed !== 'string' || !/^[a-f0-9-]{36}$/.test(input.seed) || !['dav','deck','notes','widgets'].includes(input.kind)) throw new Error('Invalid background read transaction.')
   const key = cacheKey(account)
@@ -120,43 +120,66 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
     await cache.save(launchKey(account),launch);await cache.save(launchKey(account),launch)
     return {complete:true,denied:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence||0,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...optionalWidgets(saved)}
   }
-  const result = await project({account:{...account,accountKey:key},previous,workspace:planner.workspace,sources:input.kind==='dav'?['tasks','calendar']:[input.kind],snapshot:input.kind==='notes'?{...input.snapshot,noteTagMembership:input.noteTagMembership??[]}:input.snapshot,now:input.now,makeId,reconcile:false,retainPreviousOnFailure:false,includeMissingDavHrefs:input.kind==='dav',calendarHistoryDays})
-  if (!result.complete) return {complete:false,code:'PROJECTION_INCOMPLETE',writes:[],
-    ...(input.kind==='dav' && result.missingDavHrefs?.length ? {missingDavHrefs:result.missingDavHrefs} : {})}
-  // Replaying only changed bodies may return those rows after the reused
-  // rows. Retain the saved order for surviving IDs and append new rows.
-  const resolved = await metadata.reconcileRecords(result.records)
-  const byId = new Map(resolved.records.map(row=>[row.id,row]))
-  const records = []
-  for(const previousRow of previous.records){
-    const row=byId.get(previousRow.id)
-    if(row){records.push(row);byId.delete(row.id)}
-  }
-  for(const row of byId.values())records.push(row)
-  const reconciled = {...resolved,records}
-  const saved = {...previous,records:reconciled.records,collections:result.collections,statuses:result.statuses,acknowledgedSequence:previous.acknowledgedSequence || 0}
-  if(input.planNoteDetails && input.kind==='notes'){
-    const {widgetSnapshots=[]}=widgets(saved,reconciled)
-    const wanted=visibleWidgetNoteDetails(saved,input.widgetConfigs??[],widgetSnapshots)
-    return {accountKey:key,complete:true,noteDetailIds:wanted.map(record=>String(record.fileId)).filter(id=>/^[1-9]\d{0,15}$/.test(id)),writes:[]}
+  const snapshot=input.kind==='notes'?{...input.snapshot,noteTagMembership:input.noteTagMembership??[]}:input.snapshot
+  return publishSnapshot(snapshot,offerRecovery)
 
+  async function publishSnapshot(snapshot, onMissing) {
+    const result = await project({account:{...account,accountKey:key},previous,workspace:planner.workspace,sources:input.kind==='dav'?['tasks','calendar']:[input.kind],snapshot,now:input.now,makeId,reconcile:false,retainPreviousOnFailure:false,includeMissingDavHrefs:input.kind==='dav',calendarHistoryDays})
+    if (!result.complete) {
+      const missing=input.kind==='dav'?result.missingDavHrefs:undefined
+      if(missing?.length && onMissing){
+        const allowed=new Set(missing)
+        let pending=true
+        onMissing(resources=>{
+          if(!pending)throw new Error('The previous calendar pass has ended.')
+          pending=false
+          if(!Array.isArray(resources)||resources.length>allowed.size)throw new Error('Invalid background calendar recovery.')
+          const byHref=new Map((snapshot.resources||[]).map(resource=>[resource.href,resource]))
+          for(const resource of resources){
+            if(!allowed.delete(resource?.href))throw new Error('Unexpected background calendar resource.')
+            byHref.set(resource.href,resource)
+          }
+          if(allowed.size)return {complete:false,code:'PROJECTION_INCOMPLETE',writes:[]}
+          return publishSnapshot({...snapshot,resources:[...byHref.values()]})
+        })
+      }
+      return {complete:false,code:'PROJECTION_INCOMPLETE',writes:[],...(missing?.length?{missingDavHrefs:missing}:{})}
+    }
+    // Replaying only changed bodies may return those rows after the reused
+    // rows. Retain the saved order for surviving IDs and append new rows.
+    const resolved = await metadata.reconcileRecords(result.records)
+    const byId = new Map(resolved.records.map(row=>[row.id,row]))
+    const records = []
+    for(const previousRow of previous.records){
+      const row=byId.get(previousRow.id)
+      if(row){records.push(row);byId.delete(row.id)}
+    }
+    for(const row of byId.values())records.push(row)
+    const reconciled = {...resolved,records}
+    const saved = {...previous,records:reconciled.records,collections:result.collections,statuses:result.statuses,acknowledgedSequence:previous.acknowledgedSequence || 0}
+    if(input.planNoteDetails && input.kind==='notes'){
+      const {widgetSnapshots=[]}=widgets(saved,reconciled)
+      const wanted=visibleWidgetNoteDetails(saved,input.widgetConfigs??[],widgetSnapshots)
+      return {accountKey:key,complete:true,noteDetailIds:wanted.map(record=>String(record.fileId)).filter(id=>/^[1-9]\d{0,15}$/.test(id)),writes:[]}
+
+    }
+    if(input.kind==='dav'){
+      saved.calendarHistoryDays=calendarHistoryDays
+      if(result.davCheckpoint)saved.davCheckpoint=result.davCheckpoint
+      else delete saved.davCheckpoint
+    }
+    // Native job evidence records successful refresh time independently. An
+    // identical validated resource/checkpoint generation needs no archive
+    // replacement or invalidation of the indexed first paint.
+    let archiveParts
+    if (!sameSourceArchive(archive,saved)) {
+      const compact=compactSourceCache(saved,verifiedCompact)
+      const segmented=Array.isArray(input.segmentedSlots)&&input.segmentedSlots.length===2&&input.segmentedSlots.every(value=>typeof value==='boolean')
+      await cache.save(key,compact,segmented?{writeParts:async({slot,generation})=>{
+        archiveParts=headlessArchiveParts(compact,generation,slot,input.segmentedSlots[1-slot]?verifiedCompact:undefined)
+      }}:{})
+      await cache.save(launchKey(account),launchCheckpoint({...reconciled,...saved},key,{readOnly:true}))
+    }
+    return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...optionalWidgets(saved,reconciled)}
   }
-  if(input.kind==='dav'){
-    saved.calendarHistoryDays=calendarHistoryDays
-    if(result.davCheckpoint)saved.davCheckpoint=result.davCheckpoint
-    else delete saved.davCheckpoint
-  }
-  // Native job evidence records successful refresh time independently. An
-  // identical validated resource/checkpoint generation needs no archive
-  // replacement or invalidation of the indexed first paint.
-  let archiveParts
-  if (!sameSourceArchive(archive,saved)) {
-    const compact=compactSourceCache(saved,verifiedCompact)
-    const segmented=Array.isArray(input.segmentedSlots)&&input.segmentedSlots.length===2&&input.segmentedSlots.every(value=>typeof value==='boolean')
-    await cache.save(key,compact,segmented?{writeParts:async({slot,generation})=>{
-      archiveParts=headlessArchiveParts(compact,generation,slot,input.segmentedSlots[1-slot]?verifiedCompact:undefined)
-    }}:{})
-    await cache.save(launchKey(account),launchCheckpoint({...reconciled,...saved},key,{readOnly:true}))
-  }
-  return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...optionalWidgets(saved,reconciled)}
 }

@@ -19,7 +19,7 @@ parentPort.on('message',({id,snapshot,snapshotVersion,configs,options,intent,ope
       parentPort.postMessage({id,result:{spaces,sources,statuses,tags,projects}})
     }else {
       const pages=configs.length ? projectFloatingWindows(snapshot,configs,options) : []
-      parentPort.postMessage({id,result:options.itemIds?.length ? {pages,items:floatingItems(snapshot,options.itemIds)} : pages})
+      parentPort.postMessage({id,result:options.itemIds?.length ? {pages,items:floatingItems(snapshot,options.itemIds,options.itemScopes)} : pages})
     }
   }catch{parentPort.postMessage({id,error:true})}
 })

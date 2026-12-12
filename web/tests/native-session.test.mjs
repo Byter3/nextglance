@@ -45,6 +45,15 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
     if(path===`${base}/remote.php/dav/calendars/${user}/`&&method==='PROPFIND')return xml(row(path,'<d:resourcetype><d:collection/></d:resourcetype>'))
     const deckBase=`${base}/index.php/apps/deck/api/v1.0/boards`
     if(path===deckBase)return json(withDeck?[board]:[])
+    if(cardDiscussion && path===base+'/ocs/v2.php/apps/deck/api/v1.0/cards/7/comments' && method==='POST'){
+      const {message}=JSON.parse(options.body)
+      const row={id:100,objectId:7,message,actorType:'users',actorId:'writer',actorDisplayName:'Sample Writer',creationDateTime:'2026-11-18T10:00:00Z'}
+      cardDiscussion.unshift(row)
+      return ocs(row)
+    }
+    if(cardDiscussion && path===base+'/index.php/avatar/writer/64' && method==='GET'){
+      return new Response(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC','base64'),{headers:{'Content-Type':'image/png'}})
+    }
     if(cardDiscussion && path===`${base}/ocs/v2.php/apps/deck/api/v1.0/cards/7/comments` && method==='GET'){
       assert.equal(headers.get('OCS-APIRequest'),'true')
       assert.equal(parsed.searchParams.get('limit'),'20')
@@ -127,15 +136,70 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
   return {fetch,requests,unexpected,files,requestToken:()=>token,rotateToken(){token='request-token-2'},get note(){return note},changeNote(content){note={...note,content,etag:`note-${version++}`}},get card(){return card},changeCard(fields){card={...card,...fields,lastModified:card.lastModified+1}}}
 }
 
+test('a writable shared calendar supports occurrence and series edits until its write privilege is removed',async t=>{
+  const fixture=httpFixture()
+  const home=base+'/remote.php/dav/calendars/'+user+'/', shared=home+'studio/', member=shared+'review.ics'
+  const now=new Date('2026-11-18T12:00:00Z')
+  let raw=['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:studio-review','SUMMARY:Studio review',
+    'DTSTART:20261118T090000Z','DTEND:20261118T100000Z','RRULE:FREQ=WEEKLY;COUNT=2','END:VEVENT','END:VCALENDAR',''].join('\r\n')
+  let version=1, writable=true
+  const mutations=[]
+  const fetch=async(url,options)=>{
+    const path=new URL(url).pathname, {method,headers}=options
+    const etag='"series-'+version+'"'
+    if((path===home || path===shared) && method==='PROPFIND'){
+      const calendar=row(shared,'<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'+
+        '<d:owner><d:href>'+base+'/remote.php/dav/principals/users/another-user/</d:href></d:owner>'+
+        '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'+
+        '<d:current-user-privilege-set><d:privilege>'+(writable?'<d:write-content/>':'<d:read/>')+'</d:privilege></d:current-user-privilege-set>')
+      return xml((path===home?row(home,'<d:resourcetype><d:collection/></d:resourcetype>'):'')+calendar)
+    }
+    if(path===shared && method==='REPORT'){
+      return xml(row(member,'<d:getetag>'+etag+'</d:getetag>'+(options.body.includes('calendar-data')?'<c:calendar-data>'+xmlEscape(raw)+'</c:calendar-data>':'')))
+    }
+    if(path===member && method==='PUT'){
+      mutations.push(headers.get('If-Match'))
+      assert.equal(headers.get('If-Match'),etag)
+      raw=options.body
+      return new Response(null,{status:204,headers:{ETag:'"series-'+(++version)+'"'}})
+    }
+    if(path===member && method==='GET'){
+      assert.equal(headers.get('If-Match'),etag)
+      return new Response(raw,{headers:{ETag:etag,'Content-Type':'text/calendar'}})
+    }
+    return fixture.fetch(url,options)
+  }
+  const api=createWebController({origin,sessionUrl,fetch,requestToken:fixture.requestToken,now:()=>now})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const initial=await api.refresh()
+  const [first,second]=initial.records.filter(item=>item.kind==='event').sort((a,b)=>a.start.localeCompare(b.start))
+  assert.equal(first.eventAccess.editDetails,true)
+  assert.equal(first.eventAccess.editAttendees,false)
+  const exception=await api.updateEvent({id:second.id,etag:second.etag,recurrenceScope:'occurrence',title:'Special review'})
+  const sibling=exception.records.find(item=>item.id===first.id)
+  assert.equal(sibling.title,'Studio review')
+  const series=await api.updateEvent({id:sibling.id,etag:sibling.etag,recurrenceScope:'series',title:'Weekly review'})
+  const masterRow=series.records.find(item=>item.id===first.id)
+  assert.equal(masterRow.title,'Weekly review')
+  assert.equal(series.records.find(item=>item.id===second.id).title,'Special review')
+  writable=false
+  await assert.rejects(api.updateEvent({id:first.id,etag:masterRow.etag,recurrenceScope:'series',title:'Denied edit'}),{code:'PERMISSION'})
+  assert.deepEqual(mutations,['"series-1"','"series-2"'])
+})
+
 test('installed session reads native card comments on demand through its installation, with pagination',async t=>{
   const cardDiscussion=Array.from({length:21},(_,index)=>({id:21-index,objectId:7,message:`Discussion entry ${21-index}`,actorDisplayName:'Review team',creationDateTime:'2026-11-18T09:30:00Z'}))
   const fixture=httpFixture({withDeck:true,readonlyBoard:true,cardDiscussion})
+  fixture.changeCard({assignedUsers:[{type:0,participant:'writer'}]})
   const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
   t.after(()=>api.dispose())
   await api.getState()
   const state=await api.refresh()
-  const id=state.records.find(record=>record.kind==='card').id
-  assert.equal(state.records.find(record=>record.id===id).readonly,true)
+  const card=state.records.find(record=>record.kind==='card'), id=card.id
+  assert.equal(card.readonly,true)
+  assert.deepEqual(card.assigneeIds,['writer'])
+  assert.match((await api.readDeckCommentAvatar({id,actorId:card.assigneeIds[0]})).dataUrl,/^data:image\/png;base64,iVBORw0KGgoAAAANSUhEUg/)
   const commentsCalls=()=>fixture.requests.filter(request=>request.path.endsWith('/comments'))
   assert.equal(commentsCalls().length,0)
   const before=fixture.requests.length
@@ -148,11 +212,41 @@ test('installed session reads native card comments on demand through its install
   assert.equal(second.nextOffset,null)
   assert.equal(commentsCalls().length,2)
   assert.ok(fixture.requests.slice(before).every(request=>request.method==='GET'))
+  const posted=await api.createDeckComment({id,message:'Discussion entry from reviewer'})
+  assert.equal(posted.actorId,'writer')
+  assert.equal((await api.readDeckComments({id})).comments[0].id,posted.id)
+  assert.match((await api.readDeckCommentAvatar({id,actorId:posted.actorId})).dataUrl,/^data:image\/png;base64,iVBORw0KGgoAAAANSUhEUg/)
+  assert.equal(commentsCalls().filter(request=>request.method==='POST').length,1)
   assert.doesNotMatch(JSON.stringify(await api.getState()),/Discussion entry/)
   assert.deepEqual(fixture.unexpected,[])
 })
 
 const pageFilters={assignment:'all',includeUnassigned:false,unassignedBoardIds:[],hiddenCollectionIds:[],showCompleted:false,query:'',attention:'all',listKind:'all',statusIds:[]}
+
+test('installed session retries a refused Deck discussion read without sending a comment',async t=>{
+  const fixture=httpFixture({withDeck:true,readonlyBoard:true,cardDiscussion:[]})
+  const attempts=[]
+  const fetch=async(url,options)=>{
+    if(new URL(url).pathname.endsWith('/comments')){
+      attempts.push(options.method)
+      if(attempts.length===1) throw new TypeError('Failed to fetch',{cause:Object.assign(new Error('private request details'),{code:'ECONNREFUSED'})})
+    }
+    return fixture.fetch(url,options)
+  }
+  const api=createWebController({origin,sessionUrl,fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const state=await api.refresh()
+  const card=state.records.find(record=>record.kind==='card')
+  await assert.rejects(api.readDeckComments({id:card.id}),error=>{
+    assert.equal(error.code,'NETWORK')
+    assert.match(error.message,/Nextcloud refused the connection/)
+    assert.doesNotMatch(error.message,/private request details/)
+    return true
+  })
+  assert.deepEqual((await api.readDeckComments({id:card.id})).comments,[])
+  assert.deepEqual(attempts,['GET','GET'])
+})
 const preferencePage=(base,scope,page,changes)=>{
   const value=structuredClone(base)
   value.scopes[scope]||={pages:{}}

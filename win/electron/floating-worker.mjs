@@ -24,7 +24,7 @@ export class FloatingWorker {
     // Theme images, native bodies, edit queues and planner storage stay in the host.
     const reuse=snapshotVersion!==undefined && snapshotVersion===this.snapshotVersion
     const state=reuse ? undefined : {records:snapshot.records,recordIdAliases:snapshot.recordIdAliases,collections:snapshot.collections,statuses:snapshot.statuses,workspace:snapshot.workspace,
-      queuedNativeOperations:snapshot.queuedNativeOperations,
+      theme:{color:snapshot.theme?.color},queuedNativeOperations:snapshot.queuedNativeOperations,
       pendingNativeEdits:snapshot.pendingNativeEdits?.filter(row=>row.checklistCardId).map(({checklistCardId,checklistKey,title,status})=>({checklistCardId,checklistKey,title,status})),
       connection:{username:snapshot.connection?.username,connected:snapshot.connection?.connected},storage:{lastSyncedAt:snapshot.storage?.lastSyncedAt}}
     return new Promise((resolve,reject)=>{

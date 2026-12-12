@@ -30,22 +30,38 @@ public class NativeWidgetPresentationTest {
         throw new AssertionError("Missing widget view: "+id);
     }
     private int dp(Element e,String key){return Integer.parseInt(attr(e,key).replace("dp",""));}
-    @Test public void stickyUsesItsOpaqueNoteColorAndReadableTextInEitherTheme(){
-        var dark=NativeWidgetPresentation.noteColors(object("{\"color\":\"#101010\"}"),false);
-        assertEquals(0xff101010,dark.surface());
+    @Test public void singleAndCollectionNotesFollowTheShellAndRespectTheExplicitColor(){
+        var plain=object("{}");
+        int glass=NativeWidgetPresentation.surfaceAlpha(plain,false);
+        assertEquals(173,glass);
+        for(boolean dark:new boolean[]{false,true}){
+            var pinned=NativeWidgetPresentation.noteColors(plain,dark,true,glass);
+            assertEquals(0,pinned.alpha());
+            assertEquals(0,pinned.accent());
+            for(boolean single:new boolean[]{false,true}){
+                var invalid=NativeWidgetPresentation.noteColors(object("{\"color\":\"transparent\"}"),dark,single,glass);
+                assertEquals(NativeWidgetPresentation.noteColors(plain,dark,single,glass),invalid);
+                var custom=NativeWidgetPresentation.noteColors(object("{\"color\":\"#903355\"}"),dark,single,glass);
+                assertEquals(0xff903355,custom.accent());
+                assertTrue(custom.alpha()>0 && custom.alpha()<glass);
+                assertEquals(0xff903355,custom.tint());
+            }
+        }
+        assertEquals(255,NativeWidgetPresentation.surfaceAlpha(object("{\"transparency\":0}"),false));
+        assertEquals(255,NativeWidgetPresentation.surfaceAlpha(plain,true));
+        var dark=NativeWidgetPresentation.noteColors(object("{\"color\":\"#101010\"}"),false,true,255);
+        assertEquals(255,dark.alpha());
         assertEquals(0xffffffff,dark.title());
         assertEquals(0xffffffff,dark.excerpt());
-        var light=NativeWidgetPresentation.noteColors(object("{\"color\":\"#fffbf0\"}"),true);
-        assertEquals(0xfffffbf0,light.surface());
+        var light=NativeWidgetPresentation.noteColors(object("{\"color\":\"#fffbf0\"}"),true,false,255);
+        assertEquals(255,light.alpha());
         assertEquals(0xff000000,light.title());
-        assertEquals(NativeWidgetPresentation.noteColors(object("{}"),false),
-                NativeWidgetPresentation.noteColors(object("{\"color\":\"transparent\"}"),false));
     }
     @Test public void noteRunsKeepInlineStylesAndBoundThePreviewFromOldAndNewSnapshots(){
-        var row=object("{\"noteRuns\":[{\"text\":\"Review\",\"bold\":true,\"highlight\":\"green\"},{\"text\":\" next\",\"italic\":true,\"code\":true}]}");
+        var row=object("{\"noteRuns\":[{\"text\":\"Review\",\"bold\":true,\"highlight\":\"green\"},{\"text\":\" next\",\"italic\":true,\"code\":true,\"link\":true,\"strike\":true}]}");
         var runs=NativeWidgetPresentation.noteRuns(row);
-        assertEquals(new NativeWidgetPresentation.NoteRun("Review",true,false,false,0xffa9e3b4),runs.get(0));
-        assertEquals(new NativeWidgetPresentation.NoteRun(" next",false,true,true,0),runs.get(1));
+        assertEquals(new NativeWidgetPresentation.NoteRun("Review",true,false,false,false,false,0xffa9e3b4),runs.get(0));
+        assertEquals(new NativeWidgetPresentation.NoteRun(" next",false,true,true,true,true,0),runs.get(1));
         var old=new JsonObject();old.addProperty("summary","x".repeat(239)+"\ud83d\udcc5");
         assertEquals(239,NativeWidgetPresentation.noteRuns(old).get(0).text().length());
     }

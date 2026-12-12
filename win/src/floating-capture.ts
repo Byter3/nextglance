@@ -6,6 +6,7 @@ export interface CaptureOptions {
   remoteTypes:CreateItemKind[]
   widget:boolean
   project?:{id:string;collectionIds:string[]}
+  initialFolder?:string
   freeFolder:boolean
   destinations:Partial<Record<CreateItemKind,string>>
   contextLabel?:string
@@ -22,4 +23,15 @@ export interface CapturePort {
   captureRetryTags(generation:number,id:string):Promise<void>
   captureTags(generation:number):Promise<FileTag[]>
   external(url:string,generation:number):Promise<void>
+}
+
+export interface CaptureLauncher {
+  onCaptureNotice(listener:(message:string)=>void):()=>void
+  openCapture(kind:CreateItemKind,generation:number):Promise<void>
+  external(url:string,generation:number):Promise<void>
+}
+export interface CaptureWindowPort extends CapturePort {
+  read():Promise<{generation:number;kind:CreateItemKind;appearance:import('./floating-types').FloatingPayload['appearance'];theme?:string}>
+  close():Promise<void>
+  onCloseRequested(listener:()=>void):()=>void
 }

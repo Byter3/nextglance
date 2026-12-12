@@ -29,7 +29,8 @@ public final class NativeSourceSyncService extends JobService {
         void finish() { if (!stoppedBySystem && completed.compareAndSet(false, true)) jobFinished(parameters, retry); }
         void cancel() { cancelled.set(true); NativeHeadlessProjector projection=projector;if(projection!=null)projection.closeAsync(); NativeSourceTransport value = transport; if (value != null) value.close(); Future<?> pending = future; if (pending != null) pending.cancel(true); executor.purge(); running.remove(parameters.getJobId(), this); NativeSyncRuntime.unregister(parameters.getJobId(), cancellation); finish(); }
         @Override public void run() {
-            deadline=SystemClock.elapsedRealtime()+NativeSyncPolicy.JOB_MILLIS;
+            long started=SystemClock.elapsedRealtime();
+            deadline=started+NativeSyncPolicy.JOB_MILLIS;
             NativeSyncRuntime.Session session = null; String attempt = null; String kind = parameters.getExtras().getString("kind");
             String outcome = "CANCELLED";
             boolean published = false;
@@ -39,7 +40,7 @@ public final class NativeSourceSyncService extends JobService {
                 NativeSyncRuntime.Session active = session;
                 NativeResourceCache.Guard guard = () -> {
                     active.checkEpoch(); if (cancelled.get() || NativeSyncRuntime.isForeground()) throw NativeSyncPolicy.failure("CANCELLED", "Android paused this background check.");
-                    if (SystemClock.elapsedRealtime() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", "Android background check reached its 90 second deadline. Completed downloads are retained for the next check.");
+                    if (SystemClock.elapsedRealtime() >= deadline) throw NativeSyncPolicy.failure("TIMEOUT", "This stage of the Android background check reached its time limit. Completed downloads are available for the next check.");
                 };
                 // JobScheduler watches its network constraint. Also check the active
                 // network at each request, without Binder calls in local record loops.
@@ -52,7 +53,7 @@ public final class NativeSourceSyncService extends JobService {
                     if(capabilities==null||!capabilities.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI))throw NativeSyncPolicy.failure("CANCELLED","Background checks are waiting for Wi-Fi.");
                 };
                 networkGuard.check(); attempt = NativeSyncRuntime.started(active, kind); transport = new NativeSourceTransport(NativeSourceSyncService.this, active.account(), networkGuard, NativeDeadline.Lane.BACKGROUND);
-                projector=new NativeHeadlessProjector(active,guard,deadline);
+                projector=new NativeHeadlessProjector(active,guard,()->deadline);
                 long[] lastProgress = {0};
                 engine = new NativeSyncEngine(active.account().serverUrl(), (url, method, headers, body, max, remaining) -> {
                     active.check();
@@ -77,6 +78,7 @@ public final class NativeSourceSyncService extends JobService {
                 }
                 guard.check();
                 NativeSyncRuntime.downloaded(active,kind);
+                deadline=NativeSyncPolicy.publicationDeadline(kind,started,SystemClock.elapsedRealtime());
                 NativeSyncRuntime.progress(active,kind,"projection",0,0);
                 boolean projected=projector.project(kind,engine);
                 guard.check();
@@ -97,7 +99,7 @@ public final class NativeSourceSyncService extends JobService {
                     android.util.Log.i("NextGlanceSync",kind+" background outcome="+outcome
                             +" requests="+networkRequests+" responseBytes="+responseBytes
                             +(engine==null?"":" "+engine.readCounts())+(projector==null?"":" "+projector.projectionCounts())
-                            +" published="+published+" elapsedMs="+(SystemClock.elapsedRealtime()+NativeSyncPolicy.JOB_MILLIS-deadline));
+                            +" published="+published+" elapsedMs="+(SystemClock.elapsedRealtime()-started));
                 }
                 if(cancelled.get()&&session!=null&&attempt!=null){
                     // Only this worker performs local cancellation bookkeeping. Activity entry

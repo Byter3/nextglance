@@ -12,13 +12,27 @@ final class NativeWidgetPresentation {
     static final int COMPACT_TIMELINE_AXIS_HEIGHT = 22;
     static final int COMPACT_TIMELINE_BAR_HEIGHT = 12;
     enum Style { SECTION, BOOKING, CARD, TASK, TIMELINE }
-    record NoteColors(int surface, int title, int excerpt) {}
-    record NoteRun(String text, boolean bold, boolean italic, boolean code, int highlight) {}
+    record NoteColors(int tint, int alpha, int accent, int title, int excerpt) {}
+    record NoteRun(String text, boolean bold, boolean italic, boolean code, boolean link, boolean strike, int highlight) {}
 
-    static NoteColors noteColors(JsonObject row, boolean dark) {
-        int surface = NativeWidgetSettings.rgb(row, "color", dark ? 0xff403c2d : 0xfffff2b3);
-        return new NoteColors(surface, NativeWidgetSettings.readable(dark ? 0xfffff4c3 : 0xff312c20, surface),
-                NativeWidgetSettings.readable(dark ? 0xffeee6c9 : 0xff493f2a, surface));
+    static int surfaceAlpha(JsonObject config, boolean highContrast) {
+        int transparency = Math.max(0, Math.min(50, NativeWidgetPolicy.number(config, "transparency", 32)));
+        return highContrast ? 255 : (int)Math.round(255 * (1 - transparency / 100.0));
+    }
+
+    static NoteColors noteColors(JsonObject row, boolean dark, boolean pinned, int shellAlpha) {
+        int shell = dark ? 0xff1d2532 : 0xffffffff;
+        int accent = NativeWidgetSettings.rgb(row, "color", 0);
+        int tint = accent == 0 ? (dark ? 0xff2b3441 : 0xffedf0f4) : accent;
+        // The shell already provides the backdrop. Taper the extra row tint as transparency increases.
+        int alpha = pinned && accent == 0 ? 0 : (int)Math.round(255 * Math.pow(shellAlpha / 255.0, 4));
+        int surface = 0xff000000;
+        for (int shift : new int[]{0, 8, 16}) {
+            int rowChannel = (tint >> shift) & 255, shellChannel = (shell >> shift) & 255;
+            surface |= ((rowChannel * alpha + shellChannel * (255 - alpha) + 127) / 255) << shift;
+        }
+        return new NoteColors(tint, alpha, accent, NativeWidgetSettings.readable(dark ? 0xffeff4fb : 0xff243044, surface),
+                NativeWidgetSettings.readable(dark ? 0xffc3cfde : 0xff435666, surface));
     }
 
     static List<NoteRun> noteRuns(JsonObject row) {
@@ -38,10 +52,11 @@ final class NativeWidgetPresentation {
                 default -> 0;
             };
             result.add(new NoteRun(text,NativeWidgetPolicy.flag(run,"bold",false),NativeWidgetPolicy.flag(run,"italic",false),
-                    NativeWidgetPolicy.flag(run,"code",false),highlight));
+                    NativeWidgetPolicy.flag(run,"code",false),NativeWidgetPolicy.flag(run,"link",false),
+                    NativeWidgetPolicy.flag(run,"strike",false),highlight));
             remaining-=text.length();
         }
-        if(result.isEmpty())result.add(new NoteRun(boundedNoteText(NativeWidgetPolicy.text(row,"summary",""),240),false,false,false,0));
+        if(result.isEmpty())result.add(new NoteRun(boundedNoteText(NativeWidgetPolicy.text(row,"summary",""),240),false,false,false,false,false,0));
         return result;
     }
 

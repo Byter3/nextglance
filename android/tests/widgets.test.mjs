@@ -3,12 +3,39 @@ import assert from 'node:assert/strict'
 import {createEmptyState} from '@nextspace/core/planner.mjs'
 import {normalizeWidgetConfig} from '@nextspace/core/widgets.mjs'
 import {createWidgetPublisher,resolveWidgetAction,widgetPublication} from '../src/widgets.mjs'
+import {launchRecord} from '../src/launch-cache.mjs'
 
 const options={accountKey:'fixture',now:Date.parse('2026-11-23T12:00:00Z'),timeZone:'UTC',locale:'en'}
 const config=extra=>normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page:'list',...extra})
 function fixture(){return {...createEmptyState(),records:[{id:'task',source:'tasks',kind:'task',collectionId:'tasks',title:'Prepare notes',due:'2026-11-23'}],collections:[{id:'tasks',source:'tasks',title:'Example tasks'}]}}
 const deferred=()=>{let resolve;const promise=new Promise(done=>resolve=done);return {promise,resolve}}
 const timers=()=>({pending:new Map(),setTimeout(fn){const id={};this.pending.set(id,fn);return id},clearTimeout(id){this.pending.delete(id)}})
+
+test('pinned and collection widgets format the saved note body and carry only its chosen colour',()=>{
+ const state=fixture()
+ const record={id:'review',kind:'note',source:'notes',title:'Review',collectionId:'notes',
+   body:'#### Decisions\n\nRead [the brief](https://example.test/brief) and ~~old draft~~.\n\n'+'next '.repeat(130)}
+ const saved=launchRecord(record)
+ assert.equal(saved.body,undefined)
+ assert.equal(saved.noteExcerpt,record.body.slice(0,512))
+ assert.equal(saved.noteExcerptFormat,'markdown')
+ state.records=[saved,{...saved,id:'other',title:'Other'}]
+ state.collections=[{id:'notes',source:'notes',title:'Inbox'}]
+ state.workspace.properties={review:{noteColor:'#aa6600'}}
+ const configs=[config({page:'notes',noteId:record.id}),config({page:'notes',widgetId:2})]
+ const [pinned,collection]=widgetPublication(state,configs,options).snapshots
+ assert.equal(pinned.rows.length,1)
+ const selected=collection.rows.find(row=>row.recordId===record.id)
+ assert.deepEqual(pinned.rows[0],selected)
+ assert.equal(selected.color,'#aa6600')
+ assert.equal(collection.rows.find(row=>row.recordId==='other').color,undefined)
+ assert.match(selected.summary,/Decisions\nRead the brief and old draft\./u)
+ assert.ok(selected.noteRuns.some(run=>run.bold&&run.text==='Decisions'))
+ assert.ok(selected.noteRuns.some(run=>run.link&&run.text==='the brief'))
+ assert.ok(selected.noteRuns.some(run=>run.strike&&run.text==='old draft'))
+ assert.ok(selected.summary.length<=240)
+ assert.ok(!JSON.stringify(selected).includes('example.test'))
+})
 
 test('a folded date refills the local launcher List from the next dates and expands after rereading the widget settings',()=>{
  const state=fixture()

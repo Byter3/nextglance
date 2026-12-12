@@ -156,8 +156,18 @@ final class NativeRequestPolicy {
             throw new NativeLoginFlow.Failure("LIMIT", "The native write exceeds its body limit.");
 
         boolean share="POST".equals(method)&&"ocs/v2.php/apps/files_sharing/api/v1/shares".equals(path)&&"format=json".equals(uri.getRawQuery());
+        boolean comment="POST".equals(method)&&path.matches("ocs/v2\\.php/apps/deck/api/v1\\.0/cards/[1-9]\\d{0,15}/comments")&&"format=json".equals(uri.getRawQuery());
         boolean detach="DELETE".equals(method)&&path.matches(DECK_FILE_DETACH);
-        if(uri.getRawQuery()!=null&&!share)throw new NativeLoginFlow.Failure("VALIDATION","Unsupported native query parameters.");
+        if(uri.getRawQuery()!=null&&!share&&!comment)throw new NativeLoginFlow.Failure("VALIDATION","Unsupported native query parameters.");
+        if(comment){
+            JsonObject data=jsonBody(headers,body);
+            fields(data,List.of("message"),List.of("message"));
+            if(!string(data,"message"))throw new NativeLoginFlow.Failure("VALIDATION","Invalid Deck comment.");
+            String message=data.get("message").getAsString();
+            if(message.isBlank()||message.indexOf(0)>=0||message.codePointCount(0,message.length())>1000)
+                throw new NativeLoginFlow.Failure("VALIDATION","Invalid Deck comment.");
+            return;
+        }
         if(share){
             JsonObject value=jsonBody(headers,body);List<String> allowed=List.of("path","shareType","shareWith","permissions");fields(value,allowed,allowed);
             if(!string(value,"path")||!value.get("path").getAsString().startsWith("/")||value.get("path").getAsString().length()>4096||value.get("path").getAsString().chars().anyMatch(c->c<32||c==92)||List.of(value.get("path").getAsString().split("/")).stream().anyMatch(p->p.equals(".")||p.equals(".."))||!value.get("shareType").isJsonPrimitive()||!value.getAsJsonPrimitive("shareType").isNumber()||value.get("shareType").getAsDouble()!=12||!value.get("permissions").isJsonPrimitive()||!value.getAsJsonPrimitive("permissions").isNumber()||value.get("permissions").getAsDouble()!=1||!value.get("shareWith").isJsonPrimitive()||!value.get("shareWith").getAsString().matches("[1-9]\\d{0,15}")||Double.parseDouble(value.get("shareWith").getAsString())>9007199254740991d)throw new NativeLoginFlow.Failure("VALIDATION","Only a read-only file share to a Deck card is allowed.");

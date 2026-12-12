@@ -392,6 +392,34 @@ test('Quick Note publishes the confirmed native record before a partial tag fail
   assert.equal(creates,1)
   assert.equal(tagCalls,2)
 })
+test('a Web occurrence edit shows the exception only on its selected row and advances sibling revisions',async t=>{
+  const firstSlot='2026-11-23T09:00:00Z', secondSlot='2026-11-30T09:00:00Z'
+  const series={repeat:'weekly',start:firstSlot,end:'2026-11-23T10:00:00Z',allDay:false}
+  const rows=[firstSlot,secondSlot].map(slot=>({
+    ...historyEvent('Studio review',slot),
+    id:slot,identity:{source:'calendar',key:'studio-review-'+slot},etag:'"initial"',
+    eventSeries:{...series,occurrenceId:slot},remote:{href:historyCalendar.remote.href+'review.ics',uid:'studio-review',recurrenceId:slot},
+  }))
+  const f=fixture({clientOverrides:{
+    readAll:async()=>({records:rows,collections:[historyCalendar],statuses}),
+    updateEvent:async(input,record)=>{
+      assert.equal(input.recurrenceScope,'occurrence')
+      assert.equal(record.remote.recurrenceId,secondSlot)
+      return {title:input.title,etag:'"after"',eventSeries:{...record.eventSeries,masterDetails:{title:'Studio review',body:'',location:'',reminders:[],busy:true}}}
+    },
+  }})
+  t.after(()=>f.api.dispose())
+  await f.api.getState()
+  const initial=await f.api.refresh()
+  const target=initial.records.find(row=>row.start===secondSlot)
+  const result=await f.api.updateEvent({id:target.id,recurrenceScope:'occurrence',title:'Special review',etag:target.etag})
+  const sibling=result.records.find(row=>row.start===firstSlot)
+  assert.equal(sibling.title,'Studio review')
+  assert.equal(sibling.etag,'"after"')
+  assert.equal(sibling.eventSeries.occurrenceId,firstSlot)
+  assert.equal(result.records.find(row=>row.id===target.id).title,'Special review')
+})
+
 test('invitation-specific edit and delete permissions work even when generic event readonly is true',async()=>{
   const event={...record,source:'calendar',kind:'event',collectionId:'calendar-main',readonly:true,eventAccess:{editDetails:false,editReminders:true,editAttendees:false,respond:true,delete:true},identity:{source:'calendar',key:'event-1'}}
   const calendar={...collection,id:'calendar-main',source:'calendar'};let updates=0,deletes=0,responses=0
@@ -534,7 +562,7 @@ test('Web reads a visible card discussion while the planner folder is still load
   f.api.subscribe(state=>{if(state.records.some(value=>value.kind==='card'))visible.resolve(state)})
   await f.api.getStartupState()
   const state=await visible.promise
-  assert.deepEqual(state.nativeOperations,['readDeckComments'])
+  assert.deepEqual(state.nativeOperations,['readDeckComments','createDeckComment','readDeckCommentAvatar'])
   assert.equal(reads,0)
   const discussion=await f.api.readDeckComments({id:state.records[0].id})
   assert.deepEqual(discussion,{comments:[],nextOffset:null})

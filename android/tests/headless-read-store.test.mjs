@@ -27,6 +27,37 @@ test('headless actual shared Deck projection creates readable archive and read-o
   assert.equal(result.writes.some(write=>write.path.includes(sourceEditsKey(account))),false)
 })
 
+test('calendar publication holds one validated archive and resumes once with exactly the missing bodies',async()=>{
+  const missing='https://cloud.example.test/cal/missing.ics'
+  const changed={href:'https://cloud.example.test/cal/changed.ics',body:'changed'}
+  async function begin(){
+    const data=input(), passes=[]
+    data.kind='dav';data.snapshot.resources=[changed]
+    let recover
+    const result=await prepareHeadlessReadStore(data,{
+      offerRecovery:resume=>{recover=resume},
+      project:async args=>{
+        passes.push(args)
+        if(passes.length===1)return {complete:false,missingDavHrefs:[missing]}
+        return {complete:true,...args.previous}
+      }
+    })
+    assert.deepEqual(result,{complete:false,code:'PROJECTION_INCOMPLETE',missingDavHrefs:[missing],writes:[]})
+    return {recover,passes}
+  }
+  const {recover,passes}=await begin()
+  assert.equal((await recover([{href:missing,body:'recovered'}])).complete,true)
+  assert.equal(passes[0].previous,passes[1].previous)
+  assert.equal(passes[0].snapshot.replies,passes[1].snapshot.replies)
+  assert.deepEqual(passes[1].snapshot.resources,[changed,{href:missing,body:'recovered'}])
+  assert.throws(()=>recover([{href:missing}]))
+  const interrupted=await begin()
+  assert.deepEqual(await interrupted.recover([]),{complete:false,code:'PROJECTION_INCOMPLETE',writes:[]})
+  assert.equal(interrupted.passes.length,1)
+  const unexpected=await begin()
+  assert.throws(()=>unexpected.recover([{href:'https://cloud.example.test/other'}]))
+})
+
 test('unattended Notes refresh reads excerpts solely for visible verified tag members and reuses them offline',async()=>{
   const fixture=input()
   fixture.kind='notes';fixture.configRevision=2

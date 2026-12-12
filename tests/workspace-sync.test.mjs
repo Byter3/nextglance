@@ -149,6 +149,22 @@ test('a conditional PUT race re-reads and merges the new server changes instead 
   assert.deepEqual(remote.data().properties,{local:{estimate:10},remote:{estimate:20}})
 })
 
+test('an unreachable planner keeps local changes and reports only a known network explanation',async t=>{
+  const {store}=await device(t), remote=cloud()
+  await store.syncWith(remote)
+  await change(store,w=>{w.properties.local={value:'keep'}})
+  const refused='Nextcloud refused the connection. Check that the server is accepting connections, then retry.'
+  for (const reason of [refused,'private request details']) {
+    await store.syncWith({...remote,readWorkspace:async()=>{throw Object.assign(Error(reason),{code:'NETWORK'})}})
+    assert.equal(store.storage().syncStatus,'error')
+    assert.equal(store.storage().message.includes(reason),reason===refused)
+    assert.equal(store.snapshot().workspace.properties.local.value,'keep')
+  }
+  await store.syncWith(remote)
+  assert.equal(store.storage().syncStatus,'synced')
+  assert.equal(remote.data().properties.local.value,'keep')
+})
+
 test('a failed merged upload does not replace the local workspace or remap cached records prematurely',async t=>{
   const {store}=await device(t),remote=cloud()
   await store.syncWith(remote)

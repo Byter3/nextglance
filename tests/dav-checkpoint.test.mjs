@@ -94,6 +94,20 @@ test('complete same-day warm and restarted readers check discovery but skip inve
   } finally {ICAL.parse=parse}
 });
 
+test('a v5 calendar bookmark admits the new occurrence editor using only its verified saved bytes',async()=>{
+  const world=makeWorld();
+  world.resources[1].body=ics('weekly','VEVENT','RRULE:FREQ=WEEKLY;BYDAY=FR\r\n');
+  const saved=await world.reader().read(),savedIds=saved.records.map(record=>record.id).sort();
+  for(const record of saved.records)if(record.source==='calendar'){delete record.eventSeries;record.eventAccess={editDetails:false,reason:'recurring'}}
+  saved.davCheckpoint.projectionVersion=5;
+  const restarted=world.reader();assert.equal(restarted.prime(saved),true);
+  const current=await restarted.read();
+  assert.deepEqual(current.records.map(record=>record.id).sort(),savedIds);
+  assert.ok(current.records.some(record=>record.source==='calendar' && record.eventSeries?.occurrenceId && record.eventAccess.editDetails));
+  assert.equal(current.davCheckpoint.projectionVersion,DAV_PROJECTION_VERSION);
+  assert.deepEqual(restarted.stats.gets,[]);assert.equal(restarted.stats.inventory,0);assert.deepEqual(restarted.stats.projections,[]);
+});
+
 test('legacy projection hints reproject cached raw events into current details without losing records or redownloading',async()=>{
   const world=makeWorld();
   world.resources[1].body=ics('event','VEVENT','LOCATION:Studio\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Reminder\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\n');

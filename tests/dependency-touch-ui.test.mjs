@@ -65,12 +65,17 @@ test('phone and tablet inspectors read Deck discussions on demand and preserve i
           },
           readDeckComments:async ({id,offset=0})=>{
             window.__commentReads.push({id,offset})
-            if(window.__discussion==='denied')throw Error('Permission denied')
+            if(window.__discussion==='refused')throw {
+              code:'NETWORK',message:'Nextcloud refused the connection. Check that the server is accepting connections, then retry.',
+            }
+            if(window.__discussion==='denied')throw {code:'PERMISSION',message:'Fixture permission denied'}
             if(window.__discussion==='empty')return {comments:[],nextOffset:null}
-            const latest={id:'23',author:'Alex',createdAt:'2026-11-29T19:22:00Z',message:'Draft update\n<em>Approved</em>',replyTo:{id:'12',author:'Sam',createdAt:'2026-11-28T11:40:00Z',message:'Can we publish?'}}
+            const latest={id:'23',author:'Alex',actorId:'alex',createdAt:'2026-11-29T19:22:00Z',message:'Draft update\n<em>Approved</em>',replyTo:{id:'12',author:'Sam',actorId:'sam',createdAt:'2026-11-28T11:40:00Z',message:'Can we publish?'}}
             const earlier={id:'21',author:'Jordan',createdAt:'2026-11-29T18:15:00Z',message:'Ready for review.'}
             return offset===0?{comments:[latest],nextOffset:20}:{comments:[latest,earlier],nextOffset:null}
           },
+          readDeckCommentAvatar:async ({actorId})=>({dataUrl:'data:image/png;base64,'+(actorId==='sam'?'iVBORw0KGgo=':'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC')}),
+          createDeckComment:async ({message})=>({id:'24',author:'Reviewer',message,createdAt:'2026-11-29T20:00:00Z'}),
           setDeckDependency:async input=>{
             window.__writes.push({operation:'setDeckDependency',...input})
             if(window.__rejectNative){window.__rejectNative=false;throw Error('Fixture Deck removal rejected')}
@@ -114,20 +119,31 @@ test('phone and tablet inspectors read Deck discussions on demand and preserve i
       await discussion.getByRole('button',{name:'Load older comments'}).tap()
       await discussion.getByText('Ready for review.',{exact:true}).waitFor()
       assert.equal(await commentRows.count(),2)
+      await commentRows.first().locator('.comment-byline img').evaluate(image=>image.decode())
+      await commentRows.first().locator('blockquote .avatar').filter({hasText:/^S$/}).waitFor()
+      await discussion.getByLabel('Add a comment').fill('Review from inspector')
+      await discussion.getByRole('button',{name:'Post comment'}).tap()
+      await commentRows.first().getByText('Review from inspector',{exact:true}).waitFor()
+      assert.equal(await discussion.getByLabel('Add a comment').inputValue(),'')
       assert.equal(await discussion.getByRole('button',{name:'Load older comments'}).count(),0)
       await tab('Schedule').tap()
       await tab('Comments').tap()
       assert.deepEqual(await page.evaluate(()=>window.__commentReads),[{id:'prior',offset:0},{id:'prior',offset:20}])
-      await page.evaluate(()=>{window.__discussion='denied'})
+      await page.evaluate(()=>{window.__discussion='refused'})
       await discussion.getByRole('button',{name:'Refresh comments'}).tap()
       await discussion.getByRole('alert').waitFor()
+      assert.match(await discussion.getByRole('alert').innerText(),/Nextcloud refused the connection/)
+      assert.equal(await commentRows.count(),0)
+      await page.evaluate(()=>{window.__discussion='denied'})
+      await discussion.getByRole('button',{name:'Retry'}).tap()
+      await discussion.getByText('This account does not have permission to read these comments.',{exact:true}).waitFor()
       assert.equal(await commentRows.count(),0)
       await page.evaluate(()=>{window.__discussion='empty'})
       await discussion.getByRole('button',{name:'Retry'}).tap()
       await discussion.getByText('No comments yet.',{exact:true}).waitFor()
       await open('Check details')
       assert.equal(await tab('Comments').count(),0)
-      assert.deepEqual(await page.evaluate(()=>window.__commentReads.map(read=>read.offset)),[0,20,0,0])
+      assert.deepEqual(await page.evaluate(()=>window.__commentReads.map(read=>read.offset)),[0,20,0,0,0])
       await open('Review draft')
       assert.equal(await tab('Details').getAttribute('aria-selected'),'true')
       await tab('Schedule').tap()

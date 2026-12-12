@@ -8,6 +8,16 @@ import java.util.Map;
 
 /** No live account: verify the native boundary independently of the JavaScript transport. */
 public class NextcloudSsoPolicyTest {
+    @Test public void commentsUseAnExactCardAndAStringMessageOnBothTransports() throws Exception {
+        String base="https://cloud.example.test", url=base+"/ocs/v2.php/apps/deck/api/v1.0/cards/5/comments?format=json";
+        var headers=Map.of("Content-Type",List.of("application/json"));
+        for(String transport:List.of("sso","direct")){
+            NativeRequestPolicy.checkedRequest(transport,base,"user",url,"POST",headers,"{\"message\":\"Hello\"}");
+            for(String body:List.of("{\"message\":\" \"}","{\"message\":4}","{\"message\":\"Hello\",\"actorId\":\"other\"}"))
+                assertThrows(Exception.class,()->NativeRequestPolicy.checkedRequest(transport,base,"user",url,"POST",headers,body));
+            assertThrows(Exception.class,()->NativeRequestPolicy.checkedRequest(transport,base,"user",url+"&force=true","POST",headers,"{\"message\":\"ok\"}"));
+        }
+    }
     @Test public void anAdmittedEditOutlivesActivityStopButNeverAnAccountChange() throws Exception {
         NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, null, 11, false);
         NextcloudSsoPlugin.checkedRequestSession("fixture", "fixture", 3, 3, null, 11, true);
