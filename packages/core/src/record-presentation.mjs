@@ -1,3 +1,5 @@
+import {HIGH_PRIORITY, HIGH_PRIORITY_COLOR} from './native-importance.mjs';
+
 /** Only normalized colors reach CSS or native color inputs. */
 export function normalizeColor(value) {
   if (typeof value !== 'string') return undefined;
@@ -25,6 +27,10 @@ export function boardItemColor(record, workspace, sourceTint) {
 
 export function tagColorKey(collectionId, title) { return JSON.stringify([collectionId || '', title]); }
 
+export function tagAccent(title, fallback) {
+  return title === HIGH_PRIORITY ? HIGH_PRIORITY_COLOR : fallback;
+}
+
 export function recordTags(record, workspace) {
   const details = Array.isArray(record?.tagDetails) ? record.tagDetails.filter(tag => typeof tag.title === 'string' && tag.title) : [];
   const names = [...new Set((record?.tags || []).filter(name => typeof name === 'string' && name && !details.some(tag => tag.title === name)))];
@@ -32,6 +38,7 @@ export function recordTags(record, workspace) {
     const title = detail.title;
     const nativeColor = normalizeColor(detail?.color);
     const customColor = record.source === 'tasks' ? normalizeColor(workspace?.properties?.['tag-colors']?.[tagColorKey(record.collectionId, title)]) : undefined;
-    return {id: detail?.id || title, title, ...(nativeColor || customColor ? {color: nativeColor || customColor} : {}), native: Boolean(nativeColor) || record.source !== 'tasks'};
+    const color = tagAccent(title, nativeColor || customColor);
+    return {id: detail?.id || title, title, ...(color ? {color} : {}), native: Boolean(nativeColor) || record.source !== 'tasks'};
   });
 }

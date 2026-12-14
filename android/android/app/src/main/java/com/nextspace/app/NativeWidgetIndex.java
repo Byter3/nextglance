@@ -21,6 +21,7 @@ final class NativeWidgetIndex {
         JsonObject header = NativeWidgetPolicy.object(descriptor, "header").deepCopy();
         if (!account.equals(NativeWidgetPolicy.text(header, "accountKey", ""))) throw new IOException("Widget index account changed.");
         header.remove("taskDestinations");
+        header.remove("calendarDestinations");
         return new Read(header, revision);
     }
 

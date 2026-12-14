@@ -6,6 +6,7 @@ import type {FloatingPayload} from './floating-types'
 import {floatingSections,zonedClock} from './floating-layout'
 import FloatingTimeline from './FloatingTimeline.vue'
 import FloatingCalendar from './FloatingCalendar.vue'
+import PriorityMarker from '@nextspace/ui/components/PriorityMarker.vue'
 
 const MarkdownContent=defineAsyncComponent(()=>import('@nextspace/ui/components/MarkdownContent.vue'))
 const port=window.floatingView!
@@ -30,7 +31,17 @@ const foldedGroups=computed(()=>{
   for(const [id,value] of pendingGroups.value) {if(value)folded.add(id);else folded.delete(id)}
   return folded
 })
-const sections=computed(()=>floatingSections(view.value?.rows||[],foldedGroups.value))
+// Renderer publications cross IPC, so even unchanged rows arrive as new
+// objects. Compare groups once per payload. Frequent freshness/header updates
+// reuse the result, and a single large group still benefits from row memoization.
+const sections=computed(()=>{
+  const groups=floatingSections(view.value?.rows||[],foldedGroups.value)
+  return groups.map((group,index)=>({
+    ...group,key:group.heading?.id||index,
+    stamp:groups.length===1 ? group : JSON.stringify(group),
+    folded:Boolean(group.heading && foldedGroups.value.has(group.heading.id)),
+  }))
+})
 const foldedParents=shallowRef(new Set<string>())
 const parentStorageKey=computed(()=>{
   if(!data.value?.windowId || !config.value) return ''
@@ -166,12 +177,12 @@ onBeforeUnmount(()=>{stopNotice?.();unsubscribe?.();stopFreshness?.();stopClose?
         <FloatingCalendar v-if="view.calendarGrid||view.month" :view="view" :today="clock.date" :minute="clock.minute" :focus="focus" @select="select" @date="day=>act(()=>port.openDate(day))"/>
       </template>
       <div v-if="view.state==='ready' && (!chart||listInstead)" ref="notesList" :class="isBoard?'board':view.page==='notes'?'notes-list':'list'">
-        <section v-for="section,index in sections" :key="section.heading?.id||index" class="panel" :style="{'--group':section.heading?.color}">
-          <h2 v-if="section.heading && view.page==='list'" class="list-group-heading"><button :aria-expanded="!foldedGroups.has(section.heading.id)"
-            @click="act(()=>toggleGroup(section.heading!.id))"><component :is="foldedGroups.has(section.heading.id)?ChevronRight:ChevronDown"/><i v-if="section.heading.color"/>{{section.heading.title}}<small>{{section.heading.sectionCount}}</small></button></h2>
+        <section v-for="section in sections" :key="section.key" v-memo="[section.stamp,section.folded,view.page]" class="panel" :style="{'--group':section.heading?.color}">
+          <h2 v-if="section.heading && view.page==='list'" class="list-group-heading"><button :aria-expanded="!section.folded"
+            @click="act(()=>toggleGroup(section.heading!.id))"><component :is="section.folded?ChevronRight:ChevronDown"/><i v-if="section.heading.color"/>{{section.heading.title}}<small>{{section.heading.sectionCount}}</small></button></h2>
           <h2 v-else-if="section.heading"><i v-if="section.heading.color"/>{{section.heading.title}}<small>{{section.heading.sectionCount}}</small></h2>
-          <button v-for="row in section.items" :key="row.id" class="item" :data-preview-id="view.page==='notes' && (!row.summary||row.needsNotePreview) ? row.recordId : undefined" :class="{child:row.parentId,completed:row.completed}" :style="{'--item':row.color,'--status':row.statusColor}" :title="row.title" @click="select(row.recordId)">
-            <span class="item-heading"><CornerDownRight v-if="row.parentId" class="indent"/><component :is="glyph(row)"/><strong>{{row.title}}</strong></span>
+          <button v-for="row in section.items" :key="row.id" v-memo="[JSON.stringify(row),view.page,section.heading?.title]" class="item" :data-preview-id="view.page==='notes' && (!row.summary||row.needsNotePreview) ? row.recordId : undefined" :class="{child:row.parentId,completed:row.completed}" :style="{'--item':row.color,'--status':row.statusColor}" :title="row.title" @click="select(row.recordId)">
+            <span class="item-heading"><CornerDownRight v-if="row.parentId" class="indent"/><component :is="glyph(row)"/><strong>{{row.title}}</strong><PriorityMarker v-if="row.priorityMarker" :marker="row.priorityMarker"/></span>
             <MarkdownContent v-if="view.page==='notes' && row.summary" class="excerpt" :body="row.summary" excerpt/>
             <span v-if="row.attachmentLabel" class="item-source">{{row.attachmentLabel}}</span>
             <span v-if="row.secondaryLabel || view.page==='notes' && row.subtitle" class="item-source">{{row.secondaryLabel || row.subtitle}}</span>
@@ -188,6 +199,7 @@ onBeforeUnmount(()=>{stopNotice?.();unsubscribe?.();stopFreshness?.();stopClose?
   </main>
 </template>
 <style scoped>
+.board .item-heading :deep(.priority-marker){margin-inline-start:auto}
 .note-folder-picker{display:flex;align-items:center;gap:6px;padding:4px 12px;color:var(--muted)}
 .note-folder-picker select{min-width:0;max-width:100%;padding:5px 8px;color:var(--text);background:var(--panel);border:1px solid var(--line);border-radius:5px}
 .note-folder-picker option{color:var(--text);background:var(--surface)}

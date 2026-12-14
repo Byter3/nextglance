@@ -13,6 +13,23 @@ test('failed queue reports every retained field so a new content draft cannot er
   failedPatches[0].due='mutated callback value'
   assert.equal(record.due,'2026-11-02')
 })
+test('a delete can wait for one item to settle while an unrelated save is still held',async()=>{
+  for(const failed of [false,true]){
+    const {records,edits}=fixture(),first=deferred(),other=deferred()
+    const one=edits.enqueue('a',{body:'New'},()=>first.promise)
+    const two=edits.enqueue('b',{body:'Hold'},()=>other.promise)
+    const ready=edits.idle('a')
+    if(failed)first.reject(Error('Disk full'))
+    else first.resolve({...records.get('a'),etag:'v2'})
+    await ready
+    assert.equal(await one,!failed)
+    assert.equal(records.get('a').etag,failed?'v1':'v2')
+    assert.ok(edits.protectedIds().includes('b'))
+    other.resolve({...records.get('b'),etag:'b2'})
+    await two
+    await edits.idle()
+  }
+})
 function fixture() {
   const records = new Map([['a',{id:'a',body:'- [ ] A\n- [ ] B',due:'2026-11-02',etag:'v1'}],['b',{id:'b',due:'2026-11-03',etag:'b1'}]])
   const errors=[], counts=[]

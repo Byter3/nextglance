@@ -1,7 +1,8 @@
 import {byteLength} from './runtime.mjs';
+import {httpEtag} from '@nextspace/core/http-etag.mjs';
 
 export const NATIVE_SOURCES = Object.freeze(['tasks', 'calendar', 'notes', 'deck', 'collectives']);
-export const httpEtag = value => typeof value === 'string' && value.length <= 1000 && /^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/.test(value) ? value : null;
+export {httpEtag};
 
 export function sourceSelection(value) {
   if (value === undefined) return [...NATIVE_SOURCES];

@@ -140,14 +140,27 @@ function heapPop(heap) {
   heap[index] = value; return first
 }
 export function orderTimelineGroups(groups, manualIds = []) {
-  const copied = groups.map(group => ({...group, ...(Array.isArray(group.children) ? {children: orderTimelineGroups(group.children, manualIds)} : {})}))
-  const earliest = group => {
-    const members = [...(group.records || []), ...(group.children || []).map(earliest).filter(Boolean)]
-    return members.length ? orderBoardRecords(members)[0] : undefined
+  // Carry the earliest member up the tree once. Sorting every descendant
+  // again at each ancestor used to dominate a large grouped Timeline.
+  const earliest = new Map()
+  function order(siblings) {
+    const copied = siblings.map(group => {
+      const row = {...group}
+      if (Array.isArray(group.children)) row.children = order(group.children)
+      const members = [...(group.records || []), ...(row.children || []).map(child=>earliest.get(child)).filter(Boolean)]
+      if (members.length) {
+        const compare = comparator(members)
+        earliest.set(row, members.reduce((first, item)=>compare(item, first)<0 ? item : first))
+      }
+      return row
+    })
+    if (copied.length < 2) return copied
+    const proxies = copied.map(group => ({...earliest.get(group), id: group.id, title: group.name ?? group.title}))
+    const compare = comparator(proxies), lookup = new Map(copied.map((group, index) => [group, proxies[index]]))
+    copied.sort((a, b) => compare(lookup.get(a), lookup.get(b)))
+    return manualIds?.length ? manualOrder(copied,manualIds) : copied
   }
-  const proxies = copied.map(group => ({...(earliest(group) || {}), id: group.id, title: group.name ?? group.title}))
-  const compare = comparator(proxies), lookup = new Map(copied.map((group, index) => [group, proxies[index]]))
-  return manualOrder(copied.sort((a, b) => compare(lookup.get(a), lookup.get(b))), manualIds)
+  return order(groups)
 }
 export function reorderIds(savedIds, visibleIds, draggedId, targetId, placement = 'before') {
   const saved = uniqueIds(savedIds), visible = uniqueIds(visibleIds)

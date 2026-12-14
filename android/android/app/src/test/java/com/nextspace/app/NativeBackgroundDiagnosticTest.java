@@ -5,6 +5,20 @@ import static org.junit.Assert.assertEquals;
 import org.junit.Test;
 
 public class NativeBackgroundDiagnosticTest {
+    @Test public void yieldsRetryWithoutReplacingPeriodicJobsOrSpinningDuringActivity() {
+        var retries=new NativeSyncPolicy.ReadRetries();
+        int dav=NativeSyncRuntime.DAV_JOB, deck=NativeSyncRuntime.DECK_JOB;
+        assertEquals(true,retries.allow(dav,true));
+        assertEquals(false,retries.allow(dav,true));
+        assertEquals(true,retries.allow(deck,true));
+        retries.returnedToBackground();
+        assertEquals(true,retries.allow(dav,false));
+        assertEquals(false,retries.allow(dav,false));
+        assertEquals(true,retries.allow(deck,false));
+        retries.finished(deck);
+        assertEquals(true,retries.allow(deck,false));
+        assertEquals(true,retries.allow(dav,true));
+    }
     @Test public void projectionDeadlinesAndPrivateWorkerErrorsHaveSeparateSafeReasons() {
         var timeout=NativeHeadlessProjector.projectionFailure(new java.util.concurrent.TimeoutException());
         assertEquals("TIMEOUT",NativeSourceSyncService.logOutcome(timeout));

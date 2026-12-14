@@ -54,20 +54,24 @@ async function waitState(predicate,message){
   assert.fail(message)
 }
 async function savedRelation(fromId,toId,type){return waitState(state=>state.workspace.relations.some(edge=>edge.fromId===fromId&&edge.toId===toId&&edge.type===type),`Relation ${type}: ${fromId} -> ${toId} was not saved`)}
-async function openDependency(){await details().getByRole('tab',{name:'Dependencies',exact:true}).click();await details().getByRole('button',{name:'Add dependency',exact:true}).click();await dialog('Add dependency').waitFor();return dialog('Add dependency')}
+async function openDependency(){await details().getByRole('tab',{name:'Dependencies',exact:true}).click();await details().getByRole('button',{name:'Link existing',exact:true}).click();await dialog('Link dependency').waitFor();return dialog('Link dependency')}
 async function openNotes(){await details().getByRole('tab',{name:'Attachments',exact:true}).click();await details().getByRole('button',{name:'Attach',exact:true}).click();await dialog('Attach notes or files').waitFor();return dialog('Attach notes or files')}
 try{
   await page.goto('http://127.0.0.1:5173')
   await page.getByRole('heading',{name:'My overview',exact:true}).waitFor()
   await page.locator('.list-table-row').filter({hasText:'Edit the opening sequence'}).first().click()
+  await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
   const nativeRow=details().locator('.dependencies-section .inspector-linked-row').filter({hasText:'Deliver the final cut'})
   assert.equal(await nativeRow.getByText('From Deck',{exact:true}).count(),1)
   assert.equal(await nativeRow.getByRole('button',{name:/Remove dependency/}).isEnabled(),true)
   checks.push('Native dependency provenance is visible and removal is available through Deck')
   let picker=await openDependency()
   assert.equal(await picker.getByRole('radio',{name:'Waits for (incoming)',exact:false}).isChecked(),true)
-  assert.ok(await picker.locator('.relation-option').count()>80,'Picker must not silently truncate sources at eighty results')
+  assert.ok(parseInt(await picker.locator('.relation-result-count').innerText(),10)>80,'Picker must not silently truncate sources at eighty results')
+  assert.ok(await picker.locator('.relation-option').count()<=18,'Only the visible result window is rendered')
+  await picker.getByLabel('Find related work',{exact:true}).fill('Send revised estimate')
   assert.equal(await picker.getByRole('radio',{name:'Send revised estimate',exact:true}).isDisabled(),true)
+  await picker.getByLabel('Find related work',{exact:true}).fill('Collect reference material')
   assert.equal(await picker.getByRole('radio',{name:'Collect reference material',exact:true}).isDisabled(),true)
   assert.equal(await picker.getByRole('radio',{name:'Client review',exact:true}).count(),0)
   assert.equal(await picker.getByRole('radio',{name:'Client brief',exact:true}).count(),0)
@@ -75,7 +79,7 @@ try{
   await picker.getByRole('radio',{name:'Prepare review notes',exact:true}).check()
   assert.match(await picker.locator('.relation-preview').textContent(),/Edit the opening sequence waits for Prepare review notes/)
   await page.screenshot({path:'artifacts/relation-picker-dependency.png'})
-  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await picker.getByRole('button',{name:'Link dependency',exact:true}).click()
   await picker.waitFor({state:'hidden'});await savedRelation('card-mine','task-today','depends_on')
   checks.push('Incoming popup searches all task/card sources and rejects duplicate and circular dependencies')
 
@@ -84,7 +88,7 @@ try{
   await picker.getByLabel('Find related work',{exact:true}).fill('Book annual')
   await picker.getByRole('radio',{name:'Book annual service',exact:true}).check()
   assert.match(await picker.locator('.relation-preview').textContent(),/Book annual service waits for Edit the opening sequence/)
-  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await picker.getByRole('button',{name:'Link dependency',exact:true}).click()
   await picker.waitFor({state:'hidden'});await savedRelation('task-personal','card-mine','depends_on')
   assert.ok((await details().locator('.dependencies-section').textContent()).includes('Needed by'))
   checks.push('Outgoing popup stores the inverse depends_on direction and shows Needed by in the inspector')
@@ -114,7 +118,7 @@ try{
   checks.push('The attachment popup links notes natively in Deck; unlink removes the attachment and preserves note content')
 
   await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
-  await details().getByRole('button',{name:'Link another item',exact:true}).click()
+  await details().getByRole('button',{name:'Link related item',exact:true}).click()
   picker=dialog('Link related item')
   await picker.getByLabel('Connection type',{exact:true}).selectOption('event-work')
   await picker.getByLabel('Role',{exact:true}).selectOption('follow_up')
@@ -127,7 +131,8 @@ try{
 
   await page.getByRole('button',{name:'Close item details',exact:true}).click()
   await page.locator('.list-table-row').filter({hasText:'Another client meeting'}).first().click()
-  let otherLinks=details().locator('section[aria-label="Other linked items"]')
+  await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
+  let otherLinks=details().locator('section[aria-label="Related items"]')
   assert.match(await otherLinks.textContent(),/Unavailable item/)
   await otherLinks.getByRole('button',{name:'Remove connection',exact:true}).click()
   await waitState(state=>!state.workspace.relations.some(edge=>edge.id==='missing-scheduled-work'),'Unavailable work relation was not removed')
@@ -136,11 +141,13 @@ try{
 
   await page.getByRole('button',{name:'Close item details',exact:true}).click()
   await page.locator('.list-table-row').filter({hasText:'Client review'}).first().click()
-  otherLinks=details().locator('section[aria-label="Other linked items"]')
+  await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
+  otherLinks=details().locator('section[aria-label="Related items"]')
   assert.match(await otherLinks.textContent(),/Shot checklist/)
   await page.getByRole('button',{name:'Close item details',exact:true}).click()
   await page.locator('.list-table-row').filter({hasText:'Shot checklist'}).first().click()
-  otherLinks=details().locator('section[aria-label="Other linked items"]')
+  await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
+  otherLinks=details().locator('section[aria-label="Related items"]')
   assert.match(await otherLinks.textContent(),/Client review/)
   await otherLinks.getByRole('button',{name:'Remove connection',exact:true}).click()
   await waitState(state=>!state.workspace.relations.some(edge=>edge.id==='legacy-note-schedule'),'Legacy note schedule relation was not removed')

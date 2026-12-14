@@ -17,6 +17,7 @@ const user='fixture-user',home=`/remote.php/dav/calendars/${user}/`,taskList=hom
 const metadataRoot=`/remote.php/dav/files/${user}/Workspace`,plannerRoot=metadataRoot+'/Nextspace'
 const directories=new Set([metadataRoot]),files=new Map(),tasks=new Map(),requests=[],failures=[]
 let fileVersion=0,taskRevision=0,app,page,serverUrl,loseNextTaskResponse=false
+let unavailable,loseDelete
 const xmlEscape=value=>String(value).replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;')
 const row=(href,props)=>`<d:response><d:href>${xmlEscape(href)}</d:href><d:propstat><d:prop>${props}</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
 const xml=value=>`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:cs="http://calendarserver.org/ns/">${value}</d:multistatus>`
@@ -74,7 +75,14 @@ const server=createServer(async(req,res)=>{
     }
     if(route.startsWith(taskList)&&route.endsWith('.ics')){
       const existing=tasks.get(route),etag=existing?`"task-${existing.version}"`:null
+      if(method==='GET' && route===unavailable)return send(res,'',503)
       if(method==='GET')return send(res,existing?.raw||'',existing?200:404,existing?{ETag:etag,'Content-Type':'text/calendar'}:{})
+      if(method==='DELETE'){
+        if(!existing || req.headers['if-match']!==etag)return send(res,'',412)
+        tasks.delete(route);taskRevision++
+        if(loseDelete===route){loseDelete=undefined;res.destroy();return}
+        return send(res,'',204)
+      }
       if(method==='PUT'){
         if(existing?req.headers['if-match']!==etag:req.headers['if-none-match']!=='*')return send(res,'',412)
         new ICAL.Component(ICAL.parse(body));const version=(existing?.version||0)+1
@@ -173,7 +181,7 @@ try{
   loseNextTaskResponse=true;await assert.rejects(invoke('createTask',lost));assert.equal(tasks.size,2)
   state=await invoke('createTask',lost);assert.equal(tasks.size,2);assert.equal(state.records.filter(value=>value.source==='tasks').length,2)
   assert.equal(state.records.find(value=>value.id===state.createdRecordId).completed,false);assert.equal(state.statuses.find(value=>value.source==='tasks').count,2)
-  const queued={title:'A locally saved task',description:'A saved draft',collectionId:collection.id,tags:['Studio'],requireRemote:false}
+  const queued={title:'A locally saved task',description:'A saved draft',collectionId:collection.id,tags:['Studio','High Priority'],requireRemote:false}
   await assert.rejects(invoke('createTask',{...queued,start:'2026-11-20',due:'2026-11-18'}))
   loseNextTaskResponse=true
   state=await invoke('createTask',queued)
@@ -181,6 +189,7 @@ try{
   assert.ok(queuedId);assert.equal(state.createdRecordId,undefined)
   assert.equal(state.pendingNativeEdits.find(edit=>edit.id===queuedId)?.status,'pending')
   assert.equal(state.records.find(value=>value.id===`pending:${queuedId}`)?.title,queued.title)
+  assert.deepEqual(state.records.find(value=>value.id===`pending:${queuedId}`).tags,queued.tags)
   const queueUpdate=await page.waitForFunction(id=>{
     const update=window.latestNativeQueue
     return update?.pendingNativeEdits.some(edit=>edit.id===id&&edit.status==='sending')?update:null
@@ -200,7 +209,9 @@ try{
   const queuedTodo=new ICAL.Component(ICAL.parse(tasks.get(queuedLocation).raw)).getFirstSubcomponent('vtodo')
   assert.equal(queuedTodo.getFirstPropertyValue('x-nextspace-request'),queuedId)
   assert.equal(queuedTodo.getFirstPropertyValue('description'),queued.description)
-  assert.equal(queuedTodo.getFirstPropertyValue('categories'),'Studio')
+  assert.deepEqual(queuedTodo.getAllProperties('categories').flatMap(prop=>prop.getValues()),queued.tags)
+  assert.equal(queuedTodo.getFirstPropertyValue('priority'),1)
+  assert.equal(state.records.find(row=>row.title===queued.title).priority,1)
   // The actual child preload can create a task while the main window stays in the tray.
   await invoke('refresh')
   await invoke('createFloatingWindow',{title:'Fixture tasks',page:'list',scopeId:'all',options:{sourceMode:'selected',collectionIds:[collection.id],kinds:['task']}})
@@ -278,8 +289,83 @@ try{
   assert.equal(storedEvents.length,2)
   assert.equal(storedEvents.find(event=>event.hasProperty('recurrence-id')).getFirstPropertyValue('summary'),'Design review')
   assert.equal(storedEvents.find(event=>event.hasProperty('rrule')).getFirstPropertyValue('summary'),'Morning review')
+  const removeSlot=(record,recurrenceScope)=>invoke('deleteEvent',{id:record.id,etag:record.etag,recurrenceScope,
+    expectedAccount:{serverUrl,username:state.connection.username}})
+  const stale=await page.evaluate(input=>window.workspaceApi.deleteEvent(input).then(()=>null,error=>error),
+    {id:slot.id,etag:slot.etag,recurrenceScope:'occurrence',expectedAccount:{serverUrl,username:state.connection.username}})
+  assert.equal(stale.code,'CONFLICT')
+  assert.match(stale.message,/event changed/)
+  state=await removeSlot(state.records.find(row=>row.id===slot.id),'occurrence')
+  assert.deepEqual(titles(state),['Morning review',undefined,'Morning review'])
+  const remaining=new ICAL.Component(ICAL.parse(tasks.get(eventHref).raw)).getAllSubcomponents('vevent')
+  assert.equal(remaining.length,1)
+  assert.equal(remaining[0].getFirstPropertyValue('exdate').toICALString(),'20261115T100000Z')
+  assert.equal(eventPuts().at(-1).headers['if-match'],'"task-3"')
+  const sibling=state.records.find(row=>row.id===series[2].id)
+  assert.equal(sibling.etag,'"task-4"')
+  state=await removeSlot(sibling,'series')
+  assert.deepEqual(titles(state),[undefined,undefined,undefined])
+  assert.equal(tasks.has(eventHref),false)
+  assert.deepEqual(requests.filter(req=>req.route===eventHref && req.method==='DELETE').map(req=>req.headers['if-match']),['"task-4"'])
+  assert.deepEqual(titles(await invoke('readCalendarWindow',eventScope)),[undefined,undefined,undefined])
+  // Real IPC and journal recovery with an interrupted first edit and no live account.
+  const expectedAccount={serverUrl,username:state.connection.username}
+  const waitQueue=async(id,predicate)=>{
+    for(let i=0;i<200;i++){
+      const snapshot=await invoke('getState')
+      if(predicate(snapshot.pendingNativeEdits.filter(edit=>edit.recordId===id)))return snapshot
+      await new Promise(resolve=>setTimeout(resolve,50))
+    }
+    assert.fail(JSON.stringify((await invoke('getState')).pendingNativeEdits.filter(edit=>edit.recordId===id)))
+  }
+  const task=state.records.find(row=>row.title===queued.title)
+  assert.ok(task.localEdit && state.queuedNativeOperations.includes('deleteTask'))
+  const localDelete={id:task.id,etag:task.etag,expectedAccount,requireRemote:false}
+  await assert.rejects(invoke('deleteTask',{...localDelete,expectedAccount:priorAccount}))
+  await assert.rejects(invoke('deleteTask',{...localDelete,etag:'"old"'}))
+  unavailable=queuedLocation
+  const a=await invoke('updateDescription',{id:task.id,etag:task.etag,description:'First change'})
+  assert.ok(a.queuedNativeEditId)
+  const b=await invoke('updateRecordDates',{id:task.id,etag:task.etag,due:'2026-11-25'})
+  const pending=b.records.find(row=>row.id===task.id)
+  assert.equal(pending.body,'First change')
+  assert.equal(pending.due,'2026-11-25')
+  const c=await invoke('deleteTask',localDelete)
+  assert.ok(c.queuedNativeEditId)
+  assert.equal(c.records.some(row=>row.id===task.id),false)
+  await assert.rejects(invoke('setTaskCompleted',{id:task.id,completed:true}))
+  await waitQueue(task.id,edits=>edits[0]?.status==='waiting'&&edits.length===3)
+  await app.close();app=undefined
+  unavailable=undefined
+  await launch()
+  state=await waitQueue(task.id,edits=>!edits.length)
+  assert.equal(state.records.some(row=>row.id===task.id),false)
+  assert.equal(tasks.has(queuedLocation),false)
+  assert.deepEqual(requests.filter(req=>req.route===queuedLocation && req.headers['if-match'] && ['PUT','DELETE'].includes(req.method))
+    .map(req=>[req.method,req.headers['if-match']]),[['PUT','"task-1"'],['PUT','"task-2"'],['DELETE','"task-3"']])
+  const singleHref=taskList+'personal-event.ics'
+  tasks.set(singleHref,{version:1,raw:[
+    'BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//NextGlance//Fixture//EN','BEGIN:VEVENT',
+    'UID:fictional-event','DTSTAMP:20261101T080000Z','DTSTART:20261114T100000Z',
+    'DTEND:20261114T110000Z','SUMMARY:Private booking','END:VEVENT','END:VCALENDAR','',
+  ].join('\r\n')});taskRevision++
+  await invoke('refresh')
+  state=await invoke('readCalendarWindow',eventScope)
+  const booking=state.records.find(row=>row.title==='Private booking')
+  assert.ok(booking?.localEdit && state.queuedNativeOperations.includes('deleteEvent'))
+  const moved=await invoke('updateRecordDates',{id:booking.id,start:'2026-11-14T11:00:00Z',end:'2026-11-14T12:00:00Z',etag:booking.etag})
+  assert.ok(moved.queuedNativeEditId)
+  const saved=await waitQueue(booking.id,edits=>!edits.length)
+  const revised=saved.records.find(row=>row.id===booking.id)
+  assert.equal(revised.etag,'"task-2"')
+  loseDelete=singleHref
+  const removal=await invoke('deleteEvent',{id:booking.id,etag:revised.etag,expectedAccount,requireRemote:false})
+  assert.ok(removal.queuedNativeEditId && !removal.records.some(row=>row.id===booking.id))
+  await waitQueue(booking.id,edits=>!edits.length)
+  assert.deepEqual(requests.filter(req=>req.route===singleHref && req.method==='DELETE').map(req=>req.headers['if-match']),['"task-2"'])
+  assert.equal(tasks.has(singleHref),false)
   assert.deepEqual(failures,[]);assert.deepEqual(errors,[])
-  console.log('Passed Windows preload, scoped refresh, account guards, task queue recovery, and floating-window creation. Occurrence and series edits each issued one conditional PUT. A refused connection preserved cached records, and Tasks and Calendar refreshed after the server returned.')
+  console.log('Passed Windows preload, scoped refresh, account guards, task queue recovery, floating-window creation, recurrence edits, conditional occurrence exclusion and series deletion. A refused connection preserved cached records, and Tasks and Calendar refreshed after the server returned.')
 }finally{
   await app?.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().forEach(window=>window.destroy())).catch(()=>{})
   await app?.close().catch(()=>{})

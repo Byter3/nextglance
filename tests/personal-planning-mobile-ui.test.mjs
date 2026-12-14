@@ -72,7 +72,7 @@ test('Android-capability App keeps personal columns, work blocks and related lin
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.plans.length===0)
 
       await inspector.getByRole('tab',{name:'Dependencies',exact:true}).tap()
-      await inspector.getByRole('button',{name:'Link another item',exact:true}).tap()
+      await inspector.getByRole('button',{name:'Link related item',exact:true}).tap()
       const relation=page.getByRole('dialog',{name:'Link related item',exact:true})
       await relation.getByLabel('Connection type',{exact:true}).selectOption('related')
       await relation.getByLabel('Find related work',{exact:true}).fill('Prepare review notes')
@@ -80,7 +80,7 @@ test('Android-capability App keeps personal columns, work blocks and related lin
       await relation.getByRole('button',{name:'Link item',exact:true}).tap()
       await relation.waitFor({state:'detached'})
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.relations.some(edge=>edge.fromId==='card-mine'&&edge.toId==='task-today'&&edge.type==='related'))
-      const links=inspector.getByRole('region',{name:'Other linked items',exact:true})
+      const links=inspector.getByRole('region',{name:'Related items',exact:true})
       await links.getByText('Prepare review notes',{exact:true}).waitFor()
       await links.getByRole('button',{name:'Remove connection',exact:true}).tap()
       await page.waitForFunction(()=>window.__metadataWrites.at(-1)?.relations.length===0)

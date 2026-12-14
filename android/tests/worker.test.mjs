@@ -13,7 +13,7 @@ const deferred=()=>{let resolve;const promise=new Promise(done=>{resolve=done});
 const account={name:'fixture',username:'tester',serverUrl:'https://cloud.example.test'}
 const wrap=node=>({postMessage:value=>node.postMessage(value),terminate:()=>node.terminate(),addEventListener(type,listener){node.on(type,type==='message'?data=>listener({data}):listener)}})
 const envelope=value=>JSON.stringify({version:1,generation:1,value})
-function fixture({count=3,holdPrivate=false,holdAuth=false}={}){
+function fixture({count=3,holdPrivate=false,holdAuth=false,readonlyResults=false}={}){
   const releasePrivate=deferred(),privateEntered=deferred(),releaseAuth=deferred(),saved=new Map(),workers=[]
   let calls=0,authCalls=0,diagnosticChanges=0
   const rows=Array.from({length:count},(_,i)=>({id:`note-${i}`,source:'notes',kind:'note',title:`Fixture note ${i}`,collectionId:'notes',description:'Context '.repeat(150),readonly:false,remote:{id:i+1,secretFixture:'private-only'}}))
@@ -28,7 +28,7 @@ function fixture({count=3,holdPrivate=false,holdAuth=false}={}){
     'network.status':async()=>({connected:false,connectionType:'none'}),'hints.save':async()=>{},'hints.clear':async()=>{},
   }
   effects['native.cacheFile']=chunkPort({size:effects['files.size'],read:effects['files.read'],write:effects['files.write'],remove:effects['files.remove']})
-  const api=createWorkerApi({createWorker:()=>{calls++;const thread=new Worker(new URL('./fixtures/data-worker.mjs',import.meta.url));workers.push(thread);return wrap(thread)},effects,isNative:true,onDiagnosticsChange:()=>diagnosticChanges++})
+  const api=createWorkerApi({createWorker:()=>{calls++;const thread=new Worker(new URL('./fixtures/data-worker.mjs',import.meta.url));workers.push(thread);return wrap(thread)},effects,isNative:true,readonlyResults,onDiagnosticsChange:()=>diagnosticChanges++})
   return {api,effects,saved,state,workers,releasePrivate,privateEntered,releaseAuth,counts:()=>({calls,authCalls,diagnosticChanges})}
 }
 
@@ -38,6 +38,21 @@ test('publication deltas preserve order/deletions/account epochs and return deta
   const frame=pub.encode({...state,records:[{id:'b',title:'B changed'},{id:'c',title:'C'}]});assert.equal(frame.full,undefined);assert.deepEqual(frame.records.removed,['a']);mirror.apply(frame);assert.deepEqual(mirror.read().records.map(row=>row.id),['b','c'])
   const skip=pub.encode({...state,revision:3});pub.encode({...state,revision:4});const later=pub.encode({...state,revision:5});assert.throws(()=>mirror.apply(later),{code:'STATE_GAP'});mirror.apply(pub.encode({...state,connection:{serverUrl:'https://other.example',username:'another'}},true));assert.equal(mirror.read().connection.username,'another');assert.equal(mirror.apply(skip),false)
 })
+test('immutable worker replies share untouched rows but never return the mutable outer state',async t=>{
+  const f=fixture({readonlyResults:true,holdPrivate:true})
+  t.after(()=>{f.releasePrivate.resolve();f.api.dispose()})
+  const first=await f.api.getState(), second=await f.api.getState()
+  assert.ok(first.records.length)
+  assert.notStrictEqual(first.records,second.records)
+  assert.strictEqual(first.records[0],second.records[0])
+  assert.throws(()=>{first.records[0].title='Changed'},TypeError)
+  first.records.length=0
+  first.connection.serverUrl='https://other.example.test'
+  const again=await f.api.getState()
+  assert.deepEqual(again.records,second.records)
+  assert.equal(again.connection.serverUrl,account.serverUrl)
+})
+
 test('RPC closes every pending request and rejects arbitrary methods and file paths',async()=>{
   const sent=[],rpc=createRpc({session:'abcdef0123456789',send:value=>sent.push(value),methods:COMMANDS})
   await assert.rejects(rpc.call('__proto__'),{code:'SECURITY'});const pending=rpc.call('refresh');rpc.close();await assert.rejects(pending,{code:'UNAVAILABLE'});assert.equal(rpc.pending,0)

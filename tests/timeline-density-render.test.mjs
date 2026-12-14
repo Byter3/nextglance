@@ -14,7 +14,7 @@ test('actual Timeline shares compact row geometry with dependency routes and has
   try{
     const {default:Timeline}=await server.ssrLoadModule('/src/PlannerTimeline.vue')
     const props={records:[
-      {id:'first',kind:'task',source:'tasks',collectionId:'work',title:'Prepare draft',start:'2026-11-12',due:'2026-11-13'},
+      {id:'first',kind:'task',source:'tasks',collectionId:'work',title:'Prepare draft',priority:3,start:'2026-11-12',due:'2026-11-13'},
       {id:'second',kind:'task',source:'tasks',collectionId:'work',title:'Review draft',start:'2026-11-14',due:'2026-11-15'},
     ],collections:[{id:'work',source:'tasks',title:'Project tasks'}],relations:[{id:'dependency',type:'depends_on',fromId:'second',toId:'first'}],plans:[],anchor:new Date('2026-11-12T00:00:00'),colorFor:()=>'#123456',scopeId:'all',daysCount:7,canReorder:true}
     for(const compactControls of [false,true]){
@@ -36,7 +36,7 @@ test('actual Timeline shares compact row geometry with dependency routes and has
     assert.match(collapsedHtml,/list-collapsed/)
     assert.match(collapsedHtml,/--list-width:40px/)
     assert.match(collapsedHtml,/aria-label="Expand work list"/)
-    assert.match(collapsedHtml,/timeline-bar-title"[^>]*>Prepare draft/)
+    assert.match(collapsedHtml,/timeline-bar-title"[^>]*><span class="priority-marker"[^>]*aria-label="High Priority"[^>]*>.*?<\/span>Prepare draft/)
     const parent={id:'cut',kind:'card',source:'deck',collectionId:'studio',title:'Studio cut',start:'2026-11-12',due:'2026-11-16'}
     const family={...props,records:[...props.records,parent],relations:[...props.relations,{id:'hierarchy',type:'subtask_of',fromId:'first',toId:'cut'}]}
     let hierarchyView

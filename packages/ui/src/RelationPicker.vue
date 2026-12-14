@@ -1,27 +1,32 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch, toRaw } from 'vue'
-import { ArrowDownLeft, ArrowRight, ArrowUpRight, BookOpen, CalendarDays, Check, CheckCircle2, FileText, FolderKanban, GitBranch, Link2, Search } from 'lucide-vue-next'
+import DependencyIcon from './DependencyIcon.vue'
+import { BookOpen, CalendarDays, Check, CheckCircle2, FileText, FolderKanban, GitBranch, Link2, Search } from 'lucide-vue-next'
 import type { Relation, WorkspaceRecord } from '@nextspace/contracts'
 import { isClosed } from '@nextspace/core/planner.mjs'
-import { createRelationPickerIndex, relationPickerIntent } from '@nextspace/core/relation-picker.mjs'
+import { createRelationPickerIndex, dependencyPickerItems, relationPickerIntent } from '@nextspace/core/relation-picker.mjs'
 import type { DependencyDirection, RelationPickerIntent, RelationPickerMode } from '@nextspace/core/relation-picker.mjs'
 import { excerpt, shortDate, sourceLabels } from './planner-ui'
 
-const props = defineProps<{ record: WorkspaceRecord; records: WorkspaceRecord[]; candidateIds?:string[]; candidateScope?:string; relations: Relation[]; mode: RelationPickerMode; taskOnly?:boolean; busy?: boolean; error?: string; deckAvailable?: boolean }>()
+const props = defineProps<{ record: WorkspaceRecord; records: WorkspaceRecord[]; candidateIds?:string[]; candidateScope?:string; relations: Relation[]; mode: RelationPickerMode; busy?: boolean; error?: string; deckAvailable?: boolean }>()
 const emit = defineEmits<{ add: [intent: RelationPickerIntent]; cancel: []; dirty: [value: boolean] }>()
 const query = ref(''), selectedId = ref(''), direction = ref<DependencyDirection>('incoming')
 const relatedType = ref<'related'|'event-work'>('related'), role = ref<'preparation'|'during'|'follow_up'>('preparation')
 const effectiveMode = computed(() => props.mode === 'related' ? relatedType.value : props.mode)
 const searchInput = ref<HTMLInputElement>()
 const icons = { task: CheckCircle2, card: FolderKanban, event: CalendarDays, note: FileText, page: BookOpen }
-const title = computed(() => props.taskOnly ? 'Link existing task' : props.mode === 'dependency' ? 'Add dependency' : props.mode === 'note' ? 'Link a note' : 'Link related item')
-const actionLabel = computed(() => props.taskOnly ? 'Link task' : props.mode === 'dependency' ? 'Add dependency' : props.mode === 'note' ? 'Link note' : 'Link item')
+const title = computed(() => props.mode === 'dependency' ? 'Link dependency' : props.mode === 'note' ? 'Link a note' : 'Link related item')
+const actionLabel = computed(() => props.mode === 'dependency' ? 'Link dependency' : props.mode === 'note' ? 'Link note' : 'Link item')
 const allowedIds=computed(()=>props.candidateIds?new Set(props.candidateIds):null)
 const relationIndex=computed(()=>createRelationPickerIndex(props.records.map(item=>{void item.id;void item.kind;void item.source;return toRaw(item)}),props.relations.map(edge=>({...edge}))))
 const resultList=ref<HTMLElement>(),scrollTop=ref(0),rowHeight=88,windowCount=18
 const windowStart=computed(()=>Math.max(0,Math.floor(scrollTop.value/rowHeight)-3))
 const visibleResults=computed(()=>results.value.slice(windowStart.value,windowStart.value+windowCount))
-const candidates = computed(() => props.records.filter(item => item.id !== props.record.id && (!props.taskOnly||item.kind==='task') && (!allowedIds.value||allowedIds.value.has(item.id)) && (props.mode === 'dependency' ? ['task', 'card'].includes(item.kind) : props.mode === 'note' ? ['note', 'page'].includes(item.kind) : effectiveMode.value === 'event-work' ? item.kind === 'event' : true)))
+const filters = [{id:'all',label:'All'},{id:'task',label:'Tasks'},{id:'card',label:'Deck cards'}] as const
+const filter = ref<typeof filters[number]['id']>('all')
+const candidates = computed(() => props.mode==='dependency'
+  ? dependencyPickerItems(props.records,props.record.id,props.candidateIds,filter.value)
+  : props.records.filter(item => item.id !== props.record.id && (!allowedIds.value||allowedIds.value.has(item.id)) && (props.mode === 'note' ? ['note', 'page'].includes(item.kind) : effectiveMode.value === 'event-work' ? item.kind === 'event' : true)))
 const results = computed(() => {
   const words = query.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean)
   return candidates.value.filter(item => {
@@ -30,14 +35,14 @@ const results = computed(() => {
   }).map(item => ({ item, eligibility: eligibility(item) }))
     .sort((a, b) => Number(b.eligibility.ok) - Number(a.eligibility.ok) || Number(isClosed(a.item)) - Number(isClosed(b.item)) || a.item.title.localeCompare(b.item.title))
 })
-const chosen = computed(() => relationIndex.value.byId.get(selectedId.value))
+const chosen = computed(() => selectedId.value ? results.value.find(row=>row.item.id===selectedId.value)?.item : undefined)
 const chosenEligibility = computed(() => chosen.value ? eligibility(chosen.value) : undefined)
 const nativeChoice = computed(() => chosen.value && props.mode === 'dependency' && props.record.source === 'deck' && chosen.value.source === 'deck')
 function eligibility(item: WorkspaceRecord) {
   if(allowedIds.value&&!allowedIds.value.has(item.id))return {ok:false,message:'This item is outside the current Space’s sources.'}
   return relationIndex.value.eligibility(props.record,item,effectiveMode.value,direction.value,{deckAvailable:props.deckAvailable})
 }
-watch(results,()=>{scrollTop.value=0;if(resultList.value)resultList.value.scrollTop=0})
+watch(results,()=>{if(selectedId.value&&!chosen.value)selectedId.value='';scrollTop.value=0;if(resultList.value)resultList.value.scrollTop=0})
 async function moveSelection(event:KeyboardEvent){
   if(!['ArrowDown','ArrowUp','Home','End'].includes(event.key)||props.busy)return
   event.preventDefault()
@@ -54,7 +59,7 @@ const successor = computed(() => direction.value === 'incoming' ? props.record.t
 watch(selectedId, value => emit('dirty', Boolean(value)), { immediate: true })
 watch(direction, () => { selectedId.value = '' })
 watch(relatedType, () => { selectedId.value = '' })
-watch(() => [props.record.id, props.mode], () => { selectedId.value = ''; query.value = ''; direction.value = 'incoming' })
+watch(() => [props.record.id, props.mode], () => { selectedId.value = ''; query.value = ''; filter.value='all'; direction.value = 'incoming' })
 onMounted(async () => { await nextTick(); searchInput.value?.focus() })
 function submit() {
   if (props.busy || !chosen.value || !chosenEligibility.value?.ok) return
@@ -77,12 +82,15 @@ function itemStatus(item: WorkspaceRecord) {
     <form @submit.prevent="submit">
       <fieldset v-if="mode === 'dependency'" class="direction-picker" :disabled="busy">
         <legend>Which way does the work flow?</legend>
-        <label :class="{active:direction==='incoming'}"><input v-model="direction" type="radio" name="dependency-direction" value="incoming"/><ArrowDownLeft :size="19"/><span><strong>Waits for (incoming)</strong><small>This item needs the selected work first.</small></span></label>
-        <label :class="{active:direction==='outgoing'}"><input v-model="direction" type="radio" name="dependency-direction" value="outgoing"/><ArrowUpRight :size="19"/><span><strong>Needed by (outgoing)</strong><small>The selected work needs this item first.</small></span></label>
+        <label :class="{active:direction==='incoming'}"><input v-model="direction" type="radio" name="dependency-direction" value="incoming"/><DependencyIcon direction="incoming" :size="19"/><span><strong>Waits for (incoming)</strong><small>This item needs the selected work first.</small></span></label>
+        <label :class="{active:direction==='outgoing'}"><input v-model="direction" type="radio" name="dependency-direction" value="outgoing"/><DependencyIcon direction="outgoing" :size="19"/><span><strong>Needed by (outgoing)</strong><small>The selected work needs this item first.</small></span></label>
       </fieldset>
       <p v-else class="relation-intro">{{ mode === 'note' ? 'Find a note or Collective page to keep alongside this item.' : 'Choose an item to connect without making a scheduling dependency.' }}</p>
       <div v-if="mode==='related'" class="related-options"><label>Connection type<select v-model="relatedType" aria-label="Connection type" :disabled="busy"><option value="related">Related item</option><option value="event-work">Work for event</option></select></label><label v-if="relatedType==='event-work'">Role<select v-model="role" aria-label="Role" :disabled="busy"><option value="preparation">Preparation</option><option value="during">During the event</option><option value="follow_up">Follow-up</option></select></label></div>
-      <label class="relation-search"><Search :size="17"/><input ref="searchInput" v-model="query" :disabled="busy" :placeholder="mode==='note'?'Search notes and pages…':mode==='dependency'?'Search tasks and cards…':effectiveMode==='event-work'?'Search calendar events…':'Search all items…'" :aria-label="mode==='note'?'Find a note or page':'Find related work'"/><button v-if="query" type="button" class="text-button" :disabled="busy" @click="query=''">Clear</button></label>
+      <label class="relation-search"><Search :size="17"/><input ref="searchInput" v-model="query" :disabled="busy" :placeholder="mode==='note'?'Search notes and pages…':mode==='dependency'?'Search tasks and Deck cards…':effectiveMode==='event-work'?'Search calendar events…':'Search all items…'" :aria-label="mode==='note'?'Find a note or page':'Find related work'"/><button v-if="query" type="button" class="text-button" :disabled="busy" @click="query=''">Clear</button></label>
+      <div v-if="mode==='dependency'" class="dependency-filter" role="group" aria-label="Filter by item type">
+        <button v-for="option in filters" :key="option.id" type="button" :aria-pressed="filter===option.id" :disabled="busy" @click="filter=option.id">{{option.label}}</button>
+      </div>
       <p class="relation-result-count" aria-live="polite">{{ results.length }} {{ results.length === 1 ? 'item' : mode === 'note' ? 'notes and pages' : 'items' }}{{ query ? results.length === 1 ? ' matches your search' : ' match your search' : ' across '+(candidateScope||'your loaded sources') }}</p>
       <div ref="resultList" class="relation-results" role="radiogroup" tabindex="0" :aria-label="mode==='note'?'Choose note':'Choose related item'" @scroll="scrollTop=($event.target as HTMLElement).scrollTop" @keydown="moveSelection">
         <div aria-hidden="true" :style="{height:windowStart*rowHeight+'px'}"/>
@@ -96,7 +104,7 @@ function itemStatus(item: WorkspaceRecord) {
         <div v-if="!results.length" class="relation-empty"><component :is="mode==='note'?FileText:GitBranch" :size="24"/><strong>{{ query ? 'No matches' : mode==='note'?'No notes or pages loaded':'No other work available' }}</strong><span>{{ query ? 'Try another title or source name.' : mode==='note'?'Refresh your sources to load Notes and Collectives.':'Tasks and Deck cards appear here after your sources are refreshed.' }}</span></div>
       </div>
       <div v-if="chosen" class="relation-preview" aria-live="polite">
-        <template v-if="mode==='dependency'"><span class="relation-preview-label">Work order</span><div><strong>{{ predecessor }}</strong><ArrowRight :size="20"/><strong>{{ successor }}</strong></div><p>{{ successor }} waits for {{ predecessor }}. Dates stay unchanged.</p><p>{{nativeChoice?'Saved in Nextcloud Deck. Changes here update the native dependency.':'This task dependency is saved with your NextGlance planner.'}}</p><p v-if="nativeChoice&&record.collectionId!==chosen.collectionId">Deck’s own picker is limited to one board. It may not display this cross-board dependency until both cards are loaded.</p></template>
+        <template v-if="mode==='dependency'"><span class="relation-preview-label">Work order</span><div><strong>{{ predecessor }}</strong><DependencyIcon :direction="direction" :size="20"/><strong>{{ successor }}</strong></div><p>{{ successor }} waits for {{ predecessor }}. Dates stay unchanged.</p><p>{{nativeChoice?'Saved in Nextcloud Deck. Changes here update the native dependency.':'This task dependency is saved with your NextGlance planner.'}}</p><p v-if="nativeChoice&&record.collectionId!==chosen.collectionId">Deck’s own picker is limited to one board. It may not display this cross-board dependency until both cards are loaded.</p></template>
         <template v-else-if="effectiveMode==='event-work'"><CalendarDays :size="17"/><span>This item is {{ role==='preparation'?'preparation for':role==='follow_up'?'follow-up for':'work during' }} <strong>{{ chosen.title }}</strong>. This does not reserve calendar time.</span></template>
         <template v-else><Link2 :size="17"/><span><strong>{{ chosen.title }}</strong> will be linked to this item.</span></template>
       </div>
@@ -108,6 +116,12 @@ function itemStatus(item: WorkspaceRecord) {
 </template>
 
 <style scoped>
+.dependency-filter{display:inline-flex;gap:3px;max-width:100%;margin:8px 0 0;padding:3px;border-radius:10px;background:var(--hover)}
+.dependency-filter button{padding:5px 12px;border-radius:7px;min-height:32px;font-size:13px;font-weight:600;color:var(--muted)}
+.dependency-filter button:hover{background:var(--hover)}
+.dependency-filter button[aria-pressed=true]{color:var(--primary-soft-text);background:var(--primary-soft);box-shadow:inset 0 0 0 1px var(--border-strong)}
+@media(pointer:coarse){.dependency-filter button{min-height:40px}}
+@media(max-width:480px){.dependency-filter{display:flex}.dependency-filter button{flex:auto;padding-inline:4px}}
 .relation-option{overflow:hidden}.relation-option-body>strong,.relation-option-meta,.relation-unavailable-reason{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
 .related-options{display:flex;gap:14px;margin-bottom:16px}.related-options>label{flex:1;font-size:12px;min-width:0}.related-options select{margin-top:5px}

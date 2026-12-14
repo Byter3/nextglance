@@ -27,7 +27,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
   const children = new Map(), composers = new Map()
   let items, pendingItem
   let library, owner, tray, pendingAction, lastState, publishTimer, midnightTimer, quitting = false, quitReady = false
-  let worker, publication, version=0, snapshotVersion=0, seenCache, seenPresentation, seenDenials
+  let worker, publication, version=0, snapshotVersion=0, seenCache, seenPresentation, seenDenials, pendingDelta
   const current = lib => lib && library === lib && owner === getStore()
   const sessionEnding=()=>{quitting=quitReady=true}
   const report = error => dialog.showErrorBox('Floating windows',error?.message?.startsWith('Saved floating') ? error.message : 'The window settings could not be saved or opened. Check your local storage and try again.')
@@ -102,7 +102,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
   function stopProjection(){
     clearTimeout(publishTimer);clearTimeout(midnightTimer);clearTimeout(noteTimer)
     noteTimer=undefined;noteCheck=false;requestedNotes.clear()
-    publishTimer=midnightTimer=lastState=publication=seenCache=seenPresentation=seenDenials=undefined
+    publishTimer=midnightTimer=lastState=publication=seenCache=seenPresentation=seenDenials=pendingDelta=undefined
     version++
     worker?.close();worker=undefined
   }
@@ -115,30 +115,53 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       {type:'separator'},{label:'Quit NextGlance',click:() => app.quit()},
     ]))
   }
-  function scheduleMidnight() {
+  function scheduleClockUpdate() {
     clearTimeout(midnightTimer)
     if (!children.size) return
-    const next = new Date()
-    next.setHours(24,0,0,100)
-    midnightTimer = setTimeout(invalidate,Math.max(1,next.getTime()-Date.now()))
+    const midnight = new Date()
+    midnight.setHours(24,0,0,0)
+    const boundary = child => child.item ? child.data?.record?.nextPriorityChangeAt : child.data?.view?.nextPriorityChangeAt
+    let next = midnight.getTime()
+    for (const child of children.values()) {
+      const at = boundary(child)
+      if (Number.isFinite(at)) next = Math.min(next,at)
+    }
+    midnightTimer = setTimeout(()=>{
+      const now = Date.now()
+      if (now>=midnight.getTime()) return invalidate()
+      let expired = false
+      for (const child of children.values()) {
+        const at = boundary(child)
+        if (Number.isFinite(at) && at<=now) {
+          invalidateChild(child)
+          expired = true
+        }
+      }
+      if (!expired) scheduleClockUpdate()
+    },Math.max(1,next-Date.now()))
     midnightTimer.unref()
   }
   async function publish() {
     clearTimeout(publishTimer); publishTimer = undefined
     if(publication)return publication
     if (!current(library) || !children.size) return
+    // getState can synchronously publish the first snapshot and revise every
+    // window. Take the revision fence afterwards to avoid a second first pass.
+    const snapshot=readable(lastState || getState())
     const lib=library,stampVersion=version
     // Capture only windows needing a projection and fence each result against
     // its own requested revision, including close/reopen of the same ID.
     const requested=new Map()
     for (const [id,child] of children) if (child.prepared!==child.revision) requested.set(id,child.revision)
     if (!requested.size) return
-    const snapshot=readable(lastState || getState())
     const rows=lib.windows.filter(row=>requested.has(row.id))
     const appearance = widgetAppearance(snapshot)
     const configs = rows.map(config)
     const openItems=items.windows.filter(row=>requested.has(itemKey(row.id)))
-    const work=projector().run(snapshot,configs,{...options(),itemIds:openItems.map(row=>row.recordId||row.id),itemScopes:Object.fromEntries(openItems.map(row=>[row.recordId||row.id,row.scopeId]))},undefined,'project',lastState ? snapshotVersion : undefined).then(result=>{
+    const delta=pendingDelta
+    pendingDelta=undefined
+    const work=projector().run(snapshot,configs,{...options(),itemIds:openItems.map(row=>row.recordId||row.id),itemScopes:Object.fromEntries(openItems.map(row=>[row.recordId||row.id,row.scopeId])),
+      itemShowQuadrants:Object.fromEntries(openItems.map(row=>[row.recordId||row.id,row.showPriorityQuadrant===true]))},undefined,'project',lastState ? snapshotVersion : undefined,delta).then(result=>{
       if (!current(lib)) return
       const projections=openItems.length ? result.pages : result
       openItems.forEach((row,index)=>{
@@ -150,7 +173,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
           void items.update(row.id,{recordId:record.id}).catch(report)
         }
         const glass=applyBackdrop(child,{transparency:32})
-        const data={record,appearance,pinned:row.pinned,glass}
+        const data={record,appearance,pinned:row.pinned,glass,showPriorityQuadrant:row.showPriorityQuadrant===true}
         const stamp=JSON.stringify(data)
         child.prepared=child.revision
         if (stamp===child.stamp) return
@@ -162,7 +185,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
         const child=children.get(row.id),view=projections[index]
         if(!child || child.window.isDestroyed() || child.revision!==requested.get(row.id))return
         const glass=applyBackdrop(child,configs[index])
-        const stamp=JSON.stringify([view.fingerprint,appearance,row.pinned,row.generation,glass,row.collapsedListGroups])
+        const stamp=JSON.stringify([view.fingerprint,view.nextPriorityChangeAt,appearance,row.pinned,row.generation,glass,row.collapsedListGroups])
         child.prepared=child.revision
         if(row.page==='notes'){
           const noteStamp=JSON.stringify([row.generation,snapshot.statuses.find(status=>status.source==='notes')])
@@ -172,7 +195,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
         child.stamp=stamp; child.data={windowId:row.id,view,config:configs[index],appearance,pinned:row.pinned,glass}
         if(child.window.webContents.getURL()===entry())child.window.webContents.send('nextspace:floatUpdated',child.data)
       })
-      scheduleMidnight()
+      scheduleClockUpdate()
     })
     publication=work
     try {await work}
@@ -192,8 +215,8 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     if (!current(library) || !children.size) return
     // The store replaces its envelope on every source or Space commit. The
     // public queue, verification flags and theme can also change independently.
-    const presentation=JSON.stringify([snapshot.revision,snapshot.workspace.updatedAt,snapshot.statuses,snapshot.storage?.lastSyncedAt,snapshot.connection?.connected,
-      snapshot.pendingNativeEdits?.map(edit=>[edit.id,edit.status]),widgetAppearance(snapshot)])
+    const presentation=JSON.stringify([snapshot.revision,snapshot.workspace.updatedAt,snapshot.statuses,snapshot.storage?.lastSyncedAt,snapshot.connection?.connected,snapshot.priorityUrgencyHours,
+      snapshot.queuedNativeOperations,snapshot.pendingNativeEdits?.map(edit=>[edit.id,edit.status]),widgetAppearance(snapshot)])
     if(owner.value && seenCache===owner.value && seenPresentation===presentation) return
     seenCache=owner.value; seenPresentation=presentation
     const denials=JSON.stringify(snapshot.statuses.filter(status=>status.permissionDenied||status.revokedCollectionIds?.length)
@@ -204,9 +227,15 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
       if (child.item) {
         const record=child.data.record
         recordIndex ??= new Map(snapshot.records.map(record=>[record.id,record]))
-        if (record && ((denials!=='[]' && denials!==seenDenials) || !availableRecord(snapshot,record.id,recordIndex) || [...record.subtasks,...(record.dependencies||[])].some(task=>!availableRecord(snapshot,task.id,recordIndex)))) {
-          child.stamp=undefined;child.data={...child.data,record:null}
-          child.window.setTitle('Item unavailable')
+        const unavailable=record && ((denials!=='[]' && denials!==seenDenials) || !availableRecord(snapshot,record.id,recordIndex))
+        const visible=task=>availableRecord(snapshot,task.id,recordIndex)
+        if (record && (unavailable || !record.subtasks.every(visible) || record.dependencies?.every(visible)===false)) {
+          // Remove missing links immediately. Clearing the parent would discard
+          // its draft and erase the IDs needed to invalidate its projection.
+          const retained=unavailable ? null : {...record,subtasks:record.subtasks.filter(visible),dependencies:record.dependencies?.filter(visible)}
+          child.stamp=child.prepared=undefined
+          child.data={...child.data,record:retained}
+          if(!retained)child.window.setTitle('Item unavailable')
           if (child.window.webContents.getURL()===entry(true)) child.window.webContents.send('nextspace:itemUpdated',child.data)
         }
       } else if(denials!=='[]' && denials!==seenDenials){
@@ -218,6 +247,12 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     }
     seenDenials=denials
     const change=floatingChanges(lastState,snapshot)
+    // Coalesce edits that arrive within the publish delay. A skipped version,
+    // a replaced worker, or any unsafe baseline automatically gets a full copy.
+    if(change?.delta) {
+      const rows=pendingDelta ? [...new Map([...pendingDelta.rows,...change.delta.rows])] : change.delta.rows
+      pendingDelta=rows.length<=256 ? {...change.delta,baseVersion:pendingDelta?.baseVersion??snapshotVersion,rows} : undefined
+    } else pendingDelta=undefined
     lastState = snapshot
     snapshotVersion++
     const nextVersion=++version
@@ -580,6 +615,15 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     if (!current(lib) || !child) throw Error('Item window access denied.')
     if(action==='openCapture')return openCapture(child,lib,value)
     if(action==='external')return captureOperation(action,value,captureContext(child,lib,value?.generation))
+    if(action==='setShowPriorityQuadrant') {
+      if(typeof value!=='boolean'||!['task','card'].includes(child.data?.record?.kind)) throw Error('This item cannot display a priority quadrant.')
+      await items.update(child.id,{showPriorityQuadrant:value})
+      if(current(lib)&&children.get(itemKey(child.id))===child){
+        invalidateChild(child)
+        while(current(lib)&&children.get(itemKey(child.id))===child&&child.prepared!==child.revision) await publish()
+      }
+      return
+    }
     if (action==='close') {child.closeAccepted=true;child.window.close(); return}
     if (action==='pin') {
       if (typeof value!=='boolean') throw Error('Invalid pin setting.')
@@ -610,7 +654,7 @@ export function installFloatingHost({app,BrowserWindow,Tray,Menu,screen,nativeTh
     pendingItem={child,recordId:record.id}
     showMain();getMain()?.webContents.send('nextspace:itemWindowNavigation')
   }
-  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription','openCapture','external']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
+  for (const act of ['read','pin','close','navigate','readNote','readNoteTags','saveNote','completeTask','saveChecklist','saveDescription','setShowPriorityQuadrant','openCapture','external']) ipcMain.handle('nextspace:item:'+act,(event,value)=>itemAction(event,act,value))
   tray = new Tray(icon)
   tray.setToolTip('NextGlance'); tray.on('click',showMain); trayMenu()
   app.on('before-quit',event=>{

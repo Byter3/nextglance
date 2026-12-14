@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DateRangeFields from './DateRangeFields.vue'
 import {computed,onMounted,ref,toRaw,watch} from 'vue'
 import type {Collection,PendingNativeEdit,Relation,Workspace,WorkspaceRecord} from '@nextspace/contracts'
 import {checklistTaskCandidates,pendingManualCardTaskEntries,prepareCardTask,readCardTaskEntry} from '@nextspace/core/card-tasks.mjs'
@@ -75,7 +76,7 @@ async function submit(){
             </label>
           </div>
           <CreationTagsField v-if="hasNewTasks" v-model="tags" :records="records" :collections="calendarCollections||collections" :disabled="locked"/>
-          <div class="form-two"><label>Start <small>optional</small><input v-model="dates.start" aria-label="Task start" :type="dates.allDay?'date':'datetime-local'"/></label><label>Due <small>optional</small><input v-model="dates.end" aria-label="Task due" :type="dates.allDay?'date':'datetime-local'"/></label></div>
+          <DateRangeFields v-model:start="dates.start" v-model:end="dates.end" kind="task" :all-day="dates.allDay" start-label="Task start" end-label="Task due" end-title="Due" :disabled="locked"/>
           <div class="task-date-actions"><button type="button" class="text-button" :aria-expanded="visualDates" @click="visualDates=!visualDates">{{visualDates?'Hide date planner':'Choose dates visually'}}</button><button v-if="dates.start||dates.end" type="button" class="text-button" @click="dates={start:'',end:'',allDay:false}">Clear dates</button></div>
           <SchedulingWeek v-if="visualDates" draft-label="Task dates" :context-key="card.id+':tasks'" :records="records" :collections="calendarCollections||[]" :plans="workspace.plans" :calendar-colors="workspace.appearance.calendarColors" :start="datePreview?.start||''" :end="datePreview?.end||''" :all-day="datePreview?.allDay||false" :disabled="locked" @change="chooseSlot"/>
           <p v-if="visualDates" class="field-hint">These are task dates. No calendar event is created.</p>

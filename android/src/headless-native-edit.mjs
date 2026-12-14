@@ -16,15 +16,17 @@ export async function runHeadlessNativeEdit(input, effect) {
   const account=checkedAccount(input?.account)
   if (!account || !Number.isFinite(input.now) || typeof input.mayHaveSent!=='boolean') return {status:'review',code:'VALIDATION'}
   const nativePort=(row)=>{
-    let sent=false
+    let sent=false,written
     const send=(kind,params)=>effect(kind,{...params,...(input.entry?.checklist?{editId:row.entry.id}:{})})
     const fetch=async(url,{method='GET',headers={},body,maxResponseBytes})=>{
-      const mutating=method==='PUT'||method==='POST'
+      const mutating=method==='PUT'||method==='POST'||method==='DELETE'
       if (mutating && (await send('intent-to-send',{}))?.sent!==true) throw problem('Could not record the upload attempt.','CACHE_WRITE')
       try {
         const reply=await send('request',{url,method,headers,...(body===undefined?{}:{body}),maxBytes:maxResponseBytes})
         if(mutating)sent=true
-        return responseFromEffect(reply)
+        const response=responseFromEffect(reply)
+        if(method==='PUT' && response.status>=200 && response.status<300)written=response.headers.get('etag')
+        return response
       } catch(error) {
         if(mutating&&!['VALIDATION','SECURITY','CACHE_WRITE'].includes(error.code))sent=true
         throw error
@@ -32,7 +34,7 @@ export async function runHeadlessNativeEdit(input, effect) {
     }
     const client=new NextcloudClient({...account,accountUser:account.username},{
       authentication:'delegated',includeTheme:false,fetch,now:()=>new Date(input.now),elapsedNow:()=>Date.now(),runtime:portableRuntime})
-    return {...row,client,wasSent:()=>sent,saveStage:async stage=>{
+    return {...row,client,wasSent:()=>sent,putEtag:()=>written,saveStage:async stage=>{
       if((await send('checklist-stage',{stage}))?.saved!==true)throw problem('The checklist checkpoint was not saved.','CACHE_WRITE')
     }}
   }

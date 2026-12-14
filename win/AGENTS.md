@@ -6,6 +6,14 @@ Visible branding is **NextGlance**. A display-name change must preserve the exis
 
 ## Stack and boundaries
 
+RELEASE-72 packages ordered local edits at **0.7.2/build70**. Run `node win/tests/task-creation-ipc.mjs` to check conditional updates, recovery after restart and reviewed deletions in an isolated profile. Retain the Windows refresh engine, versioned executables and stable Latest target.
+
+RELEASE-71 packages the dependency picker and guarded Deck edits at **0.7.1/build69**. Run `node win/tests/deck-dependency-ipc.mjs` to check rapid edits and overlapping refreshes against a fictional local account. Verify Latest and keep the previous versioned portable.
+
+RELEASE-70 packages the inspector, dependency navigation and compact priority quadrants at **0.7.0/build68**. Check separate incoming and outgoing counts in Timeline windows and named links in Deck pop-outs. Verify the stable shortcut keeps pointing to the current portable.
+
+RELEASE-65 packages Overview priorities, the updated inspector, resizable Timeline columns and priority markers in floating windows at **0.6.65/build67**. Check the versioned portable and refresh the stable shortcut target.
+
 RELEASE-64 packages the Windows connection reporting and Deck inspector changes at **0.6.64/build66**. Verify the versioned portable and the stable shortcut target.
 
 RELEASE-63 packages Deck comments and avatars, recurring event editing and folder selection in floating Notes collections at **0.6.63/build65**. Preserve earlier portables and verify the stable executable.

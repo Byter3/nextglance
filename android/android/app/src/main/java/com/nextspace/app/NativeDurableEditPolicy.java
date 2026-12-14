@@ -18,19 +18,24 @@ final class NativeDurableEditPolicy {
     private static final String DECK = "index.php/apps/deck/api/v1.0/boards/";
     private static final String NOTES = "index.php/apps/notes/api/v1/notes";
     private static final Map<String, Set<String>> OPERATIONS = Map.of(
-            "tasks", Set.of("createTask", "setTaskCompleted", "updateTaskStatus", "updateDescription", "updateRecordDates"),
-            "calendar", Set.of("createEvent", "updateEvent", "updateRecordDates"),
+            "tasks", Set.of("createTask", "deleteTask", "setTaskCompleted", "updateTaskStatus", "updateDescription", "updateRecordDates"),
+            "calendar", Set.of("createEvent", "deleteEvent", "updateEvent", "updateRecordDates"),
             "deck", Set.of("createCard", "setCardCompleted", "moveCard", "updateDescription", "updateRecordDates"),
             "notes", Set.of("createNote", "updateNote"));
 
     record Request(String url, String method, Map<String, List<String>> headers, String body, int limit) {
-        boolean writes() { return "POST".equals(method) || "PUT".equals(method); }
+        boolean writes() { return "POST".equals(method) || "PUT".equals(method) || "DELETE".equals(method); }
     }
 
     private final NativeLoginFlow.Account account;
     private final String source, operation, id, member, collectionPath, board, item, requestedStack;
-    private final boolean creation, mayHaveSent;
+    private final boolean creation, mayHaveSent, priorityRequested;
+    private boolean labelAttempted, assigned;
+    private final Set<String> priorityLabels = new java.util.HashSet<>();
     private boolean marked, posted;
+    private final boolean deletion;
+    private String deleteEtag;
+    private boolean deletePreflight, deleted;
     private String createdItem;
     private static final String TAGS="remote.php/dav/systemtags";
     private static final String MEMBERS="remote.php/dav/systemtags-relations/files/";
@@ -49,10 +54,12 @@ final class NativeDurableEditPolicy {
         id = editId(entry);
         operation = text(entry, "operation");
         creation = operation.startsWith("create");
+        deletion = "deleteTask".equals(operation) || "deleteEvent".equals(operation);
         JsonObject collection = object(entry, "collection");
         source = text(collection, "source");
         if (!OPERATIONS.getOrDefault(source, Set.of()).contains(operation)) throw invalid();
         JsonObject input = object(entry, "input");
+        priorityRequested = "createCard".equals(operation) && bool(input,"highPriority");
         if ("createNote".equals(operation)) {
             if(input.has("tagIds"))for(var tag:input.getAsJsonArray("tagIds")){
                 String tagId=tag.getAsString();if(!tagId.matches("[1-9][0-9]{0,15}"))throw invalid();selectedTags.add(tagId);
@@ -93,6 +100,16 @@ final class NativeDurableEditPolicy {
             NativeSyncPolicy.locator(account.serverUrl(), new NativeSyncPolicy.Locator("dav", href, expectedMember));
             collectionPath = relative(account, href);
             member = relative(account, expectedMember);
+            if (deletion) {
+                if (!Set.of("id","etag","predecessorId").containsAll(input.keySet()) ||
+                        !text(record,"id").equals(text(input,"id")) || text(record,"id").startsWith("pending:") ||
+                        !text(record,"etag").equals(text(input,"etag")) || !strongTag(text(record,"etag")) ||
+                        !("tasks".equals(source) ? "task" : "event").equals(text(record,"kind")) ||
+                        !source.equals(text(object(record,"identity"),"source")) ||
+                        text(remote,"uid").isBlank() || !text(remote,"raw").startsWith("BEGIN:VCALENDAR") ||
+                        bool(record,"eventSeries") || bool(remote,"invalidScheduling")) throw invalid();
+                if (!input.has("predecessorId")) deleteEtag = text(record,"etag");
+            }
             if (creation && (!expectedMember.equals(text(entry, "href")) || !id.equals(text(input, "requestId"))))
                 throw invalid();
             board = item = requestedStack = null;
@@ -106,6 +123,28 @@ final class NativeDurableEditPolicy {
             item = creation ? null : positiveId(remote, "nativeId");
             board = requestedStack = member = collectionPath = null;
         }
+    }
+
+    private static boolean strongTag(String tag) {
+        return tag.matches("\"[\\x21\\x23-\\x7e\\x80-\\xff]{1,998}\"");
+    }
+
+    // Called only with the copy made by the SQLite transaction. Input from
+    // the Activity cannot supply its own replacement ETag.
+    void bindPredecessor(JsonObject entry, JsonObject proof) throws Exception {
+        var outcome = object(proof,"outcome");
+        if (!deletion || !bool(outcome,"verifiedWrite") || bool(outcome,"deleted") ||
+                !"confirmed".equals(text(outcome,"status"))) return;
+        var record = object(entry,"record");
+        var next = object(outcome,"record");
+        if (text(object(entry,"input"),"predecessorId").equals(editId(proof)) &&
+                text(entry,"accountKey").equals(text(proof,"accountKey")) &&
+                text(entry,"targetKey").equals(text(proof,"targetKey")) &&
+                source.equals(text(next,"source")) && text(record,"id").equals(text(next,"id")) &&
+                text(record,"collectionId").equals(text(next,"collectionId")) &&
+                text(object(record,"remote"),"href").equals(text(object(next,"remote"),"href")) &&
+                text(object(record,"remote"),"uid").equals(text(object(next,"remote"),"uid")) &&
+                strongTag(text(next,"etag"))) deleteEtag=text(next,"etag");
     }
 
     static String editId(JsonObject entry) throws Exception {
@@ -143,15 +182,23 @@ final class NativeDurableEditPolicy {
         String url = text(effect, "url"), method = text(effect, "method");
         String path = relative(account, url);
         String body = effect.has("body") ? text(effect, "body") : null;
-        boolean writing = Set.of("POST", "PUT").contains(method);
+        boolean writing = Set.of("POST", "PUT", "DELETE").contains(method);
         if (writing && (!marked || checklistCard!=null && (!reservationConfirmed || taskConfirmed))) throw denied();
         int limit = number(effect, "maxBytes");
         if (limit < 1 || limit > NativeSyncPolicy.RESPONSE_BYTES) throw invalid();
         Map<String, List<String>> headers = headers(object(effect, "headers"));
         boolean granted = checklistCard!=null && "direct".equals(transport) && "GET".equals(method) && path.equals(checklistCard) || (isDav() ? permitsDav(method, path, headers)
-                : "deck".equals(source) ? permitsDeck(method, path) : permitsNotes(method, path, headers, body));
+                : "deck".equals(source) ? permitsDeck(method, path, body) : permitsNotes(method, path, headers, body));
         if (!granted) throw denied();
         NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), url, method, headers, body);
+        if ("DELETE".equals(method)) {
+            if (body != null) throw denied();
+            deleted = true;
+        }
+        if (priorityRequested && createdItem!=null) {
+            if ("POST".equals(method)) labelAttempted=true;
+            if ("PUT".equals(method)) assigned=true;
+        }
         if ("POST".equals(method)) posted = true;
         // The two native transports both supply this header on their own.
         headers.remove("ocs-apirequest");
@@ -183,6 +230,14 @@ final class NativeDurableEditPolicy {
         try {
             JsonObject object = JsonParser.parseString(new String(reply.body(), StandardCharsets.UTF_8)).getAsJsonObject();
             String remoteId = positiveId(object, "id");
+            if(priorityRequested && createdItem!=null) {
+                String path=relative(account,request.url);
+                if(path.equals(DECK+board) && remoteId.equals(board) && object.has("labels")){
+                    priorityLabels.clear();
+                    for(JsonElement label:object.getAsJsonArray("labels"))rememberPriority(label.getAsJsonObject());
+                }else if(path.equals(DECK+board+"/labels"))rememberPriority(object);
+                return;
+            }
             if (request.method.equals("POST")) {
                 if (!"deck".equals(source) || requestedStack.equals(positiveId(object, "stackId"))) createdItem = remoteId;
             } else if (remoteId.equals(item)) {
@@ -197,20 +252,41 @@ final class NativeDurableEditPolicy {
     private boolean isDav() { return "tasks".equals(source) || "calendar".equals(source); }
 
     private boolean permitsDav(String method, String path, Map<String, List<String>> headers) {
-        if ("PROPFIND".equals(method)) return path.equals(collectionPath) && List.of("0").equals(headers.get("depth"));
+        if ("PROPFIND".equals(method)) return (path.equals(collectionPath) || deletion && path.equals(member)) && List.of("0").equals(headers.get("depth"));
         if (!path.equals(member)) return false;
+        if (deletion) {
+            if (deleteEtag == null || headers.containsKey("if-none-match")) return false;
+            boolean exact = List.of(deleteEtag).equals(headers.get("if-match"));
+            if ("GET".equals(method)) {
+                if (exact) deletePreflight = true;
+                return exact || deleted && !headers.containsKey("if-match");
+            }
+            return "DELETE".equals(method) && exact && deletePreflight && !deleted;
+        }
         if ("GET".equals(method)) return true;
         return "PUT".equals(method) && (creation
                 ? List.of("*").equals(headers.get("if-none-match")) && !headers.containsKey("if-match")
                 : !headers.containsKey("if-none-match") && headers.containsKey("if-match"));
     }
 
-    private boolean permitsDeck(String method, String path) {
+    private void rememberPriority(JsonObject label) throws Exception {
+        if ("High Priority".equals(text(label,"title")) &&
+                (!label.has("boardId") || label.get("boardId").isJsonNull() || board.equals(positiveId(label,"boardId"))))
+            priorityLabels.add(positiveId(label,"id"));
+    }
+
+    private boolean permitsDeck(String method, String path, String body) throws Exception {
         String root = DECK + board, stacks = root + "/stacks";
         if ("GET".equals(method) && (path.equals(root) ||
                 !creation && path.equals(stacks) ||
                 requestedStack != null && path.equals(stacks + "/" + requestedStack))) return true;
         if (creation) {
+            if (priorityRequested && createdItem!=null && body!=null && !assigned) {
+                if ("POST".equals(method) && path.equals(root+"/labels") && !labelAttempted && priorityLabels.isEmpty())
+                    return "High Priority".equals(text(JsonParser.parseString(body).getAsJsonObject(),"title"));
+                if ("PUT".equals(method) && path.equals(deckCard(requestedStack,createdItem)+"/assignLabel"))
+                    return priorityLabels.contains(positiveId(JsonParser.parseString(body).getAsJsonObject(),"labelId"));
+            }
             if ("POST".equals(method)) return !mayHaveSent && !posted && path.equals(stacks + "/" + requestedStack + "/cards");
             return createdItem != null && "GET".equals(method) && path.equals(deckCard(requestedStack, createdItem));
         }

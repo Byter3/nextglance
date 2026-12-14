@@ -2,6 +2,12 @@
 
 ## Current authorization — WEB-01 (2026-11-14)
 
+RELEASE-71 packages **0.7.1** with unified dependency controls, confirmed Deck edits during refresh and targeted dependency review. Keep earlier archives. Test the packaged interface against a fictional session and record live Server 34 and 35 acceptance separately.
+
+RELEASE-70 packages the installed session client at **0.7.0**. Verify inspector navigation to Board, priorities and dependency directions with a fictional session. Keep the 0.6.65 archive and its checksum. Installation on Nextcloud Server 34 and 35 remains a separate check.
+
+RELEASE-65 packages the installed session client at **0.6.65** with Overview priorities, the updated inspector and resizable Timeline columns. Preserve the earlier local archives and verify the included source and compiled assets. Record fixture evidence separately from testing on Nextcloud Server 34 and 35.
+
 RELEASE-64 packages the installed session client at **0.6.64** with recurring appointment edits, Deck discussion retry, assigned-user avatars and connection reporting. Retain the previous local archives. Record fixture results separately from installation on Nextcloud Server 34 and 35.
 
 RELEASE-62 packages the shared Markdown, Notes appearance and preview corrections at **0.6.62**. Keep the installation workflow and online source permissions intact.

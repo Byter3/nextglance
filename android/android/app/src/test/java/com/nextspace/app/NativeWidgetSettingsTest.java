@@ -56,6 +56,19 @@ public class NativeWidgetSettingsTest {
         assertEquals("[\"Sprint\"]",NativeWidgetSettings.chosenTags(List.of("Sprint"),"sprint").toString());
     }
 
+    @Test public void priorityFilterAccentIsRedForNotesWorkAndSavedNamesWithoutChangingFilterValues() {
+        var catalog=json("{'tags':[{'title':'High Priority','color':'#0082c9'}],'noteTags':[{'title':'High Priority'}]}");
+        var saved=NativeWidgetSettings.chosenTags(List.of("High Priority"),"");
+        for(boolean notes : new boolean[]{true,false}){
+            var names=NativeWidgetSettings.tagNames(catalog,new com.google.gson.JsonArray(),notes);
+            assertEquals(List.of("High Priority"),names);
+            assertEquals(0xffd74a4a,NativeWidgetPriority.tagAccent(names.get(0)));
+            assertEquals(names,NativeWidgetSettings.tagNames(new JsonObject(),saved,notes));
+        }
+        assertEquals(0,NativeWidgetPriority.tagAccent("Review"));
+        assertEquals(0,NativeWidgetPriority.tagAccent("High priority"));
+    }
+
     @Test public void onlyPreviouslyChosenGroupNamesAppearForReview() {
         JsonObject catalog=json("{'projects':[{'id':'film','title':'Film'},{'id':'extra','title':'Planning'}]}");
         assertEquals(List.of(),NativeWidgetSettings.savedGroupNames(new JsonObject(),catalog));

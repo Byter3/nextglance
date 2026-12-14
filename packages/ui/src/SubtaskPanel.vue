@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, ref } from 'vue'
-import { ChevronRight, GitBranch, List, Plus, X } from 'lucide-vue-next'
+import { ChevronRight, GitBranch, Link2, List, Plus, X } from 'lucide-vue-next'
 import type { WorkspaceRecord } from '@nextspace/contracts'
 import type { subtasksFor } from '@nextspace/core/subtasks.mjs'
 import { unifiedStatus } from '@nextspace/core/status-mapping.mjs'
@@ -47,13 +47,18 @@ async function setParent(taskId: string, cardId: string | null) {
 <template>
   <section class="inspector-section subtask-section" :aria-label="task ? 'Subtask of' : 'Subtasks'">
     <header><h3>{{ task ? 'Subtask of' : 'Subtasks' }} <span v-if="!task && rows.length">{{ rows.length }}</span></h3>
-      <button class="text-button" type="button" :disabled="locked || pending" :aria-expanded="choosing" @click="togglePicker"><Plus :size="14"/>{{ task ? (links.parent ? 'Change parent' : 'Set parent') : 'Link existing task' }}</button>
+      <button v-if="task" class="text-button" type="button" :disabled="locked || pending" :aria-expanded="choosing" @click="togglePicker"><Link2 :size="14"/>{{ links.parent ? 'Change parent' : 'Set parent' }}</button>
     </header>
     <div v-for="row in rows" :key="row.id" class="inspector-linked-row">
       <button type="button" :disabled="!row.record" @click="row.record && emit('open', row.record)"><GitBranch :size="15"/><span><strong>{{ row.record?.title || 'Unavailable item' }}</strong><small>{{ row.record?.collectionTitle }}</small><small v-if="row.record" class="subtask-status"><i :style="{backgroundColor:unifiedStatus(row.record,mapping)?.color||'#8b939f'}"/>{{ unifiedStatus(row.record,mapping)?.title || 'Unmapped' }}</small></span><ChevronRight :size="15"/></button>
       <button type="button" class="icon-button" :disabled="locked || pending || (!task && !row.record)" :aria-label="task ? 'Remove parent' : 'Remove subtask '+row.record?.title" title="Remove parent link" @click="setParent(task ? record.id : row.id, null)"><X :size="14"/></button>
     </div>
     <p v-if="!rows.length && !choosing" class="field-hint">{{ task ? 'No parent card.' : 'No subtasks.' }}</p>
+    <div v-if="!task" class="subtask-actions">
+      <button class="text-button" type="button" :disabled="locked || pending || !canCreate" @click="emit('create')"><Plus :size="15"/>Create subtask</button>
+      <button class="text-button" type="button" :disabled="locked || pending" :aria-expanded="choosing" @click="togglePicker"><Link2 :size="15"/>Link existing task</button>
+      <button class="text-button" type="button" :disabled="!canChecklist" @click="emit('checklist')"><List :size="15"/>From checklist</button>
+    </div>
     <div v-if="choosing" class="subtask-picker">
       <input ref="search" v-model="query" type="search" :aria-label="task ? 'Find a parent card' : 'Find a task'" :placeholder="task ? 'Find a parent card…' : 'Find a task…'" @keydown.esc.stop.prevent="togglePicker">
       <div class="subtask-results">
@@ -62,12 +67,11 @@ async function setParent(taskId: string, cardId: string | null) {
         <p v-else-if="matches.length>40" class="field-hint">Showing 40 of {{matches.length}}. Refine your search to see more.</p>
       </div>
     </div>
-    <button v-if="!task" class="text-button" type="button" :disabled="locked || pending || !canCreate" @click="emit('create')"><Plus :size="14"/>Create subtask</button>
-    <button v-if="!task" class="text-button" type="button" :disabled="!canChecklist" @click="emit('checklist')"><List :size="14"/>From checklist</button>
   </section>
 </template>
 
 <style scoped>
+.subtask-actions{display:flex;gap:4px 18px;flex-wrap:wrap;margin-top:8px}
 .subtask-picker input{width:100%}.subtask-results{max-height:15rem;overflow:auto}
 .subtask-results button{display:grid;width:100%;gap:.2rem;padding:.55rem;text-align:left;border-bottom:1px solid var(--border)}
 .subtask-results button:hover,.subtask-results button:focus-visible{background:var(--hover)}

@@ -44,6 +44,9 @@ final class NativeSourceTransport implements AutoCloseable {
     private final AtomicReference<FilesConnection> filesConnection = new AtomicReference<>();
     private final AtomicBoolean filesRequestRunning = new AtomicBoolean();
     private final AtomicBoolean closed = new AtomicBoolean();
+    // Scoped to this account and authorization lifetime. Only a response from
+    // its authenticated settings route can authorize a create-only subfolder.
+    private final AtomicReference<String> notesRoot = new AtomicReference<>();
     boolean isClosed() { return closed.get(); }
     NativeSourceTransport(Context context, NativeLoginFlow.Account account, NativeResourceCache.Guard guard) {
         this(context, account, guard, NativeDeadline.Lane.FOREGROUND);
@@ -61,7 +64,13 @@ final class NativeSourceTransport implements AutoCloseable {
         check();
         String transport = selectedTransport();
         NativeRequestCancellation cancellation = new NativeRequestCancellation(); requests.add(cancellation);
-        try { return run(transport, () -> perform(transport, target, method, headers, body, null, max, cancellation), cancellation, deadline, bulkRead); }
+        try {
+            boolean settings="GET".equals(method) && target.equals(account.serverUrl().replaceFirst("/$","")+"/index.php/apps/notes/api/v1/settings");
+            if(settings)notesRoot.set(null);
+            Reply reply=run(transport, () -> perform(transport, target, method, headers, body, null, max, cancellation), cancellation, deadline, bulkRead);
+            if(settings)notesRoot.set(NativeRequestPolicy.notesRoot(reply.status(),reply.body()));
+            return reply;
+        }
         catch (NativeLoginFlow.Failure known) { throw known; }
         catch (Exception error) {
             String name = error.getClass().getSimpleName();
@@ -97,7 +106,9 @@ final class NativeSourceTransport implements AutoCloseable {
     private Reply perform(String transport, String target, String method, Map<String, List<String>> headers, String body, NativeMultipart.Payload upload, int max, NativeRequestCancellation cancellation) throws Exception {
         check(); cancellation.check();
         if (!transport.equals(selectedTransport())) throw NativeSyncPolicy.failure("CANCELLED", "The selected connection method changed.");
-        if(upload==null)NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), target, method, headers, body);
+        if(upload==null && "MKCOL".equals(method) && headers.keySet().stream().anyMatch("if-none-match"::equalsIgnoreCase))
+            NativeRequestPolicy.checkedNoteFolder(transport,account.serverUrl(),account.username(),target,notesRoot.getAndSet(null),headers,body);
+        else if(upload==null)NativeRequestPolicy.checkedRequest(transport, account.serverUrl(), account.username(), target, method, headers, body);
         else {NativeRequestPolicy.checkedTarget(account.serverUrl(),target);cancellation.attach(()->NativeDeadline.cleanup(()->{try{upload.close();}catch(Exception ignored){}}));}
         if ("direct".equals(transport)) {
             NativeLoginFlow.Credential credential = new NativeCredentialStore(preferences).read(); check();

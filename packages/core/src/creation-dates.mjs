@@ -1,5 +1,7 @@
 const dayPattern = /^\d{4}-\d{2}-\d{2}$/
 const pad = value => String(value).padStart(2, '0')
+const work = kind => kind === 'task' || kind === 'card'
+const defaultTime = (kind, bound) => bound === 'start' ? '09:00' : work(kind) ? '17:00' : '10:00'
 export function creationDay(value) {
   const date = value instanceof Date ? value : new Date(dayPattern.test(value || '') ? `${value}T00:00:00` : value)
   return Number.isFinite(+date) ? `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` : ''
@@ -13,13 +15,52 @@ export function shiftCreationDay(value, offset) {
   date.setDate(date.getDate() + offset)
   return creationDay(date)
 }
+/** Return complete locale weeks around a calendar month using local civil
+ * dates. Starting from day one keeps January 31 + one month in February. */
+export function pickerMonth(anchor, offset, firstWeekday) {
+  const first = new Date(`${anchor.slice(0, 7)}-01T12:00:00`)
+  first.setMonth(first.getMonth() + offset)
+  const month = creationDay(first)
+  const leading = (first.getDay() - firstWeekday + 7) % 7
+  const last = new Date(first)
+  last.setMonth(first.getMonth() + 1, 0)
+  const size = 7 * Math.ceil((leading + last.getDate()) / 7)
+  return {month, days: Array.from({length: size}, (_, i) => shiftCreationDay(month, i - leading))}
+}
+
+/** Calendar picks and shortcuts work in local input coordinates. Moving an
+ * event start preserves a valid duration. Work deadlines stay independent.
+ * The ordinary payload validator still reviews both bounds on submission. */
+export function pickCreationDate(kind, draft, bound, choice, now) {
+  const {start, end, allDay} = draft
+  const first = validDate(start, allDay), last = validDate(end, allDay)
+  if ('duration' in choice) {
+    if (kind !== 'event' || allDay || !first || !Number.isInteger(choice.duration) || choice.duration <= 0)
+      throw new Error('Choose a start time before setting a duration.')
+    return {...draft, end: creationLocalTime(new Date(+first + choice.duration * 60000))}
+  }
+  const today = creationDay(now)
+  const date = 'daysFromToday' in choice ? shiftCreationDay(today, choice.daysFromToday)
+    : 'day' in choice ? choice.day : (draft[bound] || start || end || today).slice(0, 10)
+  if (!validDate(date, true)) throw new Error('Choose a valid date.')
+  const previous = draft[bound]?.slice(11, 16)
+  const time = 'time' in choice ? choice.time : previous || defaultTime(kind,bound)
+  const value = allDay ? date : `${date}T${time}`
+  const selected = validDate(value, allDay)
+  if (!selected || !allDay && creationLocalTime(selected) !== value) throw new Error('Choose a valid local time on this day.')
+  const next = {...draft, [bound]: value}
+  if (kind === 'event' && bound === 'start' && first && last && first < last) {
+    const days = (Date.parse(end.slice(0, 10)) - Date.parse(start.slice(0, 10))) / 86400000
+    next.end = allDay ? shiftCreationDay(date, days) : creationLocalTime(new Date(+selected + (+last - +first)))
+  }
+  return next
+}
 function validDate(value, allDay) {
   if (!value || allDay && !dayPattern.test(value)) return null
   const date = new Date(allDay ? `${value}T00:00:00` : value)
   if (!Number.isFinite(+date) || creationDay(date) !== value.slice(0, 10)) return null
   return date
 }
-const work = kind => kind === 'task' || kind === 'card'
 
 /** Convert editable work bounds back to the canonical selection used by other types. */
 export function creationRangeFromInputs(kind, draft) {
@@ -42,7 +83,7 @@ export function creationDateInputs(range, kind = 'event', now = new Date()) {
   if (!range) {
     if (work(kind)) return {start: '', end: '', allDay: true}
     const day = creationDay(now)
-    return {start: `${day}T09:00`, end: `${day}T10:00`, allDay: false}
+    return {start: `${day}T${defaultTime(kind,'start')}`, end: `${day}T${defaultTime(kind,'end')}`, allDay: false}
   }
   if (range.allDay) {
     const start = creationDay(range.start)
@@ -71,9 +112,9 @@ export function convertCreationDateMode(draft, allDay, kind = 'event', previousT
     const projected = convertCreationDateMode({...previousTimed, allDay: false}, true, kind)
     if (projected.start === draft.start && projected.end === draft.end) return {...previousTimed, allDay: false}
   }
-  const start = draft.start ? `${draft.start.slice(0, 10)}T09:00` : ''
+  const start = draft.start ? `${draft.start.slice(0, 10)}T${defaultTime(kind,'start')}` : ''
   const lastDay = draft.end ? work(kind) ? draft.end.slice(0, 10) : shiftCreationDay(draft.end, -1) : ''
-  const end = lastDay ? `${lastDay}T${work(kind) ? '17:00' : '10:00'}` : ''
+  const end = lastDay ? `${lastDay}T${defaultTime(kind,'end')}` : ''
   return {start, end, allDay: false}
 }
 

@@ -128,23 +128,34 @@ final class NativeHeadlessProjector implements AutoCloseable {
         boolean dav="dav".equals(kind)&&engine!=null&&denial==null&&input.getAsJsonArray("readDenials").isEmpty();
         boolean deck="deck".equals(kind)&&engine!=null&&engine.deckStamp()!=null&&denial==null&&input.getAsJsonArray("readDenials").isEmpty();
         NativeSyncDatabase database=NativeSyncDatabase.forContext(session.context());
-        var widgetEdits=input.getAsJsonArray("widgetConfigs").isEmpty()?null:database.widgetEdits(key);
-        if(widgetEdits!=null){input.add("pendingRows",widgetEdits.entries());input.addProperty("pendingRevision",widgetEdits.revision());}
-        input.add("segmentedSlots",database.segmentedSourceSlots(key));
-        String receiptKey=deck?NativeLoginFlow.digest("deck-projection-v1\0"+key):key;
+        // The cheap queue revision is sufficient for the unchanged path. Do
+        // not load, parse or copy outbox bodies until projection is required.
+        var pending=input.getAsJsonArray("widgetConfigs").isEmpty()?null:
+                NativeReadGeneration.PendingWidgets.inspect(session,database::widgetEditRevision);
+        if(pending!=null)input.addProperty("pendingRevision",pending.revision());
+        String deckKey=NativeLoginFlow.digest("deck-projection-v1\0"+key);
+        String receiptKey=deck?deckKey:key;
         var previous=(dav||deck)?database.readDavProjection(receiptKey):null;
-        boolean sameLocal=previous!=null&&previous.localStamp().equals(localStamp(revisions,input));
+        String initialStamp=localStamp(revisions,input);
+        boolean sameLocal=previous!=null&&previous.localStamp().equals(initialStamp);
         String discovery=dav?engine.discoveryStamp():deck?engine.deckStamp():null;
         if(sameLocal && (deck||engine.reusedAll()) && previous.discoveryStamp().equals(discovery)){
             mode="unchanged";
             NativeSyncRuntime.commitBackground(session,()->{
                 if(!NativeSyncRuntime.readDenials(session.context(),session.account()).isEmpty())throw NativeSyncPolicy.failure("CANCELLED","Source access changed during the calendar check.");
+                if(pending!=null&&!pending.current(database::widgetEditRevision))throw NativeSyncPolicy.failure("CONFLICT","Saved widget edits changed during a source check.");
                 NativeReadGeneration.publish(revisions,cache::revision,guard,()->{});
             });
             NativeSyncRuntime.projection(session,kind,"ready",System.currentTimeMillis());
             return true;
         }
+        String siblingKey=dav?deckKey:key;
+        var sibling=(dav||deck)?database.readDavProjection(siblingKey):null;
+        boolean checkSibling=sibling!=null && sibling.localStamp().equals(initialStamp);
+        if(checkSibling)input.addProperty("checkSibling",true);
         if(!supported()){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}
+        if(pending!=null)input.add("pendingRows",pending.load(database::widgetEdits));
+        input.add("segmentedSlots",database.segmentedSourceSlots(key));
         if(engine!=null)engine.replayListings();
         NativeJavascriptRuntime active;
         try{active=new NativeJavascriptRuntime(session.context(),this::remaining,MAX_INPUT);}catch(NativeLoginFlow.Failure unavailable){if("UNAVAILABLE".equals(unavailable.code)){NativeSyncRuntime.projection(session,kind,"unavailable",null);return false;}throw unavailable;}
@@ -210,9 +221,18 @@ final class NativeHeadlessProjector implements AutoCloseable {
                     NativeReadGeneration.publish(revisions,cache::revision,guard,()->{
                         database.commitReadStore(key,publication.has("archiveParts")?publication.getAsJsonObject("archiveParts"):null,revisions,guard::check,()->{
                             for(String[] stage:stages)cache.commit(stage[0],stage[1],epoch,owner,guard::check);
-                            if(dav||deck)database.saveDavProjection(receiptKey,new NativeSyncDatabase.DavProjection(localStamp(revisions(cache,keys),input),discovery));
+                            if(dav||deck){
+                                String committed=localStamp(revisions(cache,keys),input);
+                                database.saveDavProjection(receiptKey,new NativeSyncDatabase.DavProjection(committed,discovery));
+                                // The next reader must still verify its own remote discovery.
+                                // Only carry an exact pre-commit receipt if its records,
+                                // coverage and local authority survived this slot rotation.
+                                if(checkSibling && publication.has("preservedSibling") && publication.get("preservedSibling").getAsBoolean() &&
+                                        sibling.equals(database.readDavProjection(siblingKey)))
+                                    database.saveDavProjection(siblingKey,new NativeSyncDatabase.DavProjection(committed,sibling.discoveryStamp()));
+                            }
                         });
-                        if(publication.has("widgetCatalog"))try{if(widgetEdits==null||database.currentWidgetEdits(key,widgetEdits.revision()))new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(publication,"configRevision",-1),NativeWidgetPolicy.object(publication,"widgetCatalog"),NativeWidgetPolicy.array(publication,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
+                        if(publication.has("widgetCatalog"))try{if(pending==null||pending.current(database::widgetEditRevision))new NativeWidgetStore(session.context()).publish(key,NativeWidgetPolicy.number(publication,"configRevision",-1),NativeWidgetPolicy.object(publication,"widgetCatalog"),NativeWidgetPolicy.array(publication,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());}catch(Exception ignored){/* Changed widget configuration cannot invalidate a successful source read. */}
                     });
                     if(denial==null)NativeSyncRuntime.verifiedReads(session,"dav".equals(kind)?Set.of("tasks","calendar"):Set.of(kind));
                 });

@@ -9,7 +9,9 @@ class OperationLanes {
     if (contextChange) {
       const before = [...this.sideJobs]
       result = this.mutations.then(async () => { await Promise.allSettled(before); return operation() })
-      this.context = result.catch(() => {})
+      // The barrier signals completion only. Retaining a successful sign-in
+      // result here would keep that entire workspace alive until reconnect.
+      this.context = result.then(() => {}, () => {})
       this.mutations = this.context
     } else if (parallel) {
       result = gate.then(operation)
@@ -17,7 +19,7 @@ class OperationLanes {
       result.then(() => this.sideJobs.delete(result), () => this.sideJobs.delete(result))
     } else {
       result = this.mutations.then(() => gate).then(operation)
-      this.mutations = result.catch(() => {})
+      this.mutations = result.then(() => {}, () => {})
     }
     return result
   }

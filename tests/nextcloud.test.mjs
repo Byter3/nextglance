@@ -936,7 +936,7 @@ test('Deck dependencies write dependent-to-prerequisite natively, support read-o
   assert.equal(native.startdate, deckSnapshot.startdate);
 });
 
-test('Deck dependency responses must confirm the native change, with one targeted readback when needed', async () => {
+test('Deck dependency responses must confirm the native change, with a second targeted read if stale', async () => {
   const prerequisite = { ...deckRecord(), id: 'card-8', remote: { nativeId: 8, boardId: 2, stackId: 3 } };
   for (const confirms of [true, false]) {
     let wrote = false;
@@ -947,7 +947,7 @@ test('Deck dependency responses must confirm the native change, with one targete
     });
     if (confirms) assert.deepEqual((await client.setDeckDependency({}, deckRecord(), prerequisite)).dependentCards, [8]);
     else await assert.rejects(client.setDeckDependency({}, deckRecord(), prerequisite), { code: 'UNAVAILABLE' });
-    assert.equal(calls.length, 4);
+    assert.equal(calls.length, confirms ? 4 : 5);
   }
 });
 

@@ -1,4 +1,6 @@
 /** Space-local tag selection. No native data is moved or retagged. */
+import {tagAccent} from './record-presentation.mjs'
+
 const list = value => Array.isArray(value) ? value : []
 const taggedSources = new Set(['deck','tasks','calendar'])
 export const organizationTagKey = name => typeof name === 'string' ? name.normalize('NFKC').trim().toLowerCase() : ''
@@ -19,10 +21,12 @@ function recordTagKeys(record) {
 /** Build once for a projection. All headings and counts share these exact sets. */
 export function organizationMembership(workspace, records) {
   const bySource = new Map(), byTag = new Map(), known = new Set()
+  const usesTags = [...list(workspace.categories),...list(workspace.projects)].some(rule=>list(rule.tagNames).length)
   for (const record of records) {
     known.add(record.id)
     if (!bySource.has(record.collectionId)) bySource.set(record.collectionId,new Set())
     bySource.get(record.collectionId).add(record.id)
+    if (!usesTags || (!record.tags?.length && !record.tagDetails?.length)) continue
     for (const key of recordTagKeys(record)) {
       if (!byTag.has(key)) byTag.set(key,new Set())
       byTag.get(key).add(record.id)
@@ -62,9 +66,10 @@ export function organizationMembership(workspace, records) {
 }
 export function organizationTagOptions(records, collections, selected = []) {
   const result = new Map()
-  const add = (title,color,available=true) => {
+  const add = (title,nativeColor,available=true) => {
     if (typeof title !== 'string' || !title.trim() || title.trim().length > 200 || title.includes('\0')) return
     const key = organizationTagKey(title)
+    const color = tagAccent(title.trim(), nativeColor)
     if (!result.has(key)) result.set(key,{key,title:title.trim(),available,...(typeof color === 'string' && /^#[\da-f]{6}$/i.test(color) ? {color} : {})})
   }
   // Suggest all loaded native tags. Choosing one does not expand rule membership.

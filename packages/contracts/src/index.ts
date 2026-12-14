@@ -110,6 +110,7 @@ export interface PlannerConflict {
 export type PlannerConflictChoice = 'local'|'remote'
 export interface PendingNativeEdit {id:string; recordId?:string; operation:string; status:'pending'|'sending'|'waiting'|'review'; message?:string; title?:string; checklistCardId?:string; checklistKey?:string; conflicts?:{field:string;local:string;remote:string}[]}
 export interface State {
+  priorityUrgencyHours?: number
   calendarHistoryDays?: number | null
   plannerConflict?: PlannerConflict
   deviceSync?:DeviceSync
@@ -150,6 +151,7 @@ export interface DiagnosticInput {
   code?:string;durationMs?:number;count?:number;bytes?:number;completed?:number;total?:number;cacheHits?:number;cacheMisses?:number;downloads?:number;frames?:number;maxDelayMs?:number;status?:number;success?:boolean
 }
 export interface FloatingWindowOptions {
+  showPriorityQuadrant?: boolean
   noteId?:string;noteFolder?:string
   sourceMode?:'all'|'selected';collectionIds?:string[];kinds?:('event'|'task'|'card'|'note')[];statusIds?:string[];projectIds?:string[];tagNames?:string[]
   assignment?:'all'|'me';includeUnassigned?:boolean;showCompleted?:boolean;query?:string;dateRange?:'all'|'today'|'week'|'month'|'overdue'
@@ -166,6 +168,8 @@ export interface FloatingWindowCatalog {
 export interface FloatingWindowDraft {title:string;page:PlannerView;scopeId:string;options?:FloatingWindowOptions}
 export interface FloatingWindowDefinition extends FloatingWindowDraft {id:string;open:boolean}
 export interface WorkspaceApi {
+  readPriorityBookings?(workIds:string[]): Promise<void>
+  setPriorityUrgencyHours?(hours: number): Promise<void>
   listFloatingWindows?():Promise<FloatingWindowDefinition[]>
   listFloatingWindowOptions?():Promise<FloatingWindowCatalog>
   updateFloatingWindow?(id:string,input:FloatingWindowDraft):Promise<FloatingWindowDefinition[]>
@@ -204,6 +208,10 @@ export interface WorkspaceApi {
   cancelLogin(flowId: string): Promise<State>
   connect(input: {serverUrl: string; username: string; appPassword: string}): Promise<State>
   disconnect(): Promise<State>
+  listNoteFolders?(input:{category:string}): Promise<Collection[]>
+  createNoteFolder?(input:{category:string;expectedAccount:{serverUrl:string;username:string}}): Promise<State>
+  deleteNote?(input:{id:string;etag:string;expectedAccount:{serverUrl:string;username:string}}): Promise<State>
+  archiveCard?(input:{id:string;etag?:string;updatedAt?:string;stackId:string;expectedAccount:{serverUrl:string;username:string}}): Promise<State>
   createNote(input: {title: string; content: string; collectionId?: string; category?: string; tagIds?: string[]; newTags?: string[]; requireRemote?: boolean}): Promise<State>
   updateNote(input: {id: string; title: string; content: string; category?: string; etag?: string; base?: {title: string; content: string; category?: string}}): Promise<State>
   readNote?(input: {id: string}): Promise<{id: string; title: string; content: string; category: string; etag: string; readonly: boolean}>
@@ -225,19 +233,19 @@ export interface WorkspaceApi {
   migrateDeckNoteLinks?(input?: {limit?: number}): Promise<{state: State; converted: number; remaining: number; errors: {relationId: string; message: string}[]}>
   updateDescription?(input: {id: string; description: string; etag?: string; baseDescription?: string; requireRemote?: boolean}): Promise<State>
   updateRecordDates?(input: {id: string; start?: string; due?: string; end?: string; allDay?: boolean; etag?: string}): Promise<State>
-  updateRecordAppearance?(input: {id: string; color?: string; tags?: string[]; tagIds?: string[]; etag?: string}): Promise<State>
+  updateRecordAppearance?(input: {id: string; color?: string; tags?: string[]; tagIds?: string[]; highPriority?: boolean; etag?: string}): Promise<State>
   updateTaskStatus?(input: {id: string; status: string; etag?: string}): Promise<State>
   createTask(input: {title: string; collectionId: string; start?: string; due?: string; description?: string; requestId?: string; completed?: boolean; tags?: string[]; expectedAccount?: {serverUrl: string; username: string}; requireRemote?: boolean}): Promise<State>
   queueCardTasks?(input: {cardId:string;entries:CardTaskEntry[];expectedAccount:{serverUrl:string;username:string}}): Promise<State>
-  createCard?(input: {title: string; collectionId: string; stackId: string; start?: string; due?: string; description?: string; assignToMe?: boolean; requireRemote?: boolean}): Promise<State>
+  createCard?(input: {title: string; highPriority?:boolean; collectionId: string; stackId: string; start?: string; due?: string; description?: string; assignToMe?: boolean; requireRemote?: boolean}): Promise<State>
   setTaskCompleted(input: {id: string; completed: boolean}): Promise<State>
   setTaskDue?(input: {id: string; due?: string}): Promise<State>
   createEvent?(input: {title: string; collectionId: string; start: string; end: string; allDay?: boolean; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; repeat?: EventRepeat; tags?: string[]; requireRemote?: boolean}): Promise<State>
   createLinkedEvent?(input: ScheduleRequest & {expectedRevision: number}): Promise<State>
   updateEvent?(input: {id: string; start?: string; end?: string; allDay?: boolean; title?: string; description?: string; location?: string; reminders?: number[]; attendees?: EventParticipantInput[]; busy?: boolean; etag?: string;recurrenceScope?:'occurrence'|'series'}): Promise<State>
   respondToEvent?(input: {id: string; etag: string; participation: 'ACCEPTED'|'TENTATIVE'|'DECLINED'}): Promise<State>
-  deleteEvent?(input: {id: string}): Promise<State>
-  deleteTask?(input: {id: string; etag: string; expectedAccount: {serverUrl: string; username: string}}): Promise<State>
+  deleteEvent?(input: {id: string;requireRemote?:boolean;etag?:string;recurrenceScope?:'occurrence'|'series';expectedAccount?:{serverUrl:string;username:string}}): Promise<State>
+  deleteTask?(input: {id: string; requireRemote?:boolean; etag: string; expectedAccount: {serverUrl: string; username: string}}): Promise<State>
   setCardCompleted?(input: {id: string; completed: boolean}): Promise<State>
   moveCard?(input: {id: string; stackId: string}): Promise<State>
   setDeckDependency?(input: {fromId: string; toId: string; remove?: boolean}): Promise<State>

@@ -125,21 +125,36 @@ export function mappedBoardColumns(records,collections,mapping) {
   columns.unshift(unmapped)
   return columns
 }
-/** Only targets from the item's own native source are eligible for a drop. */
-export function statusMoveTargets(record,columnId,mapping,collections) {
+/** Build the reverse map once per Board configuration, never once per option
+ * on every visible card. Keep item permissions and queue eligibility live. */
+export function createStatusMoveTargetLookup(mapping,collections) {
   const config = normalizeStatusMapping(mapping) || defaultStatusMapping(collections)
-  const collection = collections.find(item => item.id === record.collectionId && item.source === record.source)
-  if (record.readonly || !collection || collection.readonly || columnId === UNMAPPED_COLUMN) return []
-  const targets = []
-  for (const [key,targetColumn] of Object.entries(config.assignments)) {
+  const sources = new Map([['deck',new Map()],['tasks',new Map()]])
+  for (const collection of collections) {
+    const byId = sources.get(collection.source)
+    if (byId && !byId.has(collection.id)) byId.set(collection.id,{collection,columns:new Map()})
+  }
+  for (const [key,columnId] of Object.entries(config.assignments)) {
     const source = parseStatusSourceKey(key)
-    if (targetColumn !== columnId || !source || source.source !== record.source || source.collectionId !== record.collectionId) continue
+    const entry = source && sources.get(source.source).get(source.collectionId)
+    if (!entry) continue
+    const targets = entry.columns.get(columnId) || []
     if (source.source === 'tasks') targets.push({key,title:TASK_STATUSES.find(status => status.id === source.status).title,source:'tasks',status:source.status,completed:source.status === 'COMPLETED'})
     else if (source.status === DECK_COMPLETED) targets.push({key,title:'Mark done',source:'deck',completed:true})
     else {
-      const stack = list(collection.stacks).find(item => item.id === source.status)
+      const stack = list(entry.collection.stacks).find(item => item.id === source.status)
       if (stack) targets.push({key,title:stack.title,source:'deck',stackId:stack.id,completed:false})
     }
+    entry.columns.set(columnId,targets)
   }
-  return targets
+  return (record,columnId,canMoveSavedRecord=false) => {
+    const entry = sources.get(record.source)?.get(record.collectionId)
+    if (!entry || columnId === UNMAPPED_COLUMN) return []
+    if (!canMoveSavedRecord && (record.readonly || entry.collection.readonly)) return []
+    return entry.columns.get(columnId) || []
+  }
+}
+
+export function statusMoveTargets(record,columnId,mapping,collections) {
+  return createStatusMoveTargetLookup(mapping,collections)(record,columnId)
 }

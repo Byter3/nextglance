@@ -250,7 +250,8 @@ final class NativeWidgetPresentation {
         if ((linked || style==Style.TIMELINE&&!"event".equals(kind)) && !status.isBlank())
             secondary = status + (secondary.isBlank() ? "" : " \u00b7 " + secondary);
         if(style==Style.TIMELINE)trailing=day.isBlank()?trailing:day;
-        String accessible = List.of(title, day, leading, secondary, style==Style.TIMELINE&&trailing.equals(day)?"":trailing, completed ? "Completed" : "", linked ? "Linked task" : "").stream().filter(part -> !part.isBlank()).collect(java.util.stream.Collectors.joining(". "));
+        var priority = NativeWidgetPriority.from(value);
+        String accessible = List.of(title, priority == null ? "" : priority.label(), day, leading, secondary, style==Style.TIMELINE&&trailing.equals(day)?"":trailing, completed ? "Completed" : "", linked ? "Linked task" : "").stream().filter(part -> !part.isBlank()).collect(java.util.stream.Collectors.joining(". "));
         return new Row(style, title, secondary, leading, trailing, completed, linked,
             NativeWidgetPolicy.text(value, "color", "#70bfce"), accessible);
     }

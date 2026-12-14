@@ -1,6 +1,7 @@
 import {createHash, randomUUID} from 'node:crypto'
 import {beginLogin, pollLogin} from '@nextspace/nextcloud-client'
 import {checkedServer, checkedIdentity, checkedFlowUrl, checkedRequest, publicResponseHeaders, failure} from './preview-policy.mjs'
+import {checkedNotesRoot} from '../src/transport.mjs'
 
 const FLOW_LIFETIME = 10 * 60 * 1000
 const AUTH_LIMIT = 1024 * 1024
@@ -164,6 +165,7 @@ export function createPreviewHost({fetch: fetcher = globalThis.fetch, now = Date
     return candidate.polling
   }
 
+  const noteRoots=new WeakMap()
   async function request(input) {
     ensureOpen()
     for (;;) {
@@ -174,9 +176,12 @@ export function createPreviewHost({fetch: fetcher = globalThis.fetch, now = Date
     ensureOpen()
     if (!active) throw failure('RECONNECT_REQUIRED', 'The preview has no active authorization. Sign in to Nextcloud again.')
     const selected = active
-    const checked = checkedRequest(selected.account, input)
+    const checked = checkedRequest(selected.account, input, noteRoots.get(selected))
+    if(checked.method==='MKCOL')noteRoots.delete(selected)
     const pending = (async () => {
       const result = await read(checked.url, {method: checked.method, headers: {...checked.headers, Authorization: selected.authorization, 'OCS-APIRequest': 'true'}, body: checked.body}, checked.maxBytes)
+      if(checked.method==='GET' && checked.url===selected.account.serverUrl.replace(/\/$/,'')+'/index.php/apps/notes/api/v1/settings')
+        noteRoots.set(selected,checkedNotesRoot(result.status,result.bytes))
       return {status: result.status, url: checked.url, headers: result.headers, bodyBase64: result.bytes.toString('base64')}
     })()
     requests.add(pending)

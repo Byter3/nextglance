@@ -27,7 +27,7 @@ const inventory=`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:c
   '<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set><c:supported-calendar-component-set><c:comp name="VTODO"/><c:comp name="VEVENT"/></c:supported-calendar-component-set>')}</d:multistatus>`
 const version=server=>server.accepts?`"new-${server.accepts}"`:record.etag
 const response=(status,body='',headers={})=>({status,body,headers})
-const run=(server,entry)=>runHeadlessNativeEdit({account,entry,mayHaveSent:server.mayHaveSent,now:now()}, async(kind, options)=>{
+const run=(server,entry,predecessor)=>runHeadlessNativeEdit({account,entry,predecessor,mayHaveSent:server.mayHaveSent,now:now()}, async(kind, options)=>{
   if (kind==='intent-to-send') {
     if (server.failJournal) return {sent:false}
     server.mayHaveSent=true
@@ -38,7 +38,14 @@ const run=(server,entry)=>runHeadlessNativeEdit({account,entry,mayHaveSent:serve
   server.requests.push({method,url,headers})
   if (server.denied) return response(403)
   if (method==='PROPFIND'&&url===collectionHref) return response(207,inventory)
-  if (method==='GET'&&url===href) return response(200,server.document,{etag:version(server)})
+  if (method==='GET'&&url===href) return server.document?response(200,server.document,{etag:version(server)}):response(404)
+  if (method==='DELETE'&&url===href) {
+    assert.equal(server.mayHaveSent,true)
+    if(headers['If-Match']!==version(server))return response(412)
+    server.accepts++;server.document=null
+    if(server.lostReply){server.lostReply=false;throw Object.assign(Error('Lost DELETE reply'),{code:'NETWORK'})}
+    return response(204)
+  }
   if (method==='GET'&&server.entries.has(url)) return response(200,server.entries.get(url),{etag:version(server)})
   if (method==='PUT') {
     assert.equal(server.mayHaveSent,true,'attempt must be persisted before PUT')
@@ -65,6 +72,56 @@ const run=(server,entry)=>runHeadlessNativeEdit({account,entry,mayHaveSent:serve
 
 const edit = ({operation='setTaskCompleted',input={id:record.id,completed:true},...options}={})=>prepareDurableEdit({
   id,operation,input,record,collection,serverUrl,accountKey:cacheKey(account),...options,
+})
+
+const reviewed=()=>({...record,identity:{source:'tasks',key:'task'},remote:{...record.remote,raw:task()}})
+const deletion=(opts={})=>edit({operation:'deleteTask',record:reviewed(),
+  input:{id:record.id,etag:record.etag,expectedAccount:account,requireRemote:false},...opts})
+
+test('a pending task deletion hides the app and widget rows through a lost DELETE reply and restart',async()=>{
+  const server=world(),entry=deletion(),key=cacheKey(account)
+  const state={records:[reviewed()],statuses:[]}
+  const widget={...entry,record:{id:record.id,collectionId:record.collectionId,source:record.source,identity:{key:'task'}}}
+  for(const copy of [entry,widget]){
+    for(const status of ['sending','pending','waiting'])assert.deepEqual(projectPendingView(state,[{entry:copy,status}],key),[])
+    assert.deepEqual(projectPendingView(state,[{entry:copy,status:'review'}],key),state.records)
+    assert.deepEqual(projectPendingView(state,[{entry:copy,status:'sending'}],'another'),state.records)
+  }
+  server.lostReply=true
+  assert.deepEqual(await run(server,entry),{status:'waiting',code:'NETWORK'})
+  assert.equal(server.accepts,1)
+  server.requests=[]
+  const result=await run(server,structuredClone(entry))
+  assert.equal(result.status,'confirmed',JSON.stringify(result))
+  assert.equal(result.deleted,true)
+  assert.equal(server.accepts,1)
+  assert.deepEqual(server.requests.map(request=>request.method),['PROPFIND','GET'])
+})
+
+test('a pending delete never derives a new version from a different target, account, unknown receipt, or unrelated edit',async()=>{
+  const server=world(),predecessorId='ca55abba-cafe-4cab-8515-111111111112'
+  const entry=deletion({predecessorId})
+  const outcome={status:'confirmed',verifiedWrite:true,record:{...reviewed(),etag:'"new-1"'},collection}
+  const proof={id:predecessorId,accountKey:cacheKey(account),targetKey:entry.targetKey,outcome}
+  for(const wrong of [undefined,{...proof,id},{...proof,targetKey:'other'},{...proof,accountKey:'other'},
+    {...proof,outcome:{...outcome,verifiedWrite:false}}, {...proof,outcome:{...outcome,status:'review'}},
+    {...proof,outcome:{...outcome,record:{...outcome.record,body:'Changed elsewhere'}}},
+    {...proof,outcome:{...outcome,record:{...outcome.record,remote:{...outcome.record.remote,uid:'other'}}}}]){
+    assert.deepEqual(await run(server,entry,wrong),{status:'review',code:'CONFLICT'})
+  }
+  assert.equal(server.requests.length,0)
+  server.denied=true
+  assert.equal((await run(server,entry,proof)).status,'review')
+  assert.equal(server.accepts,0)
+  assert.equal(server.requests.some(row=>row.method==='DELETE'),false)
+})
+
+test('local task deletion rejects weak revisions, unverified display rows, recurrence and invitations',()=>{
+  for(const row of [record,{...reviewed(),etag:'W/"previous"'},{...reviewed(),readonly:true},
+    ...['RRULE:FREQ=DAILY','ATTENDEE:mailto:person@example.test','RECURRENCE-ID:20260601'].map(line=>
+      ({...reviewed(),remote:{...record.remote,raw:task().replace('END:VTODO',line+'\r\nEND:VTODO')}}))]){
+    assert.throws(()=>deletion({record:row}))
+  }
 })
 
 test('conditional task edit recovers a committed lost response using only exact reads',async()=>{
@@ -157,6 +214,32 @@ test('headless request exchange fences the durable attempt ahead of the write',a
   assert.equal(write.call.headers['If-Match'],record.etag)
   const outcome=await run({id:write.call.id,value:response(200,'',{etag:'"new"'})})
   assert.equal(outcome.done.status,'confirmed',JSON.stringify(outcome.done))
+})
+
+test('one end-of-list edit resolves the planner alias exactly once for 10,000 rows',async t=>{
+  const data={records:[...Array.from({length:9999},(_,i)=>({id:'unrelated-'+i})),record],collections:[collection],statuses:[]}
+  const selected={active:account,epoch:1,visible:true}
+  const controller=createDurableController({
+    call:async ({operation,entry})=>operation==='list'?{supported:true,entries:[]}:{entry:{entry,status:'pending',attempts:0}},
+    context:()=>selected,current:()=>true,changed:()=>{},timers:{setTimeout(){},clearTimeout(){}},now,makeId:()=>id,
+  })
+  await controller.refresh()
+  let resolutions=0
+  const started=performance.now()
+  const saved=await controller.enqueue('setTaskCompleted',{id:record.id,completed:true},selected,()=>data,current=>{resolutions++;return current})
+  const elapsedMs=performance.now()-started
+  assert.equal(saved.id,id)
+  assert.equal(resolutions,1)
+  t.diagnostic(JSON.stringify({fixtureRows:data.records.length,resolutions,elapsedMs,physicalDevice:false}))
+})
+
+test('queued high-priority cards carry the request and a visible provisional label',()=>{
+  const destination={id:'board',source:'deck',title:'Board',remote:{nativeId:7},stacks:[{id:'4',title:'To do'}]}
+  const input={title:'Review',stackId:'4',collectionId:'board',highPriority:true}
+  const entry=edit({operation:'createCard',input,collection:destination,record:undefined})
+  assert.equal(entry.input.highPriority,true)
+  assert.deepEqual(entry.optimistic.tags,['High Priority'])
+  assert.throws(()=>edit({operation:'createCard',input:{...input,highPriority:1},collection:destination,record:undefined}),{code:'VALIDATION'})
 })
 
 test('local projection appears only after enqueue confirms and pending survives a new controller',async()=>{

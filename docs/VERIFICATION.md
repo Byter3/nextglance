@@ -59,15 +59,30 @@ Use an authorized device and test account. Record client version, device, connec
 
 ## Tablet background Calendar and Tasks
 
-Use an already-synced, authorized device with Calendar/Tasks scheduled. Leave the app with Home or dismiss it from Recents. Android Settings **Force stop** suspends scheduling until the user opens the app again. A forced dispatch of the registered job is repeatable with these commands.
+Use an already-synced, authorized device with Calendar/Tasks scheduled. Leave the app with Home or dismiss it from Recents. Android Settings **Force stop** suspends scheduling until the user opens the app again. For a separate diagnostic run, request the registered job only when its constraints are satisfied. Use `671201` for the periodic job or `671209` for a pending Calendar/Tasks continuation after an interrupted refresh. A requested dispatch cannot establish how long Android would have waited.
 
 ```powershell
 adb shell input keyevent KEYCODE_HOME
-adb shell cmd jobscheduler run -u current -f com.nextspace.app 671201
+adb shell cmd jobscheduler run -s -u current com.nextspace.app 671201
 adb logcat -d -s NextGlanceSync
 ```
 
 Capture the job outcome, `published` flag, per-collection reuse, full listings, downloaded bodies, local bytes, sandbox time and elapsed time. Check the saved generation on reopen and the configured widget after publication. Compare recovery and unchanged runs on the same connection. For natural periodic delivery, leave the job to the OS and record the actual attempt and publication times. [Job groups, limits and prior device results](ANDROID-BACKGROUND-SYNC.md)
+
+## Ordered edit regression checks
+
+Run the following from the repository root with dependencies already installed. They use fictional accounts. The last check launches Electron with its own local server and temporary profile.
+
+```powershell
+node --test tests/record-edits.test.mjs tests/sync-actions-app-setup.test.mjs tests/calendar-delete-protocol.test.mjs tests/task-delete-protocol.test.mjs
+node --test android/tests/durable-edits.test.mjs android/tests/native-edit-services.test.mjs android/tests/startup-sync.test.mjs android/tests/indexed-source-view.test.mjs
+node --test win/tests/native-edit-queue.test.mjs win/tests/publication.test.mjs
+node win/tests/task-creation-ipc.mjs
+```
+
+Check the local receipt separately from eventual delivery. Pause the reply to a successful move, confirm deletion and verify that the row is hidden before releasing the reply. A newer unrelated server change must prevent the delete. A lost delete reply must trigger verification before another attempt. Reopen with work pending and check the same source, widget and cloud menu. Verify that an unrelated pending change does not prevent confirmation.
+
+For Android refresh timing, count only fresh successful source timestamps after the tap. Record the last of the five confirmations separately from the time until Refresh is enabled again. Switch to Home during another refresh and check one-time continuation jobs independently of the periodic jobs. Keep a system-dispatched continuation separate from a manually dispatched job and from a naturally scheduled periodic run.
 
 ## Source review and final packages
 

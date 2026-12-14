@@ -1,5 +1,6 @@
 import {cacheKey} from './account-cache-keys.mjs'
-import {DURABLE_OPERATIONS, canQueueDurableOperation, durableCollection, durableCreationSource, durableEditStatus, durablePendingRow, durableRecord, prepareDurableEdit, sameNativeRecord} from './durable-edits.mjs'
+import {DURABLE_OPERATIONS, canQueueDurableOperation, durableCollection, durableCreationSource, durableEditStatus, durablePendingRow, durableRecord, prepareDurableEdit, sameNativeRecord, isDurableDeletion} from './durable-edits.mjs'
+import {matchesReviewedDavDelete} from '@nextspace/core/ordered-edits.mjs'
 import {problem,validCollection,validRecord} from './foundation.mjs'
 import {nativeKey} from './native-edits.mjs'
 import {prepareCardTaskBatch} from '@nextspace/core/card-tasks.mjs'
@@ -7,7 +8,7 @@ import {prepareChecklistUpload} from './checklist-upload.mjs'
 import {projectPendingView} from './pending-view.mjs'
 
 /** The Activity observes persisted jobs. Only the platform runner sends them. */
-export function createDurableController({call, context, current, adopt, changed, reconcilePlanner, timers, now, makeId}) {
+export function createDurableController({call, context, current, adopt, changed, reconcilePlanner, timers, now, makeId, captureOnly=()=>false}) {
   let supported=false, rows=[], serial=Promise.resolve(), timer, previousProjection, savedProjection, visibleProjection, revision
   let inspection, queueVersion=0
   let localRows=new WeakMap()
@@ -45,8 +46,11 @@ export function createDurableController({call, context, current, adopt, changed,
     const reply=prefetched??await list(selected.active)
     if (!current(selected) || version!==queueVersion) return
     if (!Array.isArray(reply?.entries)) {update(rows,reply?.supported===true);return}
-    const receipts=reply.entries.filter(row=>row.status==='confirmed'||row.status==='review'&&['PARTIAL_CREATE','NOTE_TAGS_PENDING'].includes(row.outcome?.code))
-    const pending=reply.entries.flatMap(row=>{
+    // The bridge batches large receipts separately. Replay by original
+    // sequence so an older confirmation never covers a newer local edit.
+    const ordered=reply.entries.slice().sort((a,b)=>(a.sequence??0)-(b.sequence??0))
+    const receipts=ordered.filter(row=>row.status==='confirmed'||row.status==='review'&&['PARTIAL_CREATE','NOTE_TAGS_PENDING'].includes(row.outcome?.code))
+    const pending=ordered.flatMap(row=>{
       // Keep the local pending projection until its server record has been
       // durably adopted. An adoption failure never replays the native write.
       if(row.status==='confirmed')return [{...row,status:'pending',nextAttemptAt:0}]
@@ -55,15 +59,20 @@ export function createDurableController({call, context, current, adopt, changed,
     revision=receipts.length||typeof reply.revision!=='string'?undefined:reply.revision
     update(pending,reply.supported===true)
     let continueReceipts=false
+    const blocked=new Set()
     for (const row of receipts) {
       if (!current(selected)) return continueReceipts
       const id=row.entry.id, confirmed=row.status==='confirmed'
+      const target=row.entry.targetKey
+      if(blocked.has(target)) continue
+      blocked.add(target)
       if (!confirmed&&partialAdoptions.has(id)) continue
       try {
         if (!await adopt(row,selected)||!current(selected)) continue
         if (!confirmed) {partialAdoptions.add(id);continue}
         const ack=await call({operation:'acknowledge',accountName:selected.active.name,id})
         if (ack?.changed===true&&current(selected)) {
+          blocked.delete(target)
           update(rows.filter(candidate=>candidate.entry.id!==id),supported)
           continueReceipts=true
         }
@@ -92,16 +101,18 @@ export function createDurableController({call, context, current, adopt, changed,
   function hasPendingRecord(record) {
     return Boolean(record&&rows.some(row=>durablePendingRow(row)&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(record)))
   }
-  function project(state, canEdit, earlyTaskDestination, indexedEdit = false) {
+  function project(state, canEdit, earlyCaptureDestination, indexedEdit = false) {
     if (!supported&&!rows.length) return empty(state)
     canEdit=Boolean(canEdit&&supported)
     if (previousProjection?.rows===rows&&previousProjection.records===state.records&&previousProjection.collections===state.collections&&
-        previousProjection.statuses===state.statuses&&previousProjection.aliases===state.recordIdAliases&&previousProjection.canEdit===canEdit&&previousProjection.indexedEdit===indexedEdit&&previousProjection.earlyTaskDestination===earlyTaskDestination) return previousProjection.value
+        previousProjection.statuses===state.statuses&&previousProjection.aliases===state.recordIdAliases&&previousProjection.canEdit===canEdit&&previousProjection.indexedEdit===indexedEdit&&previousProjection.earlyCaptureDestination===earlyCaptureDestination) return previousProjection.value
     if (savedProjection?.records!==state.records||savedProjection.collections!==state.collections||
-        savedProjection.statuses!==state.statuses||savedProjection.supported!==supported||savedProjection.canEdit!==canEdit||savedProjection.indexedEdit!==indexedEdit||savedProjection.earlyTaskDestination!==earlyTaskDestination) {
+        savedProjection.statuses!==state.statuses||savedProjection.supported!==supported||savedProjection.canEdit!==canEdit||savedProjection.indexedEdit!==indexedEdit||savedProjection.earlyCaptureDestination!==earlyCaptureDestination) {
       const collections=state.collections.map(collection=>({...collection,localEdit:Boolean(
-        canEdit&&durableCollection(collection)&&!denied(state,collection.source,collection.id) || supported&&earlyTaskDestination?.(collection))}))
-      const destinations=new Map(collections.map(collection=>[collection.id,collection]))
+        canEdit&&durableCollection(collection)&&!denied(state,collection.source,collection.id) || supported&&earlyCaptureDestination?.(collection))}))
+      // A saved calendar destination can accept an ordinary create, but
+      // carries no authority to edit an existing event during partial restore.
+      const destinations=new Map(state.collections.filter(item=>!captureOnly(item)).map(collection=>[collection.id,collection]))
       const records=state.records.map(record=>{
         const localEdit=Boolean((canEdit||supported&&indexedEdit)&&!denied(state,record.source,record.collectionId)&&
           durableRecord(record,destinations.get(record.collectionId),indexedEdit?state.connection.serverUrl:undefined))
@@ -112,10 +123,11 @@ export function createDurableController({call, context, current, adopt, changed,
         return projected
       })
       const queuedNativeOperations = canEdit ? DURABLE_OPERATIONS : [
-        ...(supported&&earlyTaskDestination ? ['createTask'] : []),
+        ...(supported&&earlyCaptureDestination ? ['createTask','createEvent'].filter(operation=>
+          collections.some(collection=>collection.localEdit && collection.source===durableCreationSource(operation))) : []),
         ...(indexedEdit&&records.some(record=>record.localEdit) ? DURABLE_OPERATIONS.filter(operation=>!durableCreationSource(operation)) : []),
       ]
-      savedProjection={records:state.records,collections:state.collections,statuses:state.statuses,supported,canEdit,indexedEdit,earlyTaskDestination,value:{records,collections,queuedNativeOperations}}
+      savedProjection={records:state.records,collections:state.collections,statuses:state.statuses,supported,canEdit,indexedEdit,earlyCaptureDestination,value:{records,collections,queuedNativeOperations}}
     }
     const pendingRows=rows.filter(durablePendingRow)
     const visible=pendingRows.filter(({entry,status})=>!denied(state,entry.collection.source,entry.collection.id)&&
@@ -140,7 +152,7 @@ export function createDurableController({call, context, current, adopt, changed,
         }
         return supported||edit.status==='review'?edit:{...edit,status:'waiting',message:'Background upload is unavailable with this Android provider. This edit is still saved on your device.'}
       })}
-    previousProjection={rows,records:state.records,collections:state.collections,statuses:state.statuses,aliases:state.recordIdAliases,canEdit,indexedEdit,earlyTaskDestination,value}
+    previousProjection={rows,records:state.records,collections:state.collections,statuses:state.statuses,aliases:state.recordIdAliases,canEdit,indexedEdit,earlyCaptureDestination,value}
     return value
   }
   async function enqueueChecklist(input,selected,getState,generation) {
@@ -174,7 +186,10 @@ export function createDurableController({call, context, current, adopt, changed,
       if(!current(selected))throw problem('The selected Nextcloud account changed.','CANCELLED')
       const data=state()
       const source=durableCreationSource(operation)
-      const baseRecord=source?undefined:data.records.find(item=>item.id===resolveId(input?.id))
+      // Resolving aliases scans the planner identity table. Do it once per
+      // intent rather than once for every record preceding the edited row.
+      const canonical=source?undefined:resolveId(input?.id)
+      const baseRecord=source?undefined:data.records.find(item=>item.id===canonical)
       const collectionId=source?input?.collectionId:baseRecord?.collectionId
       const sourceKind=source??baseRecord?.source
       let collection=data.collections.find(item=>item.id===collectionId&&item.source===sourceKind)
@@ -182,15 +197,18 @@ export function createDurableController({call, context, current, adopt, changed,
         const choices=data.collections.filter(item=>item.source==='notes'&&durableCollection(item)&&!denied(data,'notes',item.id))
         collection=choices.find(item=>item.remote.category===(input.category??''))??choices[0]
       }
-      if (!canQueueDurableOperation(operation,input,baseRecord,collection)) return undefined
+      const chain=baseRecord?rows.filter(row=>durablePendingRow(row)&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(baseRecord)):[]
+      if(chain.some(row=>isDurableDeletion(row.entry.operation)))
+        throw problem('This item has a pending deletion. Review it before editing again.','CONFLICT')
+      if ((!source && captureOnly(collection)) || !canQueueDurableOperation(operation,input,baseRecord,collection)) return undefined
       if (denied(data,collection.source,collection.id)) throw problem('Nextcloud denied access to this source.','PERMISSION')
-      if (baseRecord&&rows.some(row=>row.status==='review'&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(baseRecord)))
+      if (chain.some(row=>row.status==='review'))
         throw problem('Review the previous edit on this item before saving another change.','CONFLICT')
       if(input?.expectedAccount&&(input.expectedAccount.serverUrl!==selected.active.serverUrl||input.expectedAccount.username!==selected.active.username))
         throw problem('The selected Nextcloud account changed.','CANCELLED')
-      const record=baseRecord&&rows.filter(row=>durablePendingRow(row)&&row.entry.record&&nativeKey(row.entry.record)===nativeKey(baseRecord))
-        .reduce((value,row)=>({...value,...row.entry.optimistic}),baseRecord)
-      const entry=prepareDurableEdit({id:makeId(),operation,input,record,collection,serverUrl:selected.active.serverUrl,accountKey:cacheKey(selected.active)})
+      const record=chain.reduce((value,row)=>({...value,...row.entry.optimistic}),baseRecord)
+      const entry=prepareDurableEdit({id:makeId(),operation,input,record,collection,serverUrl:selected.active.serverUrl,accountKey:cacheKey(selected.active),
+        predecessorId:chain.at(-1)?.entry.id})
       const reply=await call({operation:'enqueue',accountName:selected.active.name,entry})
       if (!reply?.entry||reply.entry.entry?.id!==entry.id||!durablePendingRow(reply.entry)) throw problem('Android did not confirm that this edit was saved on the device.','CACHE_WRITE')
       if (!current(selected)) throw problem('The selected Nextcloud account changed.','CANCELLED')
@@ -238,6 +256,12 @@ export function verifiedDurableOutcome(row, state) {
       String(outcome.collection.remote?.nativeId??'')!==String(entry.collection.remote?.nativeId??'')) return undefined
   const record=outcome.record, previous=entry.record
   if (previous&&!sameNativeRecord(previous,record)) return undefined
+  if(isDurableDeletion(entry.operation)){
+    if(outcome.deleted!==true || !previous || !matchesReviewedDavDelete(previous,record) ||
+       !entry.input.predecessorId && previous.etag!==record.etag) return undefined
+    return {record,previous,collection:outcome.collection,deleted:true}
+  }
+  if(outcome.deleted)return undefined
   const current=state.records.find(item=>nativeKey(item)===nativeKey(record))
   // A foreground refresh may already contain the acknowledgement or a later
   // confirmed update. Adoption must never overwrite that later version.

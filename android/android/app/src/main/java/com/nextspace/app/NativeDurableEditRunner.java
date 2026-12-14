@@ -61,6 +61,11 @@ final class NativeDurableEditRunner implements AutoCloseable {
         JsonObject start = new JsonObject();
         start.add("account", GSON.toJsonTree(session.account()));
         start.add("entry", entry);
+        if (row.has("predecessor")) {
+            var proof = row.getAsJsonObject("predecessor");
+            if (entry.get("operation").getAsString().startsWith("delete")) policy.bindPredecessor(entry,proof);
+            start.add("predecessor",proof);
+        }
         start.addProperty("mayHaveSent", mayHaveSent);
         start.addProperty("authorizationMethod", direct ? "direct" : "files");
         String primary = NativeDurableEditPolicy.editId(entry);

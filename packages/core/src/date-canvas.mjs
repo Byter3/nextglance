@@ -25,6 +25,12 @@ export function dateCanvasAnchor(state) {
   return shiftTimelineDate(state.anchor, Math.floor(state.scrollLeft / state.dayWidth))
 }
 
+/** Adjust only pixel geometry; retain the fractional day already at the viewport edge. */
+export function resizeDateCanvas(state, dayWidth) {
+  const width = Math.max(1, finite(dayWidth, state.dayWidth))
+  return {...state, dayWidth:width, scrollLeft:state.scrollLeft / state.dayWidth * width}
+}
+
 /** Position in a newly zoomed visible range; repeated frames are idempotent. */
 export function positionDateCanvas(input, offset) {
   return panDateCanvas(createDateCanvas(input), offset)

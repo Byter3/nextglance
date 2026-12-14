@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DateRangeFields from './DateRangeFields.vue'
 import { computed, ref, watch } from 'vue'
 import MarkdownEditor from './MarkdownEditor.vue'
 import { CalendarDays, Link2, Search, AlertCircle } from 'lucide-vue-next'
@@ -72,10 +73,10 @@ function emitSchedule(request:ScheduleRequest){
           <div class="schedule-heading-fields"><label>Event title<input v-model="draft.title" required maxlength="500"/></label><label>Calendar<select v-model="draft.collectionId" aria-label="Calendar" required><option value="" disabled>Select calendar</option><option v-for="calendar in calendars" :key="calendar.id" :value="calendar.id">{{calendar.title}}</option></select></label></div>
           <CreationTagsField v-model="draft.tags" :records="records" :collections="collections" :disabled="busy||frozen"/>
           <label>Location<input v-model="draft.location" maxlength="2000"/></label>
-          <EventCalendarOptions v-model:busy="draft.busy" v-model:repeat="draft.repeat" :disable-repeat="attendeePending||draft.attendees.length>0" :all-day="draft.allDay"/>
+          <EventCalendarOptions :range="draft" :confirmed-start="pending?.start" v-model:busy="draft.busy" v-model:repeat="draft.repeat" :disable-repeat="attendeePending||draft.attendees.length>0" :all-day="draft.allDay"/>
           <div class="schedule-week-intro"><p>Choose time with your week in view.</p><label class="check-label"><input v-model="draft.allDay" type="checkbox" @change="toggleAllDay"/>All day</label></div>
           <SchedulingWeek :context-key="`${record.id}:${scopeId||'all'}`" :records="records" :collections="collections" :plans="workspace.plans" :calendar-colors="workspace.appearance.calendarColors" :tags-for="record=>recordTags(record,workspace)" :start="draft.start" :end="draft.end" :all-day="draft.allDay" :disabled="busy||frozen" @change="chooseSlot"/>
-          <details class="schedule-exact"><summary>Exact dates</summary><div class="form-two"><label>Start<input :key="`${draft.allDay}-start`" v-model="draft.start" :type="draft.allDay?'date':'datetime-local'" required/></label><label>End<input :key="`${draft.allDay}-end`" v-model="draft.end" :type="draft.allDay?'date':'datetime-local'" required/></label></div><p v-if="draft.allDay" class="field-hint">The end is the first day after the event.</p></details>
+          <details class="schedule-exact"><summary>Exact dates</summary><DateRangeFields v-model:start="draft.start" v-model:end="draft.end" kind="event" :all-day="draft.allDay" :disabled="busy||frozen"/><p v-if="draft.allDay" class="field-hint">The end is the first day after the event.</p></details>
           <MarkdownEditor class="schedule-description" v-model="draft.description" label="Description" :rows="3" :max-length="500000" :disabled="busy||frozen"/>
           <EventReminders v-model="draft.reminders" :disabled="busy||frozen"/><EventAttendees v-model="draft.attendees" @pending="attendeePending=$event" :disabled="busy||frozen||draft.repeat!=='none'||!eventCalendar?.calendarScheduling?.canInvite" :organizer="eventCalendar?.calendarScheduling?.organizer?.name||eventCalendar?.calendarScheduling?.organizer?.uri" :reason="draft.repeat!=='none'?'Add attendees to a recurring event in Nextcloud Calendar.':eventCalendar?.calendarScheduling?.canInvite?undefined:'Invitation sending is not verified for this calendar. Choose an owned calendar or open Nextcloud.'"/>
         </fieldset>

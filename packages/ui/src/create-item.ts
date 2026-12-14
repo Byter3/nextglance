@@ -11,6 +11,7 @@ export interface CreateItemRequest {
   content: string
   stackId?: string
   assignToMe?: boolean
+  highPriority?: boolean
   start?: string
   due?: string
   end?: string

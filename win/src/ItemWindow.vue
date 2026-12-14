@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import PriorityMarker from '@nextspace/ui/components/PriorityMarker.vue'
+import DependencyIcon from '@nextspace/ui/components/DependencyIcon.vue'
+import {tagAccent} from '@nextspace/core/record-presentation.mjs'
 import {computed,defineAsyncComponent,onBeforeUnmount,onMounted,ref,shallowRef,watch} from 'vue'
 import {BookOpen,CalendarDays,Check,CheckCheck,ChevronRight,Circle,Clock,ExternalLink,FileText,Folder,FolderKanban,Layers,ChevronDown,MapPin,Pencil,Pin,PinOff,Plus,X} from 'lucide-vue-next'
 import type {ItemData,StickyNote} from './item-window-types'
@@ -14,6 +17,7 @@ const port=window.itemWindow!
 const data=shallowRef<ItemData>(), error=ref(''), item=computed(()=>data.value?.record)
 const stackExpanded=ref(true), noHighlight=new Set<string>()
 const childrenById=computed(()=>new Map(item.value?.subtasks.map(task=>[task.id,task])))
+const subtaskPriority=(row:{id:string})=>childrenById.value.get(row.id)?.priorityMarker??null
 const base=shallowRef<StickyNote>(), title=ref(''), content=ref(''),category=ref(''),working=ref(false)
 const dirty=computed(()=>Boolean(base.value && (title.value!==base.value.title || content.value!==base.value.content || category.value!==base.value.category)))
 const assignedTags=shallowRef<RecordTag[]>()
@@ -21,7 +25,10 @@ let request=0
 let autoSave:ReturnType<typeof setTimeout>|undefined
 async function loadNote(id:string) {
   const seq=++request
-  void port.readNoteTags(id).then(tags=>{if(seq===request && item.value?.id===id) assignedTags.value=tags}).catch(()=>{})
+  void port.readNoteTags(id).then(tags=>{
+    if(seq!==request || item.value?.id!==id)return
+    assignedTags.value=tags.map(tag=>({...tag,color:tagAccent(tag.title,tag.color)}))
+  }).catch(()=>{})
   try {
     const note=await port.readNote(id)
     if(seq!==request || item.value?.id!==id || dirty.value) return
@@ -130,7 +137,11 @@ onBeforeUnmount(()=>{stopNotice?.();request++;clearTimeout(autoSave);unsubscribe
         <MarkdownEditor v-model="content" class="note-text" label="Note text" :max-length="500000" allow-highlight pin-toolbar @link="url=>act(()=>port.external(url,0))" @keydown.capture.ctrl.enter.stop.prevent="save"/>
       </template>
       <template v-else><h1>{{item.title}}</h1><MarkdownContent class="body" :body="base?.content??item.body??''" @link="url=>act(()=>port.external(url,0))"/></template>
-      <div v-if="(assignedTags??item.tags).length" class="chips"><span v-for="tag in assignedTags??item.tags" :key="tag.id">{{tag.title}}</span></div>
+      <div v-if="(assignedTags??item.tags).length" class="chips">
+        <span v-for="tag in assignedTags??item.tags" :key="tag.id">
+          <i v-if="tag.color" :style="{backgroundColor:tag.color}"/>{{tag.title}}
+        </span>
+      </div>
       <footer v-if="base && !base.readonly && item.editable">
         <label title="Note folder"><Folder aria-hidden="true"/><input v-model="category" aria-label="Note folder" maxlength="200" placeholder="Notes root"></label>
         <button :disabled="working||!dirty||!title.trim()" @click="save"><Check v-if="!working&&!dirty" aria-hidden="true"/>{{working?'Saving…':dirty?'Save':'Saved'}}</button>
@@ -140,7 +151,7 @@ onBeforeUnmount(()=>{stopNotice?.();request++;clearTimeout(autoSave);unsubscribe
     <article :class="'detail-'+item.kind">
       <p v-if="item.sourceTitle" class="source"><i/>{{item.sourceTitle}}</p>
       <div class="headline"><button v-if="item.kind==='task'" class="completion" :aria-pressed="item.completed" :aria-label="item.completed?'Mark incomplete':'Mark complete'" :disabled="!item.editable||!item.etag"
-        @click="act(()=>port.completeTask({id:item!.id,etag:item!.etag,completed:!item!.completed}))"><component :is="item.completed?Check:Circle"/></button><h1>{{item.title}}</h1></div>
+        @click="act(()=>port.completeTask({id:item!.id,etag:item!.etag,completed:!item!.completed}))"><component :is="item.completed?Check:Circle"/></button><h1>{{item.title}}</h1><PriorityMarker v-if="item.priorityMarker" :marker="item.priorityMarker"/></div>
       <div v-if="item.status||item.tags.length" class="chips">
         <span v-if="item.status" class="status">{{item.status}}</span>
         <span v-for="tag in item.tags" :key="tag.id"><i :style="{backgroundColor:tag.color||item.color}"/>{{tag.title}}</span>
@@ -164,7 +175,11 @@ onBeforeUnmount(()=>{stopNotice?.();request++;clearTimeout(autoSave);unsubscribe
           @click.prevent="act(()=>port.saveChecklist({id:item!.id,body:item!.body||'',offset:row.offset}))"><span>{{row.label}}</span></label>
       </details>
       <details v-if="item.dependencies?.length"><summary>Dependencies · {{item.dependencies.length}}</summary>
-        <button v-for="row in item.dependencies" :key="row.id+row.incoming" class="task" @click="open(row.id)"><small>{{row.incoming?'Waits for':'Needed by'}}</small><span>{{row.title}}</span><ChevronRight/></button>
+        <button v-for="row in item.dependencies" :key="row.id+row.incoming" class="task"
+          :title="row.label+' '+row.title" :aria-label="(row.incoming?'Incoming':'Outgoing')+' · '+row.label+' '+row.title" @click="open(row.id)">
+          <DependencyIcon :direction="row.incoming?'incoming':'outgoing'"/><span>{{row.title}}</span>
+          <PriorityMarker v-if="row.priorityMarker" :marker="row.priorityMarker"/><ChevronRight/>
+        </button>
       </details>
       <button v-if="item.subtasks.length" class="stack-toggle" :aria-expanded="stackExpanded" :aria-label="(stackExpanded?'Collapse':'Expand')+' subtasks for '+item.title" @click="stackExpanded=!stackExpanded">
         <Layers/>{{item.subtasks.length}} {{item.subtasks.length===1?'subtask':'subtasks'}}<ChevronDown :class="{folded:!stackExpanded}"/>
@@ -174,8 +189,9 @@ onBeforeUnmount(()=>{stopNotice?.();request++;clearTimeout(autoSave);unsubscribe
     <section v-if="item.subtasks.length" class="subtask-list" aria-label="Subtasks">
       <BoardTaskLayers :records="item.subtasks" placement="subtasks" :expanded="stackExpanded" :primary-ids="noHighlight" :highlighted="noHighlight"
         :color-for="row=>row.color||'var(--muted)'" :source-color-for="row=>childrenById.get(row.id)?.sourceColor||'var(--muted)'"
-        :status-for="row=>childrenById.get(row.id)?.displayStatus||''" @open="open($event.id)"/>
+        :status-for="row=>childrenById.get(row.id)?.displayStatus||''" :priority-for="subtaskPriority" @open="open($event.id)"/>
     </section>
+    <label v-if="item.kind==='card'||item.kind==='task'" class="priority-option"><input type="checkbox" :checked="data?.showPriorityQuadrant" @change="act(()=>port.setShowPriorityQuadrant(!data?.showPriorityQuadrant))">Show priority quadrant</label>
     </div>
     <p v-else class="notice" role="status">{{data?'This item is unavailable.':'Opening item…'}}</p>
     <div v-if="captureNotice" class="capture-notice" role="status">{{captureNotice}}<button title="Dismiss" aria-label="Dismiss" @click="captureNotice=''"><X/></button></div>
@@ -183,6 +199,7 @@ onBeforeUnmount(()=>{stopNotice?.();request++;clearTimeout(autoSave);unsubscribe
   </main>
 </template>
 <style scoped>
+.priority-option{display:flex;align-items:center;gap:6px;margin:6px 12px;color:var(--muted);font-size:12px}
 article{overflow:auto;flex:1;padding:18px 20px;scrollbar-width:thin}
 .source,.chips,.chips span,.task{display:flex;align-items:center;gap:6px}
 .source{font-size:12px;color:var(--muted);margin:0 0 7px}

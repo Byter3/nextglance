@@ -10,8 +10,9 @@ export function plannerNavigationAvailable({hasState, modalOpen, loginWaiting}) 
   return Boolean(hasState && !modalOpen && !loginWaiting)
 }
 
-export function creationRequiresRemote({kind, collectionId, project, widget, needsServer}) {
+export function creationRequiresRemote({kind, collectionId, project, widget, needsServer, localDestination}) {
   if (needsServer) return true
+  if (kind === 'event' && widget && !project && collectionId && localDestination===true) return false
   if (kind === 'note' && !project) return false
   if (kind !== 'task') return Boolean(project || widget)
   return Boolean(project && !project.collectionIds.includes(collectionId))

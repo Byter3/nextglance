@@ -66,7 +66,7 @@ final class NativeWidgetProjector {
             for(Runnable callbackDone:done)main.post(callbackDone);
         });
     }
-    static Map<String,String> revisions(Context context,String key)throws Exception{NativeCacheFile cache=new NativeCacheFile(context);Map<String,String> out=new LinkedHashMap<>();for(String k:List.of(key,NativeLoginFlow.digest("metadata\0"+key),NativeLoginFlow.digest("launch\0"+key),NativeLoginFlow.digest("source-edits\0"+key)))for(int slot=0;slot<2;slot++){String path="cache/"+k+"."+slot+".json";out.put(path,cache.revision(path));}return out;}
+    static Map<String,String> revisions(Context context,String key)throws Exception{NativeCacheFile cache=new NativeCacheFile(context);Map<String,String> out=new LinkedHashMap<>();for(String k:List.of(key,NativeLoginFlow.digest("metadata\0"+key),NativeLoginFlow.digest("launch\0"+key),NativeLoginFlow.digest("source-edits\0"+key),NativeLoginFlow.digest("sync-settings\0"+key)))for(int slot=0;slot<2;slot++){String path="cache/"+k+"."+slot+".json";out.put(path,cache.revision(path));}return out;}
     private static void project(Context context)throws Exception{
         if(!NativeHeadlessProjector.supported())return;
         var account=NativeSyncRuntime.savedAccount(context);if(account==null)return;var session=NativeSyncRuntime.session(context,account.name());String key=NativeWidgetStore.accountKey(context);NativeWidgetStore store=new NativeWidgetStore(context);JsonObject widgets=store.state(key);long deadline=SystemClock.elapsedRealtime()+45_000;
@@ -79,7 +79,10 @@ final class NativeWidgetProjector {
         NativeWidgetIndex.Port index=new NativeSourceViewStore(database,key,guard::check)::execute;
         NativeWidgetIndex.Read saved=NativeWidgetIndex.open(index,key);
         JsonObject input=new JsonObject();
-        var edits=database.widgetEdits(key);input.add("pendingRows",edits.entries());
+        // The serialized archive uses the presentation digest, whereas
+        // outgoing SQLite rows are partitioned by the runtime session key.
+        String queueKey=NativeSyncRuntime.key(session);
+        var edits=database.widgetEdits(queueKey);input.add("pendingRows",edits.entries());
         input.add("account",new Gson().toJsonTree(account));input.addProperty("kind","widgets");input.add("widgetConfigs",widgets.getAsJsonArray("configs"));input.addProperty("configRevision",NativeWidgetPolicy.number(widgets,"revision",0));input.addProperty("now",System.currentTimeMillis());input.addProperty("timeZone",java.time.ZoneId.systemDefault().getId());input.addProperty("locale",Locale.getDefault().toLanguageTag());input.add("readDenials",NativeSyncRuntime.readDenials(context,account));input.addProperty("seed",UUID.randomUUID().toString());
         String script;try(InputStream stream=context.getAssets().open("headless/projector.js")){ByteArrayOutputStream out=new ByteArrayOutputStream();byte[] chunk=new byte[65536];int count;while((count=stream.read(chunk))!=-1){if(out.size()+count>8*1024*1024)throw new IOException("Widget projector exceeds its limit.");out.write(chunk,0,count);}script=out.toString(StandardCharsets.UTF_8);}
         for(int pass=0;pass<2;pass++){
@@ -101,7 +104,7 @@ final class NativeWidgetProjector {
             fence.keySet().removeIf(path->path.startsWith(launch));
             NativeReadGeneration.publish(fence,cache::revision,guard,()->{
                 if(indexed)NativeWidgetIndex.requireCurrent(index,saved);
-                if(!database.currentWidgetEdits(key,edits.revision()))throw new IOException("Pending widget edits changed.");
+                if(!database.currentWidgetEdits(queueKey,edits.revision()))throw new IOException("Pending widget edits changed.");
                 store.publish(key,NativeWidgetPolicy.number(result,"configRevision",-1),NativeWidgetPolicy.object(result,"widgetCatalog"),NativeWidgetPolicy.array(result,"widgetSnapshots"),input.getAsJsonArray("readDenials").toString());
             });
             return;

@@ -214,10 +214,83 @@ public class NativeSyncDatabaseDeviceTest {
         }
     }
 
+    @Test public void reviewedDeletionKeepsTheExactReceiptAfterAcknowledgementAndDatabaseReopen() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getContext();
+        File file=File.createTempFile("ordered-edits-",".db",context.getCacheDir());
+        String drainer=UUID.randomUUID().toString();
+        var first=entry("work","first");
+        var second=entry("work","second");
+        var deletion=entry("work","reviewed");
+        second.add("input",new JsonObject());
+        second.getAsJsonObject("input").addProperty("predecessorId",id(first));
+        deletion.add("input",new JsonObject());
+        deletion.addProperty("operation","deleteTask");
+        var receipt=new JsonObject();
+        receipt.addProperty("status","confirmed");
+        receipt.addProperty("verifiedWrite",true);
+        receipt.addProperty("value","first revision");
+        try {
+            try(var db=new NativeSyncDatabase(context,file)){
+                db.enqueue(ACCOUNT,first);
+                assertEquals(first,db.claimNext(ACCOUNT,drainer,0).getAsJsonObject("entry"));
+                db.enqueue(ACCOUNT,second);
+                assertThrows(Exception.class,()->db.enqueue(ACCOUNT,deletion));
+                deletion.getAsJsonObject("input").addProperty("predecessorId",id(second));
+                assertThrows(Exception.class,()->db.enqueue(OTHER_ACCOUNT,deletion));
+                db.enqueue(ACCOUNT,deletion);
+                assertThrows(Exception.class,()->db.enqueue(ACCOUNT,entry("work","late edit")));
+                assertThrows(Exception.class,()->db.discard(ACCOUNT,id(second)));
+                assertNull(db.claimNext(ACCOUNT,drainer,0));
+                db.finish(ACCOUNT,id(first),drainer,"confirmed",receipt,0);
+                assertTrue(db.acknowledge(ACCOUNT,id(first)));
+                var middle=db.claimNext(ACCOUNT,drainer,0);
+                assertEquals(receipt,middle.getAsJsonObject("predecessor").getAsJsonObject("outcome"));
+                receipt.addProperty("value","second revision");
+                db.finish(ACCOUNT,id(second),drainer,"confirmed",receipt,0);
+                assertTrue(db.acknowledge(ACCOUNT,id(second)));
+            }
+            try(var db=new NativeSyncDatabase(context,file)){
+                var next=db.claimNext(ACCOUNT,drainer,0);
+                assertEquals(deletion,next.getAsJsonObject("entry"));
+                var proof=next.getAsJsonObject("predecessor");
+                assertEquals(id(second),id(proof));
+                assertEquals(receipt,proof.getAsJsonObject("outcome"));
+                assertTrue(db.list(OTHER_ACCOUNT).isEmpty());
+                db.markSent(ACCOUNT,id(deletion),drainer);
+                db.releaseDrainer(ACCOUNT,drainer);
+                assertThrows(Exception.class,()->db.discard(ACCOUNT,id(deletion)));
+                assertTrue(db.claimNext(ACCOUNT,drainer,0).get("mayHaveSent").getAsBoolean());
+            }
+        } finally {SQLiteDatabase.deleteDatabase(file);}
+    }
+
+    @Test public void predecessorConflictRestoresDeletionForReviewInsteadOfAdvancingIt() throws Exception {
+        Context context=InstrumentationRegistry.getInstrumentation().getContext();
+        File file=File.createTempFile("review-edits-",".db",context.getCacheDir());
+        String drainer=UUID.randomUUID().toString();
+        var first=entry("work","first");
+        var deletion=entry("work","reviewed");
+        deletion.add("input",new JsonObject());
+        deletion.getAsJsonObject("input").addProperty("predecessorId",id(first));
+        deletion.addProperty("operation","deleteEvent");
+        try(var db=new NativeSyncDatabase(context,file)){
+            db.enqueue(ACCOUNT,first);
+            db.enqueue(ACCOUNT,deletion);
+            assertNotNull(db.claimNext(ACCOUNT,drainer,0));
+            db.finish(ACCOUNT,id(first),drainer,"review",new JsonObject(),0);
+            assertEquals("review",db.get(ACCOUNT,id(deletion)).get("status").getAsString());
+            assertFalse(db.retry(ACCOUNT,id(deletion)));
+            assertNull(db.claimNext(ACCOUNT,drainer,0));
+            assertTrue(db.discard(ACCOUNT,id(deletion)));
+            assertTrue(db.discard(ACCOUNT,id(first)));
+        } finally {SQLiteDatabase.deleteDatabase(file);}
+    }
+
     private static JsonObject entry(String target, String body) {
         JsonObject entry = new JsonObject();
         entry.addProperty("id", UUID.randomUUID().toString());
         entry.addProperty("targetKey", target);
+        entry.addProperty("accountKey",ACCOUNT);
         entry.addProperty("body", body);
         return entry;
     }

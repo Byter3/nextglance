@@ -1,5 +1,7 @@
 # NextGlance documentation
 
+The [release notes for 0.7.2](RELEASE-NOTES-0.7.2.md) cover Priorities, the dependency picker and ordered local saves. The latest local packages are Windows and Android 0.7.2 and Nextcloud 0.7.1.
+
 ## Use the planner
 
 | To do this | Open |
@@ -12,7 +14,7 @@
 
 ## Maintain the project
 
-Start with the [0.6.64 handoff](MAINTAINER-HANDOFF.md) for recent changes, known limits and the next checks. The [architecture guide](PLATFORM-ARCHITECTURE.md) maps data ownership and host boundaries. The [verification guide](VERIFICATION.md) lists focused commands and describes what each check establishes.
+Read the [responsiveness and UX review](RESPONSIVENESS-AND-UX.md) for measurements and the proposed next steps. Start with the [maintainer handoff](MAINTAINER-HANDOFF.md) for recent changes, known limits and the next checks. The [architecture guide](PLATFORM-ARCHITECTURE.md) maps data ownership and host boundaries. The [verification guide](VERIFICATION.md) lists focused commands and describes what each check establishes.
 
 The [behavior specification](../specs/BEHAVIOR_SPEC.md) defines shared rules. Use the [parity ledger](../specs/FEATURE_PARITY.md) for the evidence behind each client capability, including open device and server checks. [Shared test vectors](../specs/TEST_VECTORS.json), [Android verification](../android/VERIFICATION.md), [Android Files sign-in](../android/android/SSO.md), [branding assets](BRANDING.md) and [repository instructions](../AGENTS.md) cover narrower topics.
 
@@ -32,6 +34,6 @@ The [floating-window demo](../tests/guide-windows-screenshots.mjs) starts the El
 
 ## Releases and historical material
 
-- [Changes from 0.6.61 to 0.6.64](RELEASE-NOTES-0.6.64.md) cover this source update. [Release history and checksums](RELEASES.md) identify older packages. [GitHub downloads](https://github.com/Byter3/nextglance/releases) lists published binaries.
+- [Changes from 0.6.61 to 0.6.64](RELEASE-NOTES-0.6.64.md) cover earlier releases. [Release history and checksums](RELEASES.md) identify local packages. [GitHub downloads](https://github.com/Byter3/nextglance/releases) lists published binaries.
 - [Android sync review](ANDROID-SYNC-REVIEW.md), [original widget plan](ANDROID-WIDGET-PLAN.md) and [Notes and performance plan](NOTES-AND-PERFORMANCE-PLAN.md) document investigations at the versions named in each file. The [maintainer handoff](MAINTAINER-HANDOFF.md) tracks the outstanding work.
 - The [original widget gallery](images/widgets/widget-gallery.png) and [early widget timelines](images/widgets/work-timelines.png) are historical layout illustrations. The user guides above use captures from the running 0.6.64 interface.

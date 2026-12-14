@@ -46,7 +46,17 @@ export function alignWorkspaceIdentities(workspace, reference) {
   return result
 }
 
-export function mergeWorkspaces(base, local, remote) {
+export function mergeWorkspaces(base, local, remote, {reuseUnchanged=false}={}) {
+  // The caller has verified identical, unique native keys and stable IDs.
+  // Normalise small lists as usual without cloning thousands of identity rows.
+  if(reuseUnchanged&&equal(local.identities,remote.identities)){
+    // View preferences often differ even when the registry is identical.
+    // Run the same three-way metadata merge, including typed link deduplication.
+    const empty=w=>({...w,identities:[]})
+    const result=mergeWorkspaces(empty(base),empty(local),empty(remote))
+    result.workspace.identities=local.identities
+    return result
+  }
   // The published registry supplies stable UUIDs shared by every device.
   local = alignWorkspaceIdentities(local, remote)
   // Source-only refreshes often leave both planners identical. The aligned

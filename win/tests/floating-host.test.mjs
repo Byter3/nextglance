@@ -140,9 +140,33 @@ test('tray routes its own profile, only the bound main frame can open its projec
     const card=fixture.records.find(row=>row.id==='card-mine')
     card.identity={source:'deck',key:'synthetic-card'}
     fixture.workspace.properties['task-today']={subtaskParentKey:'synthetic-card'}
+    // Keep the child last. Removing it must not rely on a changed position
+    // accidentally forcing a second projection of its parent.
+    const subtask=fixture.records.find(row=>row.id==='task-today')
+    fixture.records=[...fixture.records.filter(row=>row!==subtask),subtask]
     await invokeItem(card.id)
     const sticky=windows.at(-1)
     assert.deepEqual((await call('item:read',sticky)).record.subtasks.map(row=>row.id),['task-today'])
+    assert.equal((await call('item:read',sticky)).showPriorityQuadrant,false)
+    owner.value={};host.observe(structuredClone(fixture))
+    await call('item:setShowPriorityQuadrant',sticky,true)
+    const quadrants=await call('item:read',sticky)
+    assert.equal(quadrants.showPriorityQuadrant,true)
+    assert.equal(quadrants.record.priorityMarker.label,'Handle soon')
+    assert.equal(quadrants.record.subtasks[0].priorityMarker.label,'Handle soon')
+    const deleted=structuredClone(fixture)
+    deleted.records.pop()
+    const countBeforeDelete=projections.length
+    owner.value={};host.observe(deleted)
+    const redacted=await call('item:read',sticky)
+    assert.equal(redacted.record?.id,card.id,'a missing subtask must not discard an edited parent')
+    assert.deepEqual(redacted.record.subtasks,[])
+    for(let i=0;i<100 && projections.length===countBeforeDelete;i++)await new Promise(resolve=>setTimeout(resolve,10))
+    assert.ok(projections.length>countBeforeDelete,'removing a child refreshes the pinned parent')
+    owner.value={};host.observe(structuredClone(fixture))
+    await call('item:setShowPriorityQuadrant',sticky,true)
+    assert.deepEqual((await call('item:read',sticky)).record.subtasks.map(row=>row.id),['task-today'])
+    await assert.rejects(call('item:setShowPriorityQuadrant',sticky,'false'))
     await assert.rejects(call('item:navigate',sticky,'task-personal'),/unavailable/)
     await assert.rejects(call('item:read',main),/denied/)
     await assert.rejects(call('float:read',sticky),/denied/)

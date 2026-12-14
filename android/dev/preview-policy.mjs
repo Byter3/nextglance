@@ -1,7 +1,7 @@
 import {timingSafeEqual} from 'node:crypto'
 import {normalizeServerUrl} from '@nextspace/nextcloud-client'
 import {checkCalendarQuery} from '@nextspace/nextcloud-client/dav-query-policy.mjs'
-import {accountUrl, checkMetadataWrite} from '../src/transport.mjs'
+import {accountUrl, checkMetadataWrite, checkNoteFolder} from '../src/transport.mjs'
 import {checkNativeWrite, checkFileSearch} from '../src/source-write-policy.mjs'
 
 export const PREVIEW_ORIGIN = 'http://127.0.0.1:5174'
@@ -32,7 +32,7 @@ export function checkedFlowUrl(server, value) {
   return url.href
 }
 
-export function checkedRequest(account, input) {
+export function checkedRequest(account, input, notesRoot) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || input.accountName !== account.name) throw failure('CANCELLED', 'The selected Nextcloud account changed. Reconnect and retry.')
   if (typeof input.url !== 'string' || input.url.length > 16384) throw failure('VALIDATION', 'A bounded Nextcloud request URL is required.')
   const url = accountUrl(account, input.url)
@@ -54,7 +54,8 @@ export function checkedRequest(account, input) {
   const body = input.body
   if (body != null && typeof body !== 'string') throw failure('VALIDATION', 'Unsupported Nextcloud request body.')
   if (['PUT', 'MKCOL', 'POST', 'DELETE'].includes(method)) {
-    if (method === 'MKCOL' || new URL(url).pathname.includes('/remote.php/dav/files/')) checkMetadataWrite(account, url, method, headers, body)
+    if (method === 'MKCOL' && headers['if-none-match']!==undefined) checkNoteFolder(account,url,headers,body,notesRoot)
+    else if (method === 'MKCOL' || new URL(url).pathname.includes('/remote.php/dav/files/')) checkMetadataWrite(account, url, method, headers, body)
     else checkNativeWrite(account, url, method, headers, body)
   }
   else if(method==='SEARCH')checkFileSearch(account,url,body)

@@ -87,10 +87,10 @@ public class NativeWidgetPlotLinksTest {
         assertEquals(0,NativeWidgetPlotLinks.bounds(row("release",20,0,54).range(),240).right(),0);
         for (var plan : List.of(differentScales, noVerticalRoom)) {
             assertTrue(plan.routes().isEmpty());
-            assertEquals("1 waiting", plan.fallback(0));
+            assertEquals("|→ 1", plan.fallback(0));
             assertEquals("1 item waiting for this item", plan.description(0));
-            assertEquals("1 prerequisite", plan.fallback(1));
+            assertEquals("→| 1", plan.fallback(1));
         }
-        assertEquals("1 waiting", NativeWidgetPlotLinks.plan(graph(), List.of(proof), 240, 1).fallback(0));
+        assertEquals("|→ 1", NativeWidgetPlotLinks.plan(graph(), List.of(proof), 240, 1).fallback(0));
     }
 }

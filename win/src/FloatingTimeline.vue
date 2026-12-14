@@ -3,7 +3,9 @@ import {computed,onBeforeUnmount,ref,watch} from 'vue'
 import {CalendarDays,Check,ChevronDown,ChevronRight,Circle,Columns3,CornerDownRight,GitBranch,Link2,Rows3} from 'lucide-vue-next'
 import type {WidgetSnapshot} from '@nextspace/core/widgets.mjs'
 import {UNMAPPED_COLUMN} from '@nextspace/core/status-mapping.mjs'
-import {dependencyCountLabel,floatingTimeline} from './floating-layout'
+import {floatingTimeline} from './floating-layout'
+import DependencyIcon from '@nextspace/ui/components/DependencyIcon.vue'
+import PriorityMarker from '@nextspace/ui/components/PriorityMarker.vue'
 const props=defineProps<{view:WidgetSnapshot;today:string;minute:number;focus:boolean;comfortable:boolean;foldedParents:ReadonlySet<string>}>()
 const emit=defineEmits<{select:[id:string];toggleParent:[id:string]}>()
 const measured=ref<HTMLElement>(),plotWidth=ref(360),expanded=ref(false)
@@ -52,7 +54,15 @@ const percent=(value:number)=>value/model.value.days*100+'%'
                   :title="model.childCounts.get(row.recordId!)+' subtasks'" :aria-expanded="!foldedParents.has(row.recordId!)" @click="emit('toggleParent',row.recordId!)"><component :is="foldedParents.has(row.recordId!)?ChevronRight:ChevronDown"/></button>
                 <button class="work-label" :title="row.title" @click="emit('select',row.recordId!)">
                 <CornerDownRight v-if="row.parentId" class="indent"/><component :is="row.kind==='card'?Columns3:row.completed?Check:Circle" class="kind"/>
-                <span><strong>{{row.title}}</strong><small><i v-if="row.statusLabel"/>{{(row.statusId===UNMAPPED_COLUMN?row.nativeStatusLabel:row.statusLabel)||row.secondaryLabel}}<span v-if="model.counts.has(row.recordId!)" class="relation-count" :title="dependencyCountLabel(model.counts.get(row.recordId!)!)" :aria-label="dependencyCountLabel(model.counts.get(row.recordId!)!)"><GitBranch/>{{model.counts.get(row.recordId!)!.dependents + model.counts.get(row.recordId!)!.prerequisites}}</span></small></span>
+                <span>
+                  <span class="timeline-item-title"><strong>{{row.title}}</strong><PriorityMarker v-if="row.priorityMarker" :marker="row.priorityMarker"/></span>
+                  <small>
+                    <i v-if="row.statusLabel"/><span class="work-status">{{(row.statusId===UNMAPPED_COLUMN?row.nativeStatusLabel:row.statusLabel)||row.secondaryLabel}}</span>
+                    <span v-for="badge in model.counts.get(row.recordId!)" :key="badge.direction" class="relation-count" role="img" :title="badge.label" :aria-label="badge.label">
+                      <DependencyIcon :direction="badge.direction" :size="13"/>{{badge.count}}
+                    </span>
+                  </small>
+                </span>
                 </button>
               </div>
               <div class="rail">
@@ -68,3 +78,6 @@ const percent=(value:number)=>value/model.value.days*100+'%'
     </div>
   </section>
 </template>
+<style scoped>
+.timeline-item-title{display:flex;align-items:center;gap:4px;min-width:0}
+</style>

@@ -1,5 +1,25 @@
 /** Native event detail rules. Omitted fields are deliberately not defaulted. */
 export const EVENT_REPEATS = Object.freeze(['none', 'daily', 'weekly', 'monthly', 'yearly']);
+/** Preview only the simple FREQ rules offered at creation. Rebase each
+ * candidate on DTSTART so an invalid month or leap day never shifts the rule. */
+export function nextRepeatStarts(start,repeat) {
+  if (!start || !EVENT_REPEATS.includes(repeat) || repeat === 'none') return [];
+  const allDay = /^\d{4}-\d{2}-\d{2}$/.test(start);
+  const first = new Date(allDay ? start+'T00:00:00Z' : start);
+  if (!Number.isFinite(+first) || (!allDay && !start.endsWith('Z'))) return [];
+  const next = [];
+  for (let step=1; next.length<3 && step<=24; step++) {
+    const date = new Date(+first);
+    if (repeat === 'yearly') date.setUTCFullYear(first.getUTCFullYear()+step);
+    else if (repeat === 'monthly') date.setUTCMonth(first.getUTCMonth()+step);
+    else date.setUTCDate(first.getUTCDate()+step*(repeat==='weekly'?7:1));
+    if ((repeat==='monthly'||repeat==='yearly') && date.getUTCDate()!==first.getUTCDate()) continue;
+    if (!Number.isFinite(+date)) break;
+    next.push(allDay ? date.toISOString().slice(0,10) : date.toISOString());
+  }
+  return next;
+}
+
 export function normalizeEventReminders(value) {
   if (!Array.isArray(value) || value.length > 5 || Array.from(value).some(minutes => !Number.isInteger(minutes) || minutes < 0 || minutes > 40320) || new Set(value).size !== value.length) throw new TypeError('Choose up to five different reminders, from 0 to 40320 whole minutes before the event.');
   return [...value].sort((left, right) => left - right);

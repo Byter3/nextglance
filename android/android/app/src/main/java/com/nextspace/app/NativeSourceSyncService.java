@@ -12,31 +12,66 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /** OS-scheduled read-only sync plus isolated shared projection; no Activity or WebView. */
 public final class NativeSourceSyncService extends JobService {
-    private static final ThreadPoolExecutor DIRECT_WORK = NativeDeadline.executor("background-direct-sources", 2, 2);
-    private static final ThreadPoolExecutor FILES_WORK = NativeDeadline.executor("background-files-sources", 1, 2);
+    // At most one periodic and one continuation dispatch per family. Keep the
+    // original transport limits while accepting jobs batched together by Android.
+    private static final ThreadPoolExecutor DIRECT_WORK = NativeDeadline.executor("background-direct-sources", 2, 4);
+    private static final ThreadPoolExecutor FILES_WORK = NativeDeadline.executor("background-files-sources", 1, 5);
+    private static final NativeReadPlan.Readers READERS = new NativeReadPlan.Readers();
     private final Map<Integer, Work> running = new ConcurrentHashMap<>();
     private final class Work implements Runnable {
         final JobParameters parameters; final AtomicBoolean cancelled = new AtomicBoolean();
         final ThreadPoolExecutor executor;
         final AtomicBoolean completed = new AtomicBoolean(); volatile boolean stoppedBySystem;
-        volatile long deadline; volatile boolean retry;
+        volatile long deadline; volatile boolean retry, retryInterruption;
         volatile Future<?> future; volatile NativeSourceTransport transport; volatile NativeHeadlessProjector projector;
         String deniedCollection;
         NativeSyncEngine engine;
         long networkRequests, responseBytes;
         final Runnable cancellation = this::cancel;
-        Work(JobParameters parameters, ThreadPoolExecutor executor) { this.parameters = parameters; this.executor = executor; }
-        void finish() { if (!stoppedBySystem && completed.compareAndSet(false, true)) jobFinished(parameters, retry); }
+        final NativeReadPlan.Scope scope;
+        final long observed;
+        Work(JobParameters parameters, ThreadPoolExecutor executor) {
+            this.parameters = parameters; this.executor = executor;
+            scope=new NativeReadPlan.Scope(parameters.getExtras().getString("selection"),parameters.getExtras().getString("kind"));
+            observed=READERS.observed(scope);
+        }
+        void finish() { if (!stoppedBySystem && completed.compareAndSet(false, true)) jobFinished(parameters, retry || retryInterruption); }
+        void interruptReader() {
+            if(stoppedBySystem || cancelled.get() || completed.get())return;
+            retryInterruption=NativeSyncRuntime.retryInterruptedRead(parameters.getJobId());
+            cancel();
+        }
         void cancel() { cancelled.set(true); NativeHeadlessProjector projection=projector;if(projection!=null)projection.closeAsync(); NativeSourceTransport value = transport; if (value != null) value.close(); Future<?> pending = future; if (pending != null) pending.cancel(true); executor.purge(); running.remove(parameters.getJobId(), this); NativeSyncRuntime.unregister(parameters.getJobId(), cancellation); finish(); }
         @Override public void run() {
             long started=SystemClock.elapsedRealtime();
             deadline=started+NativeSyncPolicy.JOB_MILLIS;
             NativeSyncRuntime.Session session = null; String attempt = null; String kind = parameters.getExtras().getString("kind");
             String outcome = "CANCELLED";
-            boolean published = false;
+            boolean published = false, admitted = false;
+            String ticket = null;
             try {
                 session = NativeSyncRuntime.session(NativeSourceSyncService.this, parameters.getExtras().getString("accountName"));
                 if (!session.selection().equals(parameters.getExtras().getString("selection"))) return;
+                if(NativeSyncRuntime.isForeground()){
+                    retry=NativeSyncRuntime.retryInterruptedRead(parameters.getJobId());
+                    return;
+                }
+                if(cancelled.get())return;
+                ticket=NativeSyncRuntime.dispatchTicket(session,kind,parameters.getJobId(),parameters.getExtras());
+                if(ticket==null)return;
+                admitted=READERS.acquire(scope,observed);
+                if(!admitted)return;
+                if(ticket.isEmpty())ticket=NativeSyncRuntime.beginPeriodicRead(session,kind);
+                if(ticket==null||cancelled.get())return;
+                if(NativeSyncDatabase.forContext(session.context()).hasReadyWork(NativeSyncRuntime.key(session))&&NativeDurableEdits.supported()){
+                    // Give pending edits the first network slot. An upload in
+                    // backoff must not starve unrelated reads indefinitely.
+                    NativeDurableEdits.wake(session);
+                    if(NativeSyncRuntime.retryInterruptedRead(parameters.getJobId())){
+                        retry=true;
+                        return;
+                    }
+                }
                 NativeSyncRuntime.Session active = session;
                 NativeResourceCache.Guard guard = () -> {
                     active.checkEpoch(); if (cancelled.get() || NativeSyncRuntime.isForeground()) throw NativeSyncPolicy.failure("CANCELLED", "Android paused this background check.");
@@ -95,6 +130,12 @@ public final class NativeSourceSyncService extends JobService {
                 retry=!cancelled.get()&&(!(error instanceof NativeLoginFlow.Failure known)||java.util.Set.of("TIMEOUT","NETWORK","NEXTCLOUD","CONFLICT","PROJECTION_FAILED").contains(known.code));
                 if (session != null && !cancelled.get()) try { NativeSyncRuntime.finished(session, kind, error); } catch (Exception stale) { /* A replaced account must not receive the old job's state. */ }
             } finally {
+                if(published){
+                    NativeSyncRuntime.finishedRead(parameters.getJobId());
+                    try{NativeSyncRuntime.completeSourceReads(session,ticket,java.util.Set.of(kind));}
+                    catch(Exception stale){ /* A newer request or selection owns the next check. */ }
+                }
+                if(admitted)READERS.release(scope,published);
                 if(attempt!=null && java.util.Set.of("dav","deck","notes").contains(kind)) {
                     android.util.Log.i("NextGlanceSync",kind+" background outcome="+outcome
                             +" requests="+networkRequests+" responseBytes="+responseBytes
@@ -121,10 +162,10 @@ public final class NativeSourceSyncService extends JobService {
                         ? failure.code : "ERROR";
     }
     @Override public boolean onStartJob(JobParameters parameters) {
-        if (NativeSyncRuntime.isForeground() || !NativeSyncRuntime.currentSourceJob(parameters.getExtras())) return false;
+        if (!NativeSyncRuntime.currentSourceJob(parameters.getExtras())) return false;
         ThreadPoolExecutor executor = NativeSyncRuntime.isDirect(this) ? DIRECT_WORK : FILES_WORK;
         Work work = new Work(parameters, executor); Work previous = running.put(parameters.getJobId(), work); if (previous != null) previous.cancel();
-        NativeSyncRuntime.register(parameters.getJobId(), work.cancellation);
+        NativeSyncRuntime.register(parameters.getJobId(), work.cancellation,work::interruptReader);
         try { work.future = executor.submit(work); if (work.cancelled.get()) work.future.cancel(true); return true; }
         catch (java.util.concurrent.RejectedExecutionException busy) { running.remove(parameters.getJobId(), work); NativeSyncRuntime.unregister(parameters.getJobId(), work.cancellation); return false; }
     }

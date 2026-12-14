@@ -12,6 +12,22 @@ final class NativeSyncPolicy {
     static final long CACHE_BYTES = 256L * 1024 * 1024;
     static final int DAV_BYTES = 2 * 1024 * 1024, RESPONSE_BYTES = 24 * 1024 * 1024;
     static final long REQUEST_MILLIS = 45_000, JOB_MILLIS = 90_000;
+    /** One scheduler-backoff retry per reader per interruption. A long
+     * foreground session or burst of uploads cannot spin the periodic job. */
+    static final class ReadRetries {
+        private final java.util.Set<Integer> foreground = new java.util.HashSet<>();
+        private final java.util.Set<Integer> upload = new java.util.HashSet<>();
+        synchronized boolean allow(int job,boolean visible) {
+            if(visible)return foreground.add(job);
+            if(upload.add(job))return true;
+            // A second interruption consumes this retry. A later regular
+            // dispatch is once again eligible, even if this process survives.
+            upload.remove(job);
+            return false;
+        }
+        synchronized void returnedToBackground(){foreground.clear();}
+        synchronized void finished(int job){upload.remove(job);}
+    }
     static long publicationDeadline(String kind,long started,long downloaded) {
         return "dav".equals(kind)
                 ? Math.min(started + 2 * JOB_MILLIS, downloaded + JOB_MILLIS)

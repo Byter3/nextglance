@@ -76,6 +76,7 @@ test('CalDAV color and tags use one exact acknowledged write and preserve unrela
     const collection={id:'list',source,color:'#ff0000'};
     let record=client.calendarRecords(native,`${server}/item.ics`,'"v1"',collection,new Date(0),new Date('2100-01-01'))[0];
     const saved=await client.updateRecordAppearance({color:'#55aa77',tags:['Client, partner','Design; art','Közös']},record,collection);
+    assert.equal(saved.writeEtag,saved.etag);
     record=await client.savedRecord(record,collection,saved);
     assert.equal(record.color,'#55aa77');assert.deepEqual(record.tags,['Client, partner','Design; art','Közös']);assert.equal(record.body,'Keep text');assert.match(record.remote.raw,/X-KEEP:preserved/);assert.equal(calls.length,1);
     const component=new ICAL.Component(ICAL.parse(saved.raw)).getFirstSubcomponent(kind.toLowerCase());
@@ -98,6 +99,7 @@ test('CalDAV appearance reads the exact member once when the write validator is 
     const record=client.calendarRecords(original,href,'"v1"',collection,new Date(0),new Date('2100-01-01'))[0];
     const saved=await client.updateRecordAppearance({tags:['Review']},record,collection);
     assert.equal(saved.etag,'"checked"');
+    assert.equal(saved.writeEtag,undefined);
     assert.deepEqual((await client.savedRecord(record,collection,saved)).tags,['Review']);
     assert.equal(calls.length,2);
   }

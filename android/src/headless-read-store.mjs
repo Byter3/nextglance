@@ -6,7 +6,7 @@ import {createSlotCache} from './cache.mjs'
 import {cacheByteLength} from './cache-byte-length.mjs'
 import {createMetadataStore} from './metadata.mjs'
 import {createSourceEdits} from './source-edits.mjs'
-import {checkedAccount, sourceCacheValidator, compactSourceCache, sameSourceArchive, validRecord} from './foundation.mjs'
+import {checkedAccount, sourceCacheValidator, compactSourceCache, sameSourceArchive, validRecord, diskEqual} from './foundation.mjs'
 import {launchCheckpoint,checkedLaunchCheckpoint} from './launch-cache.mjs'
 import {cacheKey, metadataKey, launchKey, sourceEditsKey, syncSettingsKey} from './account-cache-keys.mjs'
 import {calendarPreferences} from './calendar-history.mjs'
@@ -14,6 +14,18 @@ import {widgetPublication} from './widgets.mjs'
 import {projectPendingView} from './pending-view.mjs'
 import {headlessArchiveParts} from './headless-archive-parts.mjs'
 import {createIndexedHeaderFields} from './indexed-source-header.mjs'
+
+// A Deck-only write rotates the same archive slots as Calendar and Tasks.
+// Retain the other reader's proof only for byte-equivalent family content,
+// never for a fallback, stale edit watermark or changed access/coverage.
+export function preservesSibling(input,before,after) {
+  if(input.checkSibling!==true || !input.sourceFallbackAvailable || input.denial || input.readDenials?.length ||
+      !['dav','deck'].includes(input.kind) || (before.acknowledgedSequence||0)!==(after.acknowledgedSequence||0)) return false
+  const dav=input.kind==='deck'
+  if(dav && (before.calendarHistoryDays!==after.calendarHistoryDays || !diskEqual(before.davCheckpoint,after.davCheckpoint)))return false
+  const affected=row=>dav?row.source==='calendar'||row.source==='tasks':row.source==='deck'
+  return ['statuses','collections','records'].every(field=>diskEqual(before[field].filter(affected),after[field].filter(affected)))
+}
 
 /** Pure background transaction: existing foreground rules, no network or filesystem authority. */
 export async function prepareHeadlessReadStore(input, {project = projectHeadlessSources, offerRecovery} = {}) {
@@ -76,10 +88,10 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
   ])
   if(archive===rejectedSource)return {complete:false,code:'SOURCE_SLOT_REJECTED',writes:[]}
   if(planner===rejectedMetadata)return {complete:false,code:'METADATA_SLOT_REJECTED',writes:[]}
-  const calendarHistoryDays=calendarPreferences(preferences).calendarHistoryDays
+  const {calendarHistoryDays,priorityUrgencyHours}=calendarPreferences(preferences)
   const widgets=(saved,workspace=planner)=>{
     if(!Array.isArray(input.widgetConfigs)||!Number.isSafeInteger(input.configRevision)||input.configRevision<0)return {}
-    const state={...workspace,...saved,connection:{serverUrl:account.serverUrl,username:account.username,connected:false},nativeWriteSources:[]}
+    const state={...workspace,...saved,priorityUrgencyHours,connection:{serverUrl:account.serverUrl,username:account.username,connected:false},nativeWriteSources:[]}
     if(Array.isArray(input.pendingRows))state.records=projectPendingView(state,input.pendingRows,key)
     const publication=widgetPublication(state,input.widgetConfigs,{accountKey:key,now:input.now,timeZone:input.timeZone||'UTC',locale:input.locale||'en',metadataRevision:workspace.revision,acknowledgedEditWatermark:saved.acknowledgedSequence||0})
     return {widgetCatalog:publication.catalog,widgetSnapshots:publication.snapshots,configRevision:input.configRevision}
@@ -90,7 +102,7 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
       records.some(record=>!validRecord(record)||record.identity||record.remote && !(record.source==='notes' && Object.keys(record.remote).length===1 && typeof record.remote.category==='string')) ||
       new Set(records.map(record=>record.id)).size!==records.length)throw new Error('Invalid saved widget index.')
     const header=await createIndexedHeaderFields().decode(storedHeader,async(_op,{digest,part})=>({text:fields?.[digest]?.[part]}),()=>true)
-    const {taskDestinations,rowDigest,sourceRevision,workDateIndex,calendarHistoryDays:history,acknowledgedSequence,...checkpoint}=header
+    const {taskDestinations,calendarDestinations,rowDigest,sourceRevision,workDateIndex,calendarHistoryDays:history,acknowledgedSequence,...checkpoint}=header
     const {state}=checkedLaunchCheckpoint(checkpoint,key)
     if(acknowledgedSequence!==undefined && (!Number.isSafeInteger(acknowledgedSequence)||acknowledgedSequence<0))
       throw new Error('Invalid saved widget edit watermark.')
@@ -180,6 +192,9 @@ export async function prepareHeadlessReadStore(input, {project = projectHeadless
       }}:{})
       await cache.save(launchKey(account),launchCheckpoint({...reconciled,...saved},key,{readOnly:true}))
     }
-    return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...optionalWidgets(saved,reconciled)}
+    const presentation=optionalWidgets(saved,reconciled)
+    const carry = writes.size && (!input.widgetConfigs?.length || presentation.widgetCatalog) &&
+      reconciled.revision===planner.revision && preservesSibling(input,archive,saved)
+    return {complete:true,accountKey:key,acknowledgedSequence:saved.acknowledgedSequence,count:saved.records.length,writes:[...writes].map(([path,text])=>({path,text})),...(archiveParts?{archiveParts}:{}),...(carry?{preservedSibling:true}:{}),...presentation}
   }
 }

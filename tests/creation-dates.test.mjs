@@ -1,6 +1,47 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import {creationDateInputs,creationDatePayload,creationRangeFromInputs,convertCreationDateMode,shiftCreationDay} from '@nextspace/core/creation-dates.mjs'
+import {creationDateInputs,creationDatePayload,creationRangeFromInputs,convertCreationDateMode,shiftCreationDay,pickCreationDate,pickerMonth} from '@nextspace/core/creation-dates.mjs'
+
+test('calendar picker starts on the local week and crosses month ends including leap years',()=>{
+  const {month,days}=pickerMonth('2028-01-31',1,1)
+  assert.equal(month,'2028-02-01')
+  assert.equal(days[0],'2028-01-31')
+  assert.equal(days.at(-1),'2028-03-05')
+  assert.ok(days.includes('2028-02-29'))
+  assert.equal(pickerMonth('2028-01-31',-1,0).days[0],'2027-11-28')
+})
+
+test('quick deadlines preserve date-only tasks, independent work bounds and inclusive deadlines',()=>{
+  const now=new Date(2026,11,31,23,55)
+  const draft={start:'',end:'',allDay:true}
+  const tomorrow=pickCreationDate('task',draft,'end',{daysFromToday:1},now)
+  assert.deepEqual(creationDatePayload('task',tomorrow),{due:'2027-01-01'})
+  const started=pickCreationDate('task',tomorrow,'start',{daysFromToday:0},now)
+  assert.deepEqual(creationDatePayload('task',started),{start:'2026-12-31',due:'2027-01-01'})
+  const invalid=pickCreationDate('card',started,'start',{daysFromToday:7},now)
+  assert.throws(()=>creationDatePayload('card',invalid),/deadline cannot be before/)
+  assert.equal(draft.start,'')
+  assert.equal(draft.end,'')
+})
+
+test('date and time shortcuts preserve a timed event duration, allow explicit end edits and validate ranges',()=>{
+  const now=new Date(2026,10,30,18)
+  const timed={start:'2026-11-01T22:45',end:'2026-11-02T00:15',allDay:false}
+  const moved=pickCreationDate('event',timed,'start',{daysFromToday:1},now)
+  assert.deepEqual(moved,{start:'2026-12-01T22:45',end:'2026-12-02T00:15',allDay:false})
+  const changed=pickCreationDate('event',moved,'start',{time:'23:45'},now)
+  assert.equal(changed.end,'2026-12-02T01:15')
+  assert.equal(pickCreationDate('event',changed,'end',{duration:30},now).end,'2026-12-02T00:15')
+  assert.throws(()=>pickCreationDate('event',changed,'end',{time:'27:30'},now),/valid local time/)
+  const backwards=pickCreationDate('event',timed,'end',{day:'2026-10-25'},now)
+  assert.throws(()=>creationDatePayload('event',backwards),/end after the start/)
+})
+
+test('all-day shortcuts preserve the exclusive day count across seasonal clock changes',()=>{
+  const now=new Date(2026,2,28,21)
+  const moved=pickCreationDate('event',{start:'2026-01-03',end:'2026-01-06',allDay:true},'start',{daysFromToday:0},now)
+  assert.deepEqual(moved,{start:'2026-03-28',end:'2026-03-31',allDay:true})
+})
 
 test('same selected day creates an inclusive work deadline and an exclusive event end',()=>{
   const range={start:'2026-11-02',end:'2026-11-03',allDay:true}

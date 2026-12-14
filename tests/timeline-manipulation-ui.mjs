@@ -58,7 +58,7 @@ try{
   await page.locator('.overview-split').waitFor();await chooseDate('2026-11-02')
   assert.equal(await page.getByRole('complementary',{name:'Item details'}).count(),0)
   assert.equal(await label('undated-card').count(),1,'The undated native neighbor of scheduled work is expanded without selection')
-  assert.match(await row('undated-card').locator('.dependency-context').innerText(),/Unscheduled.*Depends on A range card/)
+  assert.match(await row('undated-card').locator('.dependency-context').innerText(),/Unscheduled.*Waiting for A range card/)
   assert.equal(await row('undated-card').locator('.timeline-bar,.timeline-deadline').count(),0)
   assert.equal(await timeline().locator('.dependency-path[data-native="true"]').count(),2,'Dated and undated native dependencies both have persistent visible arrows')
   assert.equal(await timeline().locator('.dependency-path').count(),2,'A legacy planner copy of a native dependency does not draw a second arrow')

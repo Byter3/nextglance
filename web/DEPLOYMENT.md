@@ -1,10 +1,10 @@
 # Install NextGlance inside Nextcloud
 
-This guide is for a Nextcloud administrator installing the **0.6.64** app. Once enabled, **NextGlance** appears in app navigation and opens with the user's existing session. Windows and Android connect independently. Deployment and live acceptance on Server 34.x and 35.x are still pending for this release. [Web client guide](README.md) · [Verification ledger](../specs/FEATURE_PARITY.md)
+This guide is for a Nextcloud administrator installing the **0.7.1** app. Once enabled, **NextGlance** appears in app navigation and opens with the user's existing session. Windows and Android connect independently. Deployment and live acceptance on Server 34.x and 35.x are still pending for this release. [Web client guide](README.md) · [Verification ledger](../specs/FEATURE_PARITY.md)
 
 ## Before installing
 
-- **Package.** Use the installable `NextGlance-0.6.64-Nextcloud.tar.gz` and its companion `.sha256` from `web/release/`. Compare its hash with the release record. The install archive has a single `nextglance/` directory containing PHP, compiled JS/CSS, licensing and matching source. The GitHub repository's automatic source download requires a build before installation. [Release record and checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
+- **Package.** Use the installable `NextGlance-0.7.1-Nextcloud.tar.gz` and its companion `.sha256` from `web/release/`. Compare its hash with the release record. The install archive has a single `nextglance/` directory containing PHP, compiled JS/CSS, licensing and matching source. The GitHub repository's automatic source download requires a build before installation. [Release record and checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
 - **PHP.** Use a PHP version accepted by the server and app. Server 34 accepts PHP 8.2–8.5 and Server 35 accepts 8.3–8.5. Run `occ` as the web service user with the PHP version used by the web server. [App manifest](appinfo/info.xml) · [Server 34 PHP check](https://github.com/nextcloud/server/blob/stable34/lib/versioncheck.php) · [Server 35 PHP check](https://github.com/nextcloud/server/blob/stable35/lib/versioncheck.php) · [Running occ](https://docs.nextcloud.com/server/stable/admin_manual/occ_command.html)
 - **Custom apps and permissions.** Identify the site's configured custom-app directory and its normal ownership/permissions. For containers, use the persistent custom-app volume and run `occ` inside the Nextcloud container. Deck, Notes and Collectives must be enabled for users who need those integrations. Native source and Files permissions still apply. [Nextcloud app directory configuration](https://docs.nextcloud.com/server/stable/admin_manual/configuration_server/config_sample_php_parameters.html#apps-paths)
 
@@ -13,14 +13,14 @@ This guide is for a Nextcloud administrator installing the **0.6.64** app. Once 
 The commands below assume a conventional Linux installation at `/var/www/nextcloud`, an existing configured `custom_apps/` directory and the web user `www-data`. Adapt these to your installation. Run the first block in the directory containing the archive and checksum.
 
 ```bash
-sha256sum -c NextGlance-0.6.64-Nextcloud.tar.gz.sha256
-tar -tzf NextGlance-0.6.64-Nextcloud.tar.gz
+sha256sum -c NextGlance-0.7.1-Nextcloud.tar.gz.sha256
+tar -tzf NextGlance-0.7.1-Nextcloud.tar.gz
 ```
 
 Continue after the checksum passes, every archive member is under `nextglance/`, and there is no existing `custom_apps/nextglance/` directory. For an existing installation, use the update procedure below.
 
 ```bash
-sudo tar -xzf NextGlance-0.6.64-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
+sudo tar -xzf NextGlance-0.7.1-Nextcloud.tar.gz -C /var/www/nextcloud/custom_apps
 sudo chown -R www-data:www-data /var/www/nextcloud/custom_apps/nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:enable nextglance
 sudo -u www-data php /var/www/nextcloud/occ app:list
@@ -59,7 +59,7 @@ Run these checks independently on Server 34 and 35. Browser fixtures and the pac
 | Blank page or missing styles | In the browser Network panel, inspect the requests for `nextglance.js` and `nextglance.css`. Check the packaged archive was extracted. Keep cookies, request tokens and private server logs local. |
 | Session/sign-in error | Reload Nextcloud and sign in again. Check the proxy's public origin and installation subpath against the URL used in the browser. |
 | A source or operation is unavailable | Check that the account can perform it in the native Nextcloud app and that the operation is supported by this client. [Current boundaries](README.md#current-boundaries) |
-| The source download fails | Check the packaged `source/NextGlance-0.6.64-source.tar.gz` and the server's static-file handling for that specific app path. |
+| The source download fails | Check the packaged `source/NextGlance-0.7.1-source.tar.gz` and the server's static-file handling for that specific app path. |
 
 ## Building the installable archive
 

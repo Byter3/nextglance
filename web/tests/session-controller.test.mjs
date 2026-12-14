@@ -392,6 +392,142 @@ test('Quick Note publishes the confirmed native record before a partial tag fail
   assert.equal(creates,1)
   assert.equal(tagCalls,2)
 })
+test('Notes folders are read on demand and a confirmed empty folder can be selected without a placeholder note',async t=>{
+  const expectedAccount={serverUrl,username:bootstrap.userId}
+  const child={id:'notes-review',source:'notes',title:'Review',readonly:false,remote:{category:'Studio/Review',href:'private-locator'}}
+  const calls=[]
+  const {api}=fixture({clientOverrides:{
+    listNoteFolders:async input=>{calls.push(input);return [child]},
+    createNoteFolder:async input=>{calls.push(input);return child},
+  }})
+  t.after(()=>api.dispose())
+  const opened=await api.refresh()
+  assert.ok(opened.nativeOperations.includes('createNoteFolder'))
+  assert.ok(opened.nativeOperations.includes('listNoteFolders'))
+  assert.deepEqual(calls,[])
+  await assert.rejects(api.createNoteFolder({category:'Studio/Review'}),{code:'CONFLICT'})
+  const created=await api.createNoteFolder({category:'Studio/Review',expectedAccount})
+  assert.equal(created.records.some(item=>item.kind==='note'),false)
+  const folders=await api.listNoteFolders({category:'Studio'})
+  assert.deepEqual(folders,[{...child,remote:{category:'Studio/Review'}}])
+  assert.deepEqual(created.collections.filter(item=>item.source==='notes'),folders)
+  assert.deepEqual(calls,[{category:'Studio/Review'},{category:'Studio'}])
+})
+
+for(const [action,source,kind] of [['deleteNote','notes','note'],['archiveCard','deck','card']]){
+  test(action+' checks the selected account and revision, rejects duplicate requests and survives a stale refresh',async t=>{
+    const expectedAccount={serverUrl,username:bootstrap.userId}
+    const destination={id:source+'-main',source,title:'Studio',readonly:false,remote:{nativeId:'3'}}
+    const item={id:'native-7',kind,source,title:'Studio review',collectionId:destination.id,identity:{source,key:'file-7'},
+      etag:'"reviewed"',remote:{nativeId:'7'},...(kind==='card'?{stackId:'2',updatedAt:'2026-11-23T09:00:00Z'}:{})}
+    const snapshot={collections:[collection,destination],records:[record,item],statuses}
+    let finish,requests=0
+    const {api,native}=fixture({clientOverrides:{
+      readAll:async()=>snapshot,
+      [action]:(input,selected,board)=>{
+        assert.equal(selected.remote.nativeId,'7')
+        assert.equal(board?.id,kind==='card'?destination.id:undefined)
+        requests++
+        return new Promise(resolve=>{finish=resolve})
+      },
+    }})
+    t.after(()=>api.dispose())
+    const loaded=await api.refresh(),selected=loaded.records.find(row=>row.kind===kind)
+    const input={id:selected.id,etag:item.etag,expectedAccount,stackId:item.stackId,updatedAt:item.updatedAt}
+    assert.ok(loaded.nativeOperations.includes(action))
+    await assert.rejects(api[action]({...input,expectedAccount:{...expectedAccount,username:'other-user'}}),{code:'CONFLICT'})
+    await assert.rejects(api[action]({...input,etag:'"old"'}),{code:'CONFLICT'})
+    if(kind==='card')await assert.rejects(api[action]({...input,stackId:'1'}),{code:'CONFLICT'})
+    assert.equal(requests,0)
+    const first=api[action](input)
+    await assert.rejects(api[action](input),{code:'CONFLICT'})
+    while(!finish)await tick()
+    finish({})
+    await assert.rejects(first,/did not confirm/)
+    assert.equal((await api.getState()).records.length,2)
+    let read
+    native.readAll=()=>new Promise(resolve=>{read=resolve})
+    const refresh=api.refresh()
+    while(!read)await tick()
+    finish=undefined
+    const second=api[action](input)
+    while(!finish)await tick()
+    finish(kind==='card'?{archived:true}:{deleted:true})
+    const saved=await second
+    assert.deepEqual(saved.records.map(row=>row.id),[uid])
+    assert.deepEqual(saved.workspace,loaded.workspace)
+    read(snapshot)
+    const refreshed=await refresh
+    assert.deepEqual(refreshed.records.map(row=>row.id),[uid])
+    assert.equal(refreshed.statuses.find(row=>row.source===source).count,0)
+    assert.equal(requests,2)
+  })
+}
+
+test('creation sends native priority inputs and keeps a created card when assigning the label needs review',async t=>{
+  const board={id:'deck-main',source:'deck',title:'Studio',readonly:false}
+  const created=(kind,source,id,collectionId)=>({kind,source,id,collectionId,identity:{source,key:id},title:'Review'})
+  const calls=[]
+  const {api}=fixture({clientOverrides:{
+    readAll:async()=>({collections:[collection,board],records:[],statuses}),
+    createTask:async input=>{calls.push(input);return created('task','tasks','fresh-task',collection.id)},
+    createCard:async input=>{calls.push(input);return {...created('card','deck','fresh-card',board.id),warning:'Label not confirmed'}},
+    createdRecord:async(source,{warning,...saved})=>saved,
+  }})
+  t.after(()=>api.dispose())
+  await api.refresh()
+  await api.createTask({title:'Review',collectionId:collection.id,tags:['High Priority']})
+  const saved=await api.createCard({title:'Review',collectionId:board.id,stackId:'3',highPriority:true})
+  assert.deepEqual(calls.map(input=>input.tags??input.highPriority),[['High Priority'],true])
+  assert.equal(saved.creationWarning,'Label not confirmed')
+  assert.equal(saved.records.filter(row=>row.kind==='card'&&row.id===saved.createdRecordId).length,1)
+})
+
+test('Web occurrence and series removal preserve unrelated records, advance sibling revisions and fence older reads',async t=>{
+  const slots=['2026-11-23T09:00:00Z','2026-11-30T09:00:00Z','2026-12-07T09:00:00Z']
+  const rows=slots.map(slot=>({...historyEvent('Studio review',slot),id:slot,identity:{source:'calendar',key:'studio-review-'+slot},etag:'"initial"',
+    eventScheduling:{role:'none',attendees:[]},
+    eventSeries:{repeat:'weekly',start:slots[0],end:'2026-11-23T10:00:00Z',allDay:false,occurrenceId:slot},
+    remote:{href:historyCalendar.remote.href+'review.ics',uid:'studio-review',recurrenceId:slot},
+  }))
+  const other=historyEvent('Unrelated',slots[1])
+  const result={records:[...rows.slice(0,2),other],collections:[historyCalendar],statuses}
+  const requests=[]
+  const {api,native}=fixture({now:historyNow,clientOverrides:{
+    readAll:async()=>result,
+    deleteEvent:async(input,record)=>{
+      requests.push(input.recurrenceScope)
+      if(input.recurrenceScope==='occurrence')return {deleted:true,occurrence:true,raw:'confirmed-body',etag:'"next"'}
+      assert.equal(record.remote.raw,'confirmed-body')
+      return {deleted:true}
+    },
+  }})
+  t.after(()=>api.dispose())
+  const loaded=await api.refresh()
+  const reviewed={id:loaded.records.find(row=>row.start===slots[0]).id,etag:'"initial"'}
+  await assert.rejects(api.deleteEvent(reviewed),{code:'CONFLICT'})
+  await assert.rejects(api.deleteEvent({...reviewed,recurrenceScope:'occurrence',etag:'"old"'}),{code:'CONFLICT'})
+  let releaseFirst
+  native.readAll=()=>new Promise(resolve=>{releaseFirst=resolve})
+  const firstRead=api.refresh()
+  while(!releaseFirst)await tick()
+  const single=await api.deleteEvent({...reviewed,recurrenceScope:'occurrence'})
+  const sibling=single.records.find(row=>row.eventSeries)
+  assert.equal(sibling.etag,'"next"')
+  assert.equal(single.records.length,2)
+  releaseFirst({...result,records:[{...rows[0],id:'provisional-id'},rows[1],other]})
+  assert.deepEqual((await firstRead).records.filter(row=>row.eventSeries).map(row=>row.etag),['"next"'])
+  let release
+  native.readAll=()=>new Promise(resolve=>{release=resolve})
+  const old=api.refresh()
+  while(!release)await tick()
+  const removed=await api.deleteEvent({id:sibling.id,etag:sibling.etag,recurrenceScope:'series'})
+  assert.deepEqual(removed.records.map(row=>row.title),[other.title])
+  release({...result,records:[...rows.slice(1).map(row=>({...row,etag:'"next"'})),other]})
+  assert.deepEqual((await old).records.map(row=>row.title),[other.title])
+  assert.deepEqual(requests,['occurrence','series'])
+})
+
 test('a Web occurrence edit shows the exception only on its selected row and advances sibling revisions',async t=>{
   const firstSlot='2026-11-23T09:00:00Z', secondSlot='2026-11-30T09:00:00Z'
   const series={repeat:'weekly',start:firstSlot,end:'2026-11-23T10:00:00Z',allDay:false}

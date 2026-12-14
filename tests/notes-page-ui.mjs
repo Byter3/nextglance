@@ -5,7 +5,7 @@ import {plannerFixture} from './fixtures.mjs'
 const state=plannerFixture(new Date(2026,10,2,9))
 const note=state.records.find(record=>record.kind==='note')
 delete note.body
-Object.assign(note,{favorite:true,remote:{category:'Reviews'},fileTags:[{id:'4',title:'Review',assignable:true}]})
+Object.assign(note,{favorite:true,localEdit:true,remote:{category:'Reviews'},fileTags:[{id:'4',title:'Review',assignable:true}]})
 note.noteExcerpt='Work on <mark data-color="green">**delivery**</mark>'
 state.workspace.relations.push({id:'note-review',type:'reference',fromId:'task-today',toId:note.id})
 const browser=await chromium.launch({channel:'msedge',headless:true})
@@ -16,8 +16,11 @@ try {
   page.on('pageerror',err=>errors.push(err.message))
   await page.addInitScript(saved=>{
     const read=async()=>structuredClone(saved)
-    window.noteCreates=[];window.tagRetries=[]
+    window.noteCreates=[];window.tagRetries=[];window.folderCreates=[];window.removals=[]
     window.workspaceApi={getState:read,syncWorkspace:read,refresh:read,subscribe(){return()=>{}},
+      async listNoteFolders({category}){return category==='Reviews'?[{id:'empty',source:'notes',title:'Reviews/Empty'}]:[]},
+      async createNoteFolder(input){window.folderCreates.push(input);return read()},
+      async deleteNote(input){window.removals.push(input);saved.records=saved.records.filter(row=>row.id!==input.id);return read()},
       async readNote({id}){return {id,title:'Client brief',content:'Fictional details loaded on open.',category:'Reviews',etag:'note-v1',readonly:false}},
       async listNoteTags(){return [{id:'4',title:'Review',assignable:true}]},
       async readNoteTags(){return {tags:[],availableTags:[]}},
@@ -29,6 +32,17 @@ try {
   await page.goto(process.env.NEXTGLANCE_UI_URL||'http://127.0.0.1:5173/')
   await page.getByRole('tab',{name:'Notes',exact:true}).click()
   const notes=page.getByRole('region',{name:'Notes',exact:true})
+  await notes.getByRole('button',{name:'Reviews',exact:true}).click()
+  await notes.getByRole('button',{name:'Reviews/Empty'}).waitFor()
+  await notes.getByRole('button',{name:'New folder'}).click()
+  const name=notes.getByRole('textbox',{name:'Folder name'})
+  await name.fill('../bad')
+  const createFolder=notes.getByRole('button',{name:'Create folder'})
+  assert.equal(await createFolder.isDisabled(),true)
+  await name.fill('Design')
+  await createFolder.click()
+  await notes.getByRole('button',{name:'Reviews/Design'}).waitFor()
+  assert.equal(await page.evaluate(()=>window.folderCreates[0].category),'Reviews/Design')
   await notes.getByRole('button',{name:'Reviews',exact:true}).click()
   await notes.getByLabel('Tag',{exact:true}).selectOption('4')
   await notes.getByRole('button',{name:'Favorites'}).click()
@@ -68,6 +82,16 @@ try {
   assert.equal(await page.evaluate(()=>window.noteCreates.length),1)
   await page.reload()
   await page.getByRole('region',{name:'Notes',exact:true}).waitFor()
+  await tile.click()
+  const remove=page.getByRole('button',{name:'Delete note',exact:true})
+  await remove.click()
+  const dialog=page.getByRole('dialog',{name:'Delete note'})
+  await dialog.getByRole('button',{name:'Cancel'}).click()
+  assert.equal(await page.evaluate(()=>window.removals.length),0)
+  await remove.click()
+  await dialog.getByRole('button',{name:'Delete note'}).click()
+  await tile.waitFor({state:'detached'})
+  assert.deepEqual(await page.evaluate(()=>window.removals),[{id:note.id,etag:'note-v1',expectedAccount:{username:state.connection.username,serverUrl:state.connection.serverUrl}}])
   assert.deepEqual(errors,[])
   console.log('Notes page, folder and tag filters, native favorite, detail load, and tagged quick capture passed.')
 } finally {await browser.close()}

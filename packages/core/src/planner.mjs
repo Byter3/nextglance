@@ -169,7 +169,7 @@ export function dayItems(records, date, plans = []) {
 /** A Deck card's selected dependencies are its prerequisites: dependent -> prerequisite. */
 export function allRelations(workspace, records) {
   const edges = []; const seen = new Set()
-  const recordsById = new Map(list(records).map(record => [record.id, record]))
+  let recordsById
   const addNative = (fromId, toId, label) => {
     const key = `depends_on\0${fromId}\0${toId}`
     if (fromId === toId || seen.has(key)) return
@@ -180,6 +180,7 @@ export function allRelations(workspace, records) {
     // Both legacy names held the unchanged raw dependentCards list. Never infer
     // direction from those old field names; a fresh canonical [] also wins.
     const dependencies = Array.isArray(record.nativeDependencies) ? record.nativeDependencies : record.nativeDependents ?? record.nativeRelatedIds
+    if (!Array.isArray(dependencies) || !dependencies.length) continue
     for (const otherId of unique(dependencies)) addNative(record.id, otherId, record.source === 'deck' ? 'Deck dependency' : 'Native prerequisite')
   }
   const notesByFile = new Map(list(records).filter(record => record.kind === 'note' && record.fileId).map(record => [String(record.fileId), record]))
@@ -194,10 +195,12 @@ export function allRelations(workspace, records) {
     }
   }
   for (const edge of list(workspace?.relations)) {
-    const from = recordsById.get(edge.fromId), to = recordsById.get(edge.toId)
-    // Deck owns card-to-note references. Pending imports are never presented
-    // as if they were already native attachments.
-    if (['reference','related'].includes(edge.type) && ((from?.kind === 'card' && to?.kind === 'note') || (from?.kind === 'note' && to?.kind === 'card'))) continue
+    // Only references need endpoint kinds. Native Deck attachments win.
+    if (edge.type==='reference'||edge.type==='related') {
+      recordsById ??= new Map(list(records).map(record => [record.id,record]))
+      const from = recordsById.get(edge.fromId), to = recordsById.get(edge.toId)
+      if ((from?.kind==='card'&&to?.kind==='note')||(from?.kind==='note'&&to?.kind==='card')) continue
+    }
     const key = `${edge.type}\0${edge.fromId}\0${edge.toId}`
     if (seen.has(key)) continue
     seen.add(key); edges.push(edge)
@@ -410,10 +413,11 @@ export function selectPlanner(state, overrides = {}, index) {
     else if (day === today) dueToday.push(record)
     else if (day < weekEndDay) upcoming.push(record)
   }
-  const byId = new Map(records.map(record => [record.id, record]))
+  let byId
   const blocked = new Set()
   const ownActionIds = new Set(openActions.map(record => record.id))
   for (const edge of relations) if (edge.type === 'depends_on' && ownActionIds.has(edge.fromId)) {
+    byId ??= new Map(records.map(record => [record.id,record]))
     const prerequisite = byId.get(edge.toId)
     if (prerequisite && action(prerequisite) && !prerequisite.completed) blocked.add(edge.fromId)
   }

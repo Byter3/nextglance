@@ -17,7 +17,7 @@ const xml=rows=>new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:pa
 const json=(body,status=200,headers={})=>new Response(JSON.stringify(body),{status,headers:{'Content-Type':'application/json',...headers}})
 const ocs=data=>json({ocs:{meta:{status:'ok',statuscode:100},data}})
 
-function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,cardDiscussion,withNoteTags=false}={}){
+function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,cardDiscussion,withNoteTags=false,dependencyPeers=[]}={}){
   const requests=[],unexpected=[],files=new Map();let version=1
   const workspace=createPlannerWorkspace();workspace.name='Example planning'
   const documents=splitWorkspace(workspace)
@@ -27,9 +27,12 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
   for(const [name,document] of documents)put(`${folder}${generation}/${name}`,document)
   let note={id:12,title:'Project brief',content:'Initial notes',category:'Projects',etag:'note-1',modified:1794640800,favorite:false,readonly:false}
   let card={id:7,stackId:3,title:'Review proposal',description:'Initial brief',type:'plain',owner:user,order:2,done:null,startdate:null,duedate:null,color:null,lastModified:10,labels:[],assignedUsers:[],dependentCards:[],permissions:{PERMISSION_EDIT:true}}
+  const peers=dependencyPeers.map(([id,title])=>({...card,id,title}))
   let attachments=withAttachment?[{id:6,type:'file',cardId:7,data:'Fictional brief',extendedData:{fileid:40}}]:[]
-  const board={id:2,title:'Projects',color:'0082c9',permissions:{PERMISSION_EDIT:!readonlyBoard},archived:false,deletedAt:0}
+  const board={id:2,title:'Projects',color:'0082c9',labels:[],permissions:{PERMISSION_EDIT:!readonlyBoard},archived:false,deletedAt:0}
   const assignedNoteTags=new Set(['9'])
+  const notebook=`${base}/remote.php/dav/files/${user}/Studio/Notebooks/Projects`
+  let createdFolder=false
   let token='request-token-1'
   const fetch=async(url,options={})=>{
     const parsed=new URL(url),path=parsed.pathname,method=options.method||'GET',headers=new Headers(options.headers)
@@ -65,7 +68,34 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
       if(headers.get('If-None-Match')===etag)return new Response(null,{status:304,headers:{ETag:etag}})
       return json(board,200,{ETag:etag})
     }
-    if(withDeck&&path===`${deckBase}/2/stacks`)return json([{id:3,title:'Ready'},{id:4,title:'Doing'}].map(stack=>({...stack,cards:stack.id===card.stackId?[card]:[]})))
+    if(withDeck&&path===`${deckBase}/2/stacks`)return json([{id:3,title:'Ready'},{id:4,title:'Doing'}].map(stack=>({...stack,cards:stack.id===card.stackId?[card,...peers]:[]})))
+    if(withDeck&&method==='PUT'&&path===deckBase+'/2/stacks/3/cards/7/archive'){
+      assert.equal(headers.get('If-Match'),`"card-${card.lastModified}"`)
+      card={...card,archived:true,lastModified:card.lastModified+1}
+      return json(card)
+    }
+    if(withDeck&&path.startsWith(`${deckBase}/2/stacks/3/cards/7/dependentCards/`)){
+      const target=Number(path.split('/').at(-1))
+      assert.ok(peers.some(peer=>peer.id===target))
+      assert.ok(['POST','DELETE'].includes(method))
+      assert.equal(headers.get('If-Match'),`"card-${card.lastModified}"`)
+      const dependentCards=method==='POST'?[...card.dependentCards,target]:card.dependentCards.filter(id=>id!==target)
+      card={...card,dependentCards,lastModified:card.lastModified+1}
+      return json(card)
+    }
+    if(withDeck&&path===`${deckBase}/2/labels`&&method==='POST'){
+      const {title,color}=JSON.parse(options.body),label={id:23,boardId:2,title,color}
+      board.labels.push(label)
+      return json(label)
+    }
+    if(withDeck&&method==='PUT'&&path.startsWith(`${deckBase}/2/stacks/3/cards/7/`)&&['assignLabel','removeLabel'].includes(path.split('/').at(-1))){
+      assert.equal(headers.get('If-Match'),`"card-${card.lastModified}"`)
+      const {labelId}=JSON.parse(options.body)
+      const label=board.labels.find(item=>item.id===labelId)
+      assert.ok(label)
+      card={...card,lastModified:card.lastModified+1,labels:path.endsWith('/assignLabel')?[...card.labels,label]:card.labels.filter(item=>item.id!==labelId)}
+      return json(card)
+    }
     const combinedCard=`${base}/index.php/apps/deck/api/v1.1/boards/2/stacks/3/cards/7`
     if(withAttachment&&path===combinedCard&&method==='GET')return json({...card,attachmentCount:attachments.length,attachments},200,{ETag:`"card-${card.lastModified}"`})
     if(withAttachment&&path===`${combinedCard}/attachments/file/6`&&method==='DELETE'){
@@ -90,7 +120,17 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
       card={...card,...input,lastModified:card.lastModified+1};return json(card)
     }
     if(path===`${base}/ocs/v2.php/apps/collectives/api/v1.0/collectives`)return ocs([])
-    if(path===`${base}/index.php/apps/notes/api/v1/notes`&&method==='GET')return json([note],200,{'X-Notes-API-Versions':'1.2'})
+    if(path===`${base}/index.php/apps/notes/api/v1/notes`&&method==='GET')return json(note?[note]:[],200,{'X-Notes-API-Versions':'1.2'})
+    if(path===base+'/index.php/apps/notes/api/v1/settings')return json({notesPath:'Studio/Notebooks'})
+    if(path===notebook+'/Empty'&&method==='MKCOL'){
+      assert.equal(headers.get('If-None-Match'),'*')
+      createdFolder=true
+      return new Response(null,{status:201})
+    }
+    if([notebook,notebook+'/Empty'].includes(path)&&method==='PROPFIND'){
+      assert.equal(headers.get('Depth'),path===notebook?'1':'0')
+      return xml(createdFolder?row(notebook+'/Empty','<d:resourcetype><d:collection/></d:resourcetype><d:fileid>43</d:fileid>'):'')
+    }
     if(withNoteTags&&path.startsWith(`${base}/remote.php/dav/systemtags`)){
       const members=`${base}/remote.php/dav/systemtags-relations/files/12`,catalog=`${base}/remote.php/dav/systemtags/`
       const tag=id=>row(catalog+id,`<oc:id xmlns:oc="http://owncloud.org/ns">${id}</oc:id><oc:display-name xmlns:oc="http://owncloud.org/ns">${id==='9'?'Review':'Delivery'}</oc:display-name><oc:can-assign xmlns:oc="http://owncloud.org/ns">true</oc:can-assign>`)
@@ -104,7 +144,12 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
       }
     }
     if(path===notePath){
-      if(method==='GET')return json(note)
+      if(method==='GET')return note?json(note):new Response(null,{status:404})
+      if(method==='DELETE'){
+        assert.equal(headers.get('If-Match'),`"${note.etag}"`)
+        note=undefined
+        return new Response(null,{status:204})
+      }
       if(method==='PUT'){
         if(headers.get('If-Match')!==`"${note.etag}"`)return json(note,412)
         note={...note,...JSON.parse(options.body),etag:`note-${version++}`};return json(note)
@@ -118,7 +163,8 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
         if(file)return xml(row(path,`<d:getetag>${xmlEscape(file.etag)}</d:getetag><d:resourcetype/>`))
         const prefix=path.replace(/\/$/,'')+'/'
         const children=[...files].filter(([name])=>name.startsWith(prefix)&&!name.slice(prefix.length).includes('/'))
-        return xml(row(path,'<d:resourcetype><d:collection/></d:resourcetype>')+children.map(([name,value])=>row(name,`<d:getetag>${xmlEscape(value.etag)}</d:getetag><d:resourcetype/>`)).join(''))
+        const branches=new Set([...files.keys()].filter(name=>name.startsWith(prefix)).map(name=>name.slice(prefix.length)).filter(name=>name.includes('/')).map(name=>prefix+name.split('/')[0]+'/'))
+        return xml([path,...branches].map(name=>row(name,'<d:resourcetype><d:collection/></d:resourcetype>')).join('')+children.map(([name,value])=>row(name,`<d:getetag>${xmlEscape(value.etag)}</d:getetag><d:resourcetype/>`)).join(''))
       }
       if(method==='GET'){
         const file=files.get(path);if(!file)return new Response(null,{status:404})
@@ -135,6 +181,184 @@ function httpFixture({withDeck=false,withAttachment=false,readonlyBoard=false,ca
   }
   return {fetch,requests,unexpected,files,requestToken:()=>token,rotateToken(){token='request-token-2'},get note(){return note},changeNote(content){note={...note,content,etag:`note-${version++}`}},get card(){return card},changeCard(fields){card={...card,...fields,lastModified:card.lastModified+1}}}
 }
+
+test('session requests use the configured Notes DAV folder, conditional removal and the Deck archive action',async t=>{
+  const fixture=httpFixture({withDeck:true})
+  const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  const initial=await api.refresh()
+  const note=initial.records.find(row=>row.kind==='note'),card=initial.records.find(row=>row.kind==='card')
+  const expectedAccount={serverUrl,username:user}
+  const created=await api.createNoteFolder({category:'Projects/Empty',expectedAccount})
+  assert.ok(created.collections.some(row=>row.remote?.category==='Projects/Empty'))
+  assert.equal(created.records.length,initial.records.length)
+  const folders=await api.listNoteFolders({category:'Projects'})
+  assert.deepEqual(folders.map(row=>row.remote),[{category:'Projects/Empty'}])
+  const deleted=await api.deleteNote({id:note.id,etag:note.etag,expectedAccount})
+  assert.equal(deleted.records.some(row=>row.id===note.id),false)
+  assert.equal(fixture.note,undefined)
+  const archived=await api.archiveCard({id:card.id,etag:card.etag,stackId:card.stackId,updatedAt:card.updatedAt,expectedAccount})
+  assert.equal(archived.records.some(row=>row.id===card.id),false)
+  assert.equal(fixture.card.archived,true)
+  assert.deepEqual(fixture.unexpected,[])
+})
+
+test('Deck dependency edits survive an earlier stack read without restoring unverified stack choices',async t=>{
+  const fixture=httpFixture({withDeck:true,dependencyPeers:[[8,'Approve artwork'],[9,'Select photos'],[10,'Obtain quote']]})
+  fixture.changeCard({dependentCards:[10]})
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  let hold=false
+  const fetch=async(url,options)=>{
+    const response=await fixture.fetch(url,options)
+    if(hold&&new URL(url).pathname.endsWith('/boards/2/stacks')){
+      started.resolve()
+      await release.promise
+    }
+    return response
+  }
+  const api=createWebController({origin,sessionUrl,fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const initial=await api.refresh()
+  const [owner,approval,photos,quote]=['Review proposal','Approve artwork','Select photos','Obtain quote'].map(title=>initial.records.find(item=>item.title===title))
+  const cardIn=state=>state.records.find(item=>item.id===owner.id)
+  const boardIn=state=>state.collections.find(item=>item.id===owner.collectionId)
+  assert.equal(cardIn(initial).status,'Ready')
+  assert.ok(boardIn(initial).stacks.length)
+  hold=true
+  const stale=api.refresh()
+  await started.promise
+  try{
+    assert.equal(boardIn(await api.getState()).stacks,undefined)
+    fixture.changeCard({title:'Review final proposal'})
+    const change=(peer,remove=false)=>api.setDeckDependency({fromId:owner.id,toId:peer.id,remove})
+    const results=await Promise.all([change(approval),change(photos),change(approval,true),change(photos)])
+    assert.deepEqual(results.map(state=>cardIn(state).nativeDependencies),[
+      [quote.id,approval.id],[quote.id,approval.id,photos.id],[quote.id,photos.id],[quote.id,photos.id],
+    ])
+    assert.ok(results.every(state=>!boardIn(state).stacks&&cardIn(state).status==='Ready'))
+    const checked=await api.refreshRecordForEdit({id:owner.id})
+    assert.deepEqual(cardIn(checked).nativeDependencies,[quote.id,photos.id])
+    assert.equal(boardIn(checked).stacks,undefined)
+    assert.deepEqual(fixture.requests.filter(r=>r.path.includes('/dependentCards/')).map(r=>[r.method,r.path.split('/').at(-1)]),[
+      ['POST','8'],['POST','9'],['DELETE','8'],
+    ])
+  }finally{release.resolve();await stale}
+  const current=await api.getState()
+  assert.ok(boardIn(current).stacks.length)
+  assert.equal(cardIn(current).title,'Review final proposal')
+  assert.deepEqual(cardIn(current).nativeDependencies,[quote.id,photos.id])
+  assert.deepEqual(fixture.card.dependentCards,[10,9])
+  assert.deepEqual(fixture.unexpected,[])
+})
+
+test('targeted Deck review keeps a freshly returned dependency attached to the loaded prerequisite',async t=>{
+  const fixture=httpFixture({withDeck:true,dependencyPeers:[[8,'Approve artwork']]})
+  const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const initial=await api.refresh()
+  const owner=initial.records.find(item=>item.title==='Review proposal')
+  const prerequisite=initial.records.find(item=>item.title==='Approve artwork')
+  fixture.changeCard({dependentCards:[8]})
+  const start=fixture.requests.length
+  const reviewed=await api.refreshRecordForEdit({id:owner.id})
+  assert.deepEqual(reviewed.records.find(item=>item.id===owner.id).nativeDependencies,[prerequisite.id])
+  assert.ok(fixture.requests.slice(start).every(request=>request.method==='GET'&&!request.path.endsWith('/stacks')))
+  assert.deepEqual(fixture.unexpected,[])
+})
+
+test('installed session marks and clears High Priority on its Deck board and rechecks edit access',async t=>{
+  const fixture=httpFixture({withDeck:true})
+  const api=createWebController({origin,sessionUrl,fetch:fixture.fetch,requestToken:fixture.requestToken})
+  t.after(()=>api.dispose())
+  await api.getState()
+  const initial=await api.refresh()
+  const card=initial.records.find(record=>record.kind==='card')
+  assert.equal(card.etag,undefined,'Ordinary Deck board rows can lack a server ETag')
+  const mark=async highPriority=>(await api.updateRecordAppearance({id:card.id,highPriority})).records.find(record=>record.id===card.id)
+  const marked=await mark(true)
+  assert.deepEqual(marked.tags,['High Priority'])
+  assert.equal(fixture.card.labels[0].color,'d74a4a','Deck received red even though the board is blue')
+  assert.equal(marked.tagDetails[0].color,'#d74a4a')
+  assert.deepEqual((await mark(false)).tags,[])
+  assert.deepEqual((await mark(true)).tags,['High Priority'])
+  fixture.changeCard({permissions:{PERMISSION_EDIT:false}})
+  await assert.rejects(mark(false),{code:'PERMISSION'})
+  assert.deepEqual(fixture.requests.filter(row=>row.method==='POST'&&row.path.endsWith('/labels')).length,1)
+  assert.equal(fixture.requests.filter(row=>row.path.endsWith('/removeLabel')).length,1)
+  assert.deepEqual(fixture.unexpected,[])
+})
+
+test('a linked future booking outside the Web window is opened with one member read and checked against its identity and permission',async t=>{
+  const fixture=httpFixture({withDeck:true})
+  const home=base+'/remote.php/dav/calendars/'+user+'/', shared=home+'studio/', member=shared+'booked.ics'
+  const future=new Date('2027-05-01T10:00:00Z'), near=new Date('2026-11-18T12:00:00Z')
+  let visible=true,readStatus=200,uid='reserved-time',onMemberRead
+  const reads=[]
+  const raw=()=>['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VEVENT','UID:'+uid,'SUMMARY:Reserved work',
+    'DTSTART:20270501T100000Z','DTEND:20270501T110000Z','END:VEVENT','END:VCALENDAR',''].join('\r\n')
+  const fetch=async(url,options)=>{
+    const path=new URL(url).pathname,{method}=options
+    if(path===home&&method==='PROPFIND')return xml(row(shared,'<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>'+
+      '<c:supported-calendar-component-set><c:comp name="VEVENT"/></c:supported-calendar-component-set>'))
+    if(path===shared&&method==='REPORT'){
+      reads.push('range')
+      return xml(visible?row(member,'<d:getetag>"event-1"</d:getetag>'+(options.body.includes('calendar-data')?'<c:calendar-data>'+xmlEscape(raw())+'</c:calendar-data>':'')):'')
+    }
+    if(path===member&&method==='GET'){
+      reads.push('member')
+      await onMemberRead?.()
+      return new Response(readStatus===200?raw():null,{status:readStatus,headers:{ETag:'"event-1"'}})
+    }
+    return fixture.fetch(url,options)
+  }
+  function session(at){
+    const api=createWebController({origin,sessionUrl,fetch,requestToken:fixture.requestToken,now:()=>at})
+    t.after(()=>api.dispose())
+    return api
+  }
+  const author=session(future)
+  await author.getState()
+  const state=await author.refresh()
+  const card=state.records.find(record=>record.kind==='card'),event=state.records.find(record=>record.kind==='event')
+  state.workspace.relations.push({id:'scheduled',type:'scheduled_during',fromId:card.id,toId:event.id})
+  await author.saveWorkspace(state.workspace,state.revision)
+  visible=false
+  for(const [status,resourceUid,expected] of [[200,'reserved-time',true],[403,'reserved-time',false],[200,'replacement-event',false]]){
+    readStatus=status;uid=resourceUid
+    const reader=session(near)
+    await reader.getState()
+    const opened=await reader.refresh()
+    assert.ok(!opened.records.some(record=>record.id===event.id))
+    const start=reads.length
+    await reader.readPriorityBookings(['unrelated'])
+    assert.deepEqual(reads.slice(start),[])
+    await reader.readPriorityBookings([card.id])
+    const resolved=await reader.getState()
+    assert.deepEqual(reads.slice(start),['member'])
+    assert.equal(resolved.records.some(record=>record.id===event.id&&record.title==='Reserved work'),expected)
+    if(expected){
+      await reader.readPriorityBookings([card.id])
+      assert.deepEqual(reads.slice(start),['member'])
+    }
+  }
+  uid='reserved-time'
+  const switching=session(near)
+  await switching.getState()
+  await switching.refresh()
+  for(const status of [200,500]){
+    readStatus=status
+    const arrived=Promise.withResolvers(),release=Promise.withResolvers()
+    onMemberRead=()=>{arrived.resolve();return release.promise}
+    const oldPage=switching.readPriorityBookings([card.id])
+    await arrived.promise
+    await switching.readPriorityBookings([])
+    release.resolve()
+    assert.equal(await oldPage,undefined)
+    assert.ok(!(await switching.getState()).records.some(record=>record.id===event.id))
+  }
+})
 
 test('a writable shared calendar supports occurrence and series edits until its write privilege is removed',async t=>{
   const fixture=httpFixture()

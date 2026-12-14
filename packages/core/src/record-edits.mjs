@@ -49,6 +49,20 @@ export function canRetryRecordEdit(baseline, fresh, patches) {
   return [...fields].every(field => JSON.stringify(fresh[field]) === JSON.stringify(baseline[field]))
 }
 
+// A write can return the permanent ID before the host publishes its registry.
+// Keep that evidence separate from visible IDs until the whole model can align.
+export function editTarget(id,aliases,acknowledged){
+  let current=id
+  const seen=new Set()
+  while(!seen.has(current)){
+    seen.add(current)
+    const next=acknowledged.get(current)??(aliases&&Object.hasOwn(aliases,current)?aliases[current]:undefined)
+    if(!next||typeof next!=='string'||next===current)return current
+    current=next
+  }
+  return id
+}
+
 /** Optimistic edits are serialized per item, while unrelated items stay usable.
  * Only an acknowledged item is reconciled; a stale whole-state response must
  * never erase another pending edit or freshly changed planner metadata. */
@@ -60,7 +74,12 @@ export function createRecordEdits({read, write, changed = () => {}, failed = () 
     if (!queues.size) waiters.splice(0).forEach(resolve => resolve())
   }
   function visible(queue) {
-    return queue.operations.reduce((record, operation) => ({...record, ...operation.patch}), clone(queue.acknowledged))
+    return queue.operations.reduce((record, operation) => {
+      // Rebase a queued edge on the last server response, including changes
+      // from other editors which were absent at click time.
+      if (operation.project) operation.patch = operation.project(record)
+      return {...record, ...operation.patch}
+    }, clone(queue.acknowledged))
   }
   async function drain(id, queue) {
     while (queue.operations.length) {
@@ -74,22 +93,25 @@ export function createRecordEdits({read, write, changed = () => {}, failed = () 
         operation.resolve(true)
       } catch (error) {
         const operations = queue.operations.splice(0)
-        failures.set(id, {baseline:clone(queue.acknowledged), operations:operations.map(({patch, save}) => ({patch, save}))})
+        failures.set(id, {baseline:clone(queue.acknowledged), operations:operations.map(({patch, save, project}) => ({patch, save, project}))})
         write(id, clone(queue.acknowledged))
         operations.forEach(operation => operation.resolve(false))
         failed(id, error, operations.map(operation => clone(operation.patch)))
       }
-      if (!queue.operations.length) queues.delete(id)
+      if (!queue.operations.length) {
+        queues.delete(id)
+        queue.waiters?.forEach(resolve=>resolve())
+      }
       signal()
     }
   }
-  function enqueue(id, patch, save) {
+  function enqueue(id, patch, save, project) {
     const current = read(id)
     if (!current) return Promise.resolve(false)
     failures.delete(id)
     let queue = queues.get(id), start = false
     if (!queue) { queue = {acknowledged: clone(current), operations: []}; queues.set(id, queue); start = true }
-    const result = new Promise(resolve => queue.operations.push({patch: clone(patch), save, resolve}))
+    const result = new Promise(resolve => queue.operations.push({patch: clone(patch), save, project, resolve}))
     write(id, visible(queue))
     signal()
     if (start) void drain(id, queue)
@@ -107,13 +129,17 @@ export function createRecordEdits({read, write, changed = () => {}, failed = () 
         write(id, clone(fresh))
       }
       failures.delete(id)
-      return Promise.all(operations.map(operation => enqueue(id, operation.patch, operation.save))).then(results => results.every(Boolean))
+      return Promise.all(operations.map(operation => enqueue(id, operation.patch, operation.save, operation.project))).then(results => results.every(Boolean))
     },
     canRetry(id, fresh) {
       const failure = failures.get(id)
       return Boolean(failure && canRetryRecordEdit(failure.baseline, fresh, failure.operations.map(operation => operation.patch)))
     },
     discard(id) { failures.delete(id) },
-    idle() { return queues.size ? new Promise(resolve => waiters.push(resolve)) : Promise.resolve() },
+    idle(id) {
+      if (id === undefined) return queues.size ? new Promise(resolve => waiters.push(resolve)) : Promise.resolve()
+      const queue=queues.get(id)
+      return queue ? new Promise(resolve => (queue.waiters??=[]).push(resolve)) : Promise.resolve()
+    },
   }
 }

@@ -300,6 +300,11 @@ test('actual App guards native deletes and planner conflict choices, and present
     assert.deepEqual(calls.find(([operation])=>operation==='resolveWorkspaceConflict'),['resolveWorkspaceConflict','remote',3,{serverUrl:'https://cloud.example.test',username:'fixture'}])
     assert.equal(setup.state.plannerConflict,undefined);setup.closeModal()
     let projections=0;const observing=effect(()=>{setup.model;projections++})
+    const stableMapping=setup.effectiveMapping, stableTasks=setup.cardTaskLookup
+    for(let i=0;i<5;i++)setup.state={...setup.state,statuses:setup.state.statuses.map(status=>({...status,count:i}))}
+    assert.equal(projections,1,'fresh host containers with only status changes reuse the projection')
+    assert.equal(setup.effectiveMapping,stableMapping)
+    assert.equal(setup.cardTaskLookup,stableTasks)
     for(let i=0;i<30;i++)setup.state.connection={...setup.state.connection,restoreError:`Progress ${i}`}
     assert.equal(projections,1,'connection-only progress does not rebuild the planner projection')
     setup.state.collections=[...setup.state.collections,{id:'new',source:'deck',title:'New source'}];assert.equal(projections,2,'source collection changes still invalidate mapping projections');stop(observing)
@@ -322,6 +327,10 @@ test('actual App guards native deletes and planner conflict choices, and present
     assert.equal(setup.completedDays,14)
     assert.equal(visible('earlier-task'),false)
     assert.equal(visible('cutoff-task'),true)
+    setup.now=new Date('2026-11-23T12:00:00.001Z')
+    assert.equal(visible('cutoff-task'),false,'elapsed retention ends after the inclusive instant')
+    setup.now=new Date('2026-11-23T12:00:00Z')
+    assert.equal(visible('cutoff-task'),true,'clock rollback restores eligible work')
     setup.setView('board')
     assert.equal(setup.completedDays,0,'Board keeps its own persisted preference')
     assert.equal(visible('cutoff-task'),false)
@@ -387,7 +396,9 @@ test('actual App guards native deletes and planner conflict choices, and present
     setup.setView('timeline');setup.changeCompletionHistory(14)
     const timeline=setup.model
     setup.now=new Date(2026,10,25,0,2)
-    assert.notEqual(setup.model,timeline,'a finite completion cutoff keeps its elapsed clock')
+    assert.equal(setup.model,timeline,'a finite cutoff reuses selection until a completion expires')
+    setup.now=new Date(2026,10,26,0,2)
+    assert.notEqual(setup.model,timeline,'a new civil day refreshes the buckets even with a finite cutoff')
 
     let finishUnlink
     api.removeDeckAttachment=async input=>{calls.push(['unlink',input]);return new Promise(resolve=>{finishUnlink=resolve})}
@@ -494,5 +505,55 @@ test('actual App guards native deletes and planner conflict choices, and present
     assert.equal(setup.modal,null)
     assert.match(setup.toast,/sync in the background/)
     assert.deepEqual([...setup.pendingCardTasks.get('card')],[{key:checklistEntry.key,title:checklistEntry.receipt.title}])
+    // A move can still be entering local storage when the inspector's delete
+    // action is pressed. Hold it and an unrelated item independently.
+    setup.hostSync={}
+    host.nativeOperations=['deleteTask','deleteEvent','updateRecordDates']
+    host.queuedNativeOperations=[...host.nativeOperations]
+    host.statuses.forEach(row=>row.state='cached')
+    host.pendingNativeEdits=[]
+    host.records.push({id:'local-event',kind:'event',source:'calendar',collectionId:'calendar',title:'Review',localEdit:true,etag:'"event-1"',start:'2026-11-03T11:00:00Z',end:'2026-11-03T11:30:00Z'},
+      {id:'local-task',kind:'task',source:'tasks',collectionId:'tasks',title:'Report',localEdit:true,etag:'"task-1"'})
+    setup.applyState(structuredClone(host))
+    setup.selectedId='local-event'
+    const getLocal=id=>setup.state.records.find(row=>row.id===id)
+    const hold=Promise.withResolvers(),unrelated=Promise.withResolvers(),persist=Promise.withResolvers()
+    const other=setup.saveSourceEdit('local-task',{title:'Weekly report'},()=>unrelated.promise)
+    const move=setup.saveSourceEdit('local-event',{start:'2026-11-03T11:15:00Z'},()=>hold.promise)
+    const request=setup.requestDeleteEvent(getLocal('local-event'))
+    await new Promise(resolve=>setImmediate(resolve))
+    assert.equal(setup.modal,null)
+    Object.assign(host.records.find(r=>r.id==='local-event'),{start:'2026-11-03T11:15:00Z',etag:'"event-2"'})
+    host.pendingNativeEdits=[{id:'one',operation:'updateRecordDates',recordId:'local-event',status:'sending'}]
+    hold.resolve({...structuredClone(host),queuedNativeEditId:'one'})
+    await move
+    await request
+    assert.equal(setup.modal,'delete-event')
+    assert.equal(setup.deleteEventChanged,false)
+    const deleteInputs=[]
+    api.deleteEvent=input=>{deleteInputs.push(input);return persist.promise}
+    const deleting=setup.confirmDeleteEvent()
+    await setup.confirmDeleteEvent()
+    assert.equal(setup.modal,'delete-event')
+    assert.deepEqual(deleteInputs,[{id:'local-event',etag:'"event-2"',expectedAccount:{serverUrl:host.connection.serverUrl,username:host.connection.username},requireRemote:false}])
+    host.pendingNativeEdits.push({id:'two',operation:'deleteEvent',recordId:'local-event',status:'pending'})
+    host.records=host.records.filter(r=>r.id!=='local-event')
+    persist.resolve({...structuredClone(host),queuedNativeEditId:'two'})
+    await deleting
+    assert.equal(setup.modal,null)
+    assert.equal(getLocal('local-event'),undefined)
+    assert.equal(getLocal('local-task').title,'Weekly report')
+    assert.match(setup.toast,/Waiting for Nextcloud/)
+    host.records.find(r=>r.id==='local-task').title='Weekly report'
+    unrelated.resolve(structuredClone(host))
+    await other
+    setup.selectedId='local-task'
+    await setup.requestDeleteTask(getLocal('local-task'))
+    assert.equal(setup.modal,'delete-task')
+    api.deleteTask=async()=>{throw new Error('Storage unavailable')}
+    await setup.confirmDeleteTask()
+    assert.match(setup.error,/Storage unavailable/)
+    assert.equal(setup.modal,'delete-task')
+    assert.ok(getLocal('local-task'))
   }finally{app?.unmount();await server.close();for(const [name,descriptor] of originals){if(descriptor)Object.defineProperty(globalThis,name,descriptor);else delete globalThis[name]}}
 })

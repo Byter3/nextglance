@@ -17,7 +17,7 @@ page.setDefaultTimeout(15000)
 const errors=[],checks=[]
 page.on('pageerror',error=>errors.push(error.message))
 page.on('dialog',dialog=>dialog.accept())
-await page.addInitScript(initial=>{
+const installFixture=target=>target.addInitScript(initial=>{
   const clone=value=>structuredClone(value)
   let state=clone(initial),nextId=0
   const read=async()=>clone(state)
@@ -39,6 +39,7 @@ await page.addInitScript(initial=>{
     return {workspace:clone(workspace),revision:state.revision,storage:clone(state.storage)}
   },createTask:create('task'),createCard:create('card'),createEvent:create('event'),createNote:create('note'),openExternal:async()=>{},readPage:async()=>({body:''}),syncWorkspace:read,exportWorkspace:async()=>({exported:true})}
 },initial)
+await installFixture(page)
 const dialog=()=>page.getByRole('dialog',{name:'New item',exact:true})
 const form=()=>dialog().locator('.create-item-form')
 const read=()=>page.evaluate(()=>window.workspaceApi.getState())
@@ -49,6 +50,34 @@ async function fillTitle(title){await form().getByLabel('Title',{exact:true}).fi
 async function create(type){await form().getByRole('button',{name:`Create ${type}`,exact:true}).click();await dialog().waitFor({state:'hidden'})}
 async function anchor(){await page.getByLabel('Choose calendar date',{exact:true}).fill('2026-11-02');await page.getByLabel('Choose calendar date',{exact:true}).dispatchEvent('change')}
 
+async function touchDateFields(){
+  const phone=await browser.newPage({viewport:{width:360,height:800},hasTouch:true,timezoneId:'Europe/Budapest'})
+  phone.on('pageerror',error=>errors.push(error.message))
+  phone.setDefaultTimeout(10000)
+  await installFixture(phone)
+  try{
+    await phone.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173')
+    await phone.locator('#global-actions-toggle').tap()
+    await phone.locator('.topbar-actions').getByRole('button',{name:'New item',exact:true}).tap()
+    const composer=phone.locator('.create-item-form')
+    await composer.getByLabel('Item type',{exact:true}).selectOption('event')
+    const controls=composer.locator('.date-fields'),start=controls.getByLabel('Start',{exact:true})
+    const before=await start.inputValue()
+    await start.tap()
+    await controls.locator('.dates').waitFor()
+    assert.equal(await start.inputValue(),before)
+    await phone.screenshot({path:'artifacts/creation-mobile-date.png'})
+    assert.ok(await controls.evaluate(node=>node.scrollWidth<=node.clientWidth+1))
+    await controls.getByRole('button',{name:'Tomorrow',exact:true}).tap()
+    await controls.getByRole('button',{name:'Choose start time'}).tap()
+    await controls.getByRole('button',{name:'14',exact:true}).tap()
+    await controls.getByRole('button',{name:':30',exact:true}).tap()
+    assert.match(await start.inputValue(),/T14:30$/)
+    assert.match(await controls.getByLabel('End',{exact:true}).inputValue(),/T15:30$/)
+    checks.push('A 360px touch viewport opens the inline month on tap and selects a time without clipping the picker')
+  }finally{await phone.close()}
+}
+
 async function stagedDependencyCases(){
   await open('task');await fillTitle('Task with staged dependencies')
   const staged=form().getByRole('region',{name:'Dependencies'})
@@ -58,13 +87,13 @@ async function stagedDependencyCases(){
   await picker.getByText('No matches',{exact:true}).waitFor()
   await picker.getByLabel('Find related work').fill('Prepare review notes')
   await picker.getByRole('radio',{name:'Prepare review notes',exact:true}).check()
-  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await picker.getByRole('button',{name:'Link dependency',exact:true}).click()
   await staged.getByRole('button',{name:'Remove dependency on Prepare review notes',exact:true}).waitFor()
   await staged.getByRole('button',{name:'Add',exact:true}).click()
   await picker.getByRole('radio',{name:/Needed by/}).check()
   await picker.getByLabel('Find related work').fill('Edit the opening sequence')
   await picker.getByRole('radio',{name:'Edit the opening sequence',exact:true}).check()
-  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await picker.getByRole('button',{name:'Link dependency',exact:true}).click()
   const beforeLinks=(await calls()).length
   await create('task')
   await page.waitForFunction(async()=>{
@@ -82,7 +111,7 @@ async function stagedDependencyCases(){
   await staged.getByRole('button',{name:'Add',exact:true}).click()
   await picker.getByLabel('Find related work').fill('Prepare review notes')
   await picker.getByRole('radio',{name:'Prepare review notes',exact:true}).check()
-  await picker.getByRole('button',{name:'Add dependency',exact:true}).click()
+  await picker.getByRole('button',{name:'Link dependency',exact:true}).click()
   await page.evaluate(()=>{window.__failPlannerWrite=true})
   const beforeFailure=(await calls()).length
   await create('task')
@@ -105,6 +134,34 @@ try{
   assert.deepEqual(await form().getByLabel('Item type',{exact:true}).locator('option').evaluateAll(items=>items.map(x=>x.value)),['task','card','event','note'])
   assert.equal(await form().getByLabel('Calendar',{exact:true}).inputValue(),'calendar-work')
   await form().getByLabel('Start',{exact:true}).fill('2026-11-03T10:15')
+  const dateForm=form().locator('.date-fields')
+  await form().getByLabel('End',{exact:true}).fill('2026-11-03T11:15')
+  await dateForm.getByRole('button',{name:'Choose start date'}).click()
+  await dateForm.locator('[data-day="2026-11-04"]').click()
+  assert.equal(await form().getByLabel('End',{exact:true}).inputValue(),'2026-11-04T11:15')
+  await dateForm.getByRole('button',{name:'Choose start time'}).click()
+  await dateForm.getByRole('button',{name:'13',exact:true}).click()
+  await dateForm.getByRole('button',{name:':45',exact:true}).click()
+  assert.equal(await form().getByLabel('Start',{exact:true}).inputValue(),'2026-11-04T13:45')
+  assert.equal(await form().getByLabel('End',{exact:true}).inputValue(),'2026-11-04T14:45')
+  await dateForm.getByRole('button',{name:'Choose end time'}).click()
+  await dateForm.getByRole('button',{name:'30m',exact:true}).click()
+  assert.equal(await form().getByLabel('End',{exact:true}).inputValue(),'2026-11-04T14:15')
+  const repeat=form().getByRole('combobox',{name:'Repeat'})
+  await repeat.selectOption('weekly')
+  assert.deepEqual(await form().locator('.repeat-preview time').evaluateAll(rows=>rows.map(row=>row.dateTime)),[
+    '2026-11-11T12:45:00.000Z','2026-11-18T12:45:00.000Z','2026-11-25T12:45:00.000Z'
+  ])
+  await repeat.selectOption('none')
+  assert.equal(await form().locator('.repeat-preview').count(),0)
+  checks.push('A repeating timed event previews its next three starts in the local calendar')
+  await dateForm.getByRole('button',{name:'Choose start date'}).press('Enter')
+  await dateForm.locator('[data-day="2026-11-04"]').press('ArrowRight')
+  assert.equal(await page.evaluate(()=>document.activeElement.dataset.day),'2026-11-05')
+  await page.keyboard.press('Escape')
+  assert.equal(await dateForm.locator('.date-picker').count(),0)
+  await form().getByLabel('Start',{exact:true}).fill('2026-11-03T10:15')
+  checks.push('Calendar arrows and date/time shortcuts update a timed range and Escape only closes the picker')
   await form().getByLabel('End',{exact:true}).fill('2026-11-05T11:45')
   await form().getByLabel('All day',{exact:true}).check()
   assert.equal(await form().getByLabel('Start',{exact:true}).inputValue(),'2026-11-03')
@@ -128,6 +185,13 @@ try{
 
   await open('task');assert.equal(await form().getByRole('combobox',{name:'Task list',exact:true}).inputValue(),'tasks-work')
   await fillTitle('Task with validated dates')
+  await form().getByRole('button',{name:'High priority',exact:true}).click()
+  await form().locator('.date-fields').getByRole('button',{name:'Tomorrow',exact:true}).click()
+  assert.equal(await form().getByLabel('Start',{exact:true}).inputValue(),'')
+  assert.match(await form().getByLabel('Deadline',{exact:true}).inputValue(),/^\d{4}-\d{2}-\d{2}$/)
+  await form().getByRole('button',{name:'Choose deadline date'}).click()
+  await form().getByRole('button',{name:'Remove deadline'}).click()
+  assert.equal(await form().getByLabel('Deadline',{exact:true}).inputValue(),'')
   await form().getByLabel('Start',{exact:true}).fill('2026-11-03');await form().getByLabel('Deadline',{exact:true}).fill('2026-11-03')
   const before=(await calls()).length
   await form().getByRole('button',{name:'Create task',exact:true}).click()
@@ -135,6 +199,7 @@ try{
   assert.equal((await calls()).length,before)
   await form().getByLabel('Start',{exact:true}).fill('2026-11-02');await create('task')
   sent=(await calls()).at(-1);assert.equal(sent.input.start,'2026-11-02');assert.equal(sent.input.due,'2026-11-03')
+  assert.deepEqual(sent.input.tags,['High Priority'])
   checks.push('Task creation uses its scope destination and rejects equal DATE start/deadline before making a native request')
 
   await open('card');assert.equal(await form().getByLabel('Deck board',{exact:true}).inputValue(),'deck-work')
@@ -142,10 +207,12 @@ try{
   assert.equal(await form().getByLabel('Assign to me',{exact:true}).isChecked(),true)
   await form().getByLabel('Deck stack',{exact:true}).selectOption('stack-progress')
   await fillTitle('Created Deck checklist')
+  await form().getByRole('button',{name:'High priority',exact:true}).click()
   await form().getByLabel('Start',{exact:true}).fill('2026-11-04');await form().getByLabel('Deadline',{exact:true}).fill('2026-11-04')
   await markdownField(form()).fill('- [ ] First step\n- [ ] Second step')
   await page.screenshot({path:'artifacts/creation-card-form.png'})
   await create('card')
+  assert.equal((await calls()).at(-1).input.highPriority,true)
   sent=(await calls()).at(-1);assert.equal(sent.type,'card');assert.equal(sent.input.stackId,'stack-progress');assert.equal(sent.input.assignToMe,true);assert.equal(sent.input.start,'2026-11-04');assert.equal(sent.input.due,'2026-11-04');assert.match(sent.input.description,/First step/)
   checks.push('Deck creation chooses a writable board and native stack, preserves description/range, and defaults Assign to me')
 
@@ -218,6 +285,7 @@ try{
 
   }
 
+  if(!process.argv.includes('--dependencies'))await touchDateFields()
   assert.deepEqual(errors,[])
   await writeFile('artifacts/creation-form-ui-report.json',JSON.stringify({checks,errors},null,2))
   console.log(JSON.stringify({checks,errors},null,2))

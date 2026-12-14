@@ -43,9 +43,17 @@ Use targeted unit tests and no-emit/syntax checks only during iterations. Exampl
 5. Require each client agent to report changed paths, exact verification commands/results, artifacts and outstanding ambiguities. Independently inspect the results before claiming completion.
 6. Update parity only for evidence actually obtained. Tests using fixtures, native compilation, emulator checks and physical-device checks are different evidence levels.
 
-For the 0.6.64 baseline, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence. The [documentation index](docs/README.md) links the current user guides, screenshot demos and historical investigations.
+For the 0.7.2 Windows and Android baseline and 0.7.1 installed Nextcloud package, start with the [maintainer handoff](docs/MAINTAINER-HANDOFF.md). It maps the remaining phone, tablet and server checks to the production code and documented evidence. The [documentation index](docs/README.md) links the current user guides, screenshot demos and historical investigations.
 
 ## Current owner decisions
+
+- RELEASE-72 covers the ordered local edit and sync continuity milestone on Android and Windows, 0.7.2/build70. Test both clients, preserve previous packages and signing identities, and refresh the stable Windows portable. The owner requested a source and documentation update on GitHub after package checks. Keep packages local.
+
+- RELEASE-71 packages the simplified dependency controls and Deck confirmation fixes for Windows, Android and the installed Nextcloud app at 0.7.1/build69. Keep packages local, preserve the previous packages and Android signer, and refresh Windows Latest.
+
+- RELEASE-70 packages Overview priorities, inspector and dependency navigation with compact quadrant markers for all three clients at 0.7.0/build68. Keep packages local, preserve earlier versions and Android signing, and update the verified Windows Latest target.
+
+- RELEASE-65 packages Overview priorities, the inspector and Timeline column controls for all three clients at 0.6.65/build67. Preserve earlier packages, the Android signer and the stable Windows shortcut. Verify the versioned Windows portable and refresh `win/release/NextGlance-Latest.exe`. Keep the packages local.
 
 - RELEASE-64 covers all three local packages at 0.6.64 with connection failure reporting, Deck discussion retry and assigned-user avatars. Use Android versionCode 66 and Windows file version 0.6.64.66. Preserve earlier packages, the Android signer and the verified stable Windows target.
 

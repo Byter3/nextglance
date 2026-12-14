@@ -10,9 +10,14 @@
                 android:minHeight="32dp" android:gravity="center" android:textSize="16sp" android:visibility="gone" />
             <ImageView android:id="@+id/widget_row_icon" android:layout_width="14dp" android:layout_height="14dp"
                 android:layout_marginEnd="4dp" android:src="@drawable/widget_icon_task" android:importantForAccessibility="no" />
-            <TextView android:id="@+id/widget_row_title" android:layout_width="0dp" android:layout_height="wrap_content"
+            <FrameLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content">
+                <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+                    <TextView android:id="@+id/widget_row_title" android:layout_width="0dp" android:layout_height="wrap_content"
                 android:layout_weight="1" android:textSize="13sp" android:fontFamily="sans-serif-medium" android:includeFontPadding="false"
                 android:textColor="#eff4fb" />
+                    <ImageView android:id="@+id/widget_priority" android:layout_width="13dp" android:layout_height="13dp" android:layout_marginStart="3dp" android:importantForAccessibility="no" android:visibility="gone" />
+                </LinearLayout>
+            </FrameLayout>
             <TextView android:id="@+id/widget_row_date" android:layout_width="wrap_content" android:layout_height="wrap_content"
                 android:maxWidth="90dp" android:paddingStart="4dp" android:gravity="end" android:textSize="10sp" android:includeFontPadding="false"
                 android:textColor="#c3cfde" android:maxLines="1" android:ellipsize="end" />

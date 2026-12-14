@@ -15,6 +15,7 @@ export function canWriteNativeSource(input?: {
   nativeWriteSources?:readonly import('@nextspace/contracts').Source[]
 }):boolean
 export function completionOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[]):'setTaskCompleted'|'setCardCompleted'|null
+export function afterEventDeletion<T extends import('@nextspace/contracts').WorkspaceRecord>(records:T[],record:T,result:{deleted:boolean;occurrence?:boolean;raw?:string;etag?:string}):T[]
 export function eventDeleteOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[]):'deleteEvent'|null
 export function eventDeleteFingerprint(record?:import('@nextspace/contracts').WorkspaceRecord):string
 export function taskDeleteOperation(record:import('@nextspace/contracts').WorkspaceRecord,collections?:import('@nextspace/contracts').Collection[]):'deleteTask'|null

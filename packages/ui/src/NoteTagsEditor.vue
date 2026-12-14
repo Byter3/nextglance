@@ -2,6 +2,7 @@
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,useId,watch} from 'vue'
 import {Check,ChevronDown,LoaderCircle,Plus,Search,Tag,X} from 'lucide-vue-next'
 import type {RecordTag} from '@nextspace/contracts'
+import {tagAccent} from '@nextspace/core/record-presentation.mjs'
 type NoteTag=RecordTag&{assignable?:boolean}
 const props=defineProps<{tags:NoteTag[];options?:NoteTag[];suggestions?:RecordTag[];disabled?:boolean;busy?:boolean;error?:string;saveChanges:(tags:RecordTag[])=>Promise<boolean>}>()
 const emit=defineEmits<{dirty:[value:boolean];discard:[]}>()
@@ -52,12 +53,12 @@ defineExpose({flush,discard})
 
 <template>
   <div ref="root" class="note-tags-editor" @keydown="keyboard">
-    <button type="button" class="note-tags-trigger" :disabled="locked" aria-label="Edit note tags" aria-haspopup="dialog" :aria-expanded="open" :aria-controls="panelId" @click="begin"><Tag :size="16"/><span class="note-tag-chips"><span v-for="tag in shown" :key="tag.id" class="note-tag-chip" :style="{'--note-tag-color':tag.color||'var(--primary)'}"><i/>{{tag.title}}</span><span v-if="!shown.length" class="empty-tags">Add tags</span></span><LoaderCircle v-if="saving" :size="14" class="spinning"/><ChevronDown v-else :size="14"/></button>
+    <button type="button" class="note-tags-trigger" :disabled="locked" aria-label="Edit note tags" aria-haspopup="dialog" :aria-expanded="open" :aria-controls="panelId" @click="begin"><Tag :size="16"/><span class="note-tag-chips"><span v-for="tag in shown" :key="tag.id" class="note-tag-chip" :style="{'--note-tag-color':tagAccent(tag.title,tag.color||'var(--primary)')}"><i/>{{tag.title}}</span><span v-if="!shown.length" class="empty-tags">Add tags</span></span><LoaderCircle v-if="saving" :size="14" class="spinning"/><ChevronDown v-else :size="14"/></button>
     <div v-if="suggested.length" class="note-tag-suggestions"><span>Suggested from linked work</span><button v-for="tag in suggested" :key="tag.id" type="button" :disabled="locked" @click="useSuggestion(tag)"><Plus :size="12"/>{{tag.title}}</button></div>
     <div v-if="open" :id="panelId" class="note-tags-popover" role="dialog" aria-label="Note tags">
       <header><strong>Note tags</strong><span>Saved in Nextcloud Files</span><button type="button" class="icon-button" aria-label="Close note tags" :disabled="saving" @click="flush()"><X :size="15"/></button></header>
       <label class="note-tags-search"><Search :size="15"/><input ref="searchInput" v-model="query" :disabled="locked" placeholder="Find or create a tag…" aria-label="Find note tags" :aria-invalid="nameTooLong||undefined" :aria-describedby="nameTooLong?`${panelId}-length`:undefined" @keydown.enter.prevent="create"/></label>
-      <div class="note-tags-options" role="group" aria-label="Choose note tags"><label v-for="tag in filtered" :key="tag.id" :class="{restricted:tag.assignable===false}"><input type="checkbox" :checked="selected(tag)" :disabled="locked||tag.assignable===false" @change="toggle(tag)"/><i :style="{background:tag.color||'var(--primary)'}"/><span>{{tag.title}}</span><small v-if="tag.assignable===false">Managed</small></label><p v-if="!filtered.length">{{query?'No matching tags':'No tags yet'}}</p></div>
+      <div class="note-tags-options" role="group" aria-label="Choose note tags"><label v-for="tag in filtered" :key="tag.id" :class="{restricted:tag.assignable===false}"><input type="checkbox" :checked="selected(tag)" :disabled="locked||tag.assignable===false" @change="toggle(tag)"/><i :style="{background:tagAccent(tag.title,tag.color||'var(--primary)')}"/><span>{{tag.title}}</span><small v-if="tag.assignable===false">Managed</small></label><p v-if="!filtered.length">{{query?'No matching tags':'No tags yet'}}</p></div>
       <button v-if="canCreate" type="button" class="text-button create-note-tag" :disabled="locked" @click="create"><Plus :size="14"/>Create “{{query.trim()}}”</button>
       <p v-if="nameTooLong" :id="`${panelId}-length`" class="field-hint" role="status">Tag name is too long. Use a shorter name.</p>
       <p v-if="localError||error" class="inline-error" role="alert">{{localError||error}}</p>

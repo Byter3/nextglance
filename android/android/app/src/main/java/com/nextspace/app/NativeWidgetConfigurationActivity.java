@@ -10,6 +10,9 @@ import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.os.Bundle;
+import android.text.SpannableString;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.view.*;
 import android.widget.*;
 import androidx.core.view.ViewCompat;
@@ -128,11 +131,11 @@ public class NativeWidgetConfigurationActivity extends Activity {
     private void checklistDialog(String heading,List<String> names,boolean[] checked,boolean exclusiveAll,Runnable apply){
         checklistDialog(heading,names,checked,exclusiveAll,apply,null);
     }
-    private void checklistDialog(String heading,List<String> names,boolean[] checked,boolean exclusiveAll,Runnable apply,EditText typed){
+    private void checklistDialog(String heading,List<? extends CharSequence> names,boolean[] checked,boolean exclusiveAll,Runnable apply,EditText typed){
         var list=new ListView(themed);
         list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
         list.setBackgroundColor(palette.surface());
-        list.setAdapter(new ArrayAdapter<String>(themed,android.R.layout.simple_list_item_multiple_choice,names){
+        list.setAdapter(new ArrayAdapter<CharSequence>(themed,android.R.layout.simple_list_item_multiple_choice,names.toArray(new CharSequence[0])){
             @Override public View getView(int position,View old,ViewGroup parent){
                 CheckedTextView row=(CheckedTextView)super.getView(position,old,parent);
                 row.setTextColor(palette.text());row.setCheckMarkTintList(checkColors());row.setSingleLine(false);row.setMinHeight(dp(48));
@@ -193,6 +196,13 @@ public class NativeWidgetConfigurationActivity extends Activity {
     }
     private JsonArray noteTags,workTags;
     private Button tagsButton;
+    private static CharSequence tagLabel(String name){
+        int accent=NativeWidgetPriority.tagAccent(name);
+        if(accent==0)return name;
+        var label=new SpannableString("\u25cf  "+name);
+        label.setSpan(new ForegroundColorSpan(accent),0,1,Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        return label;
+    }
     private void updateTagButton(){
         if(tagsButton==null)return;
         boolean notes="notes".equals(selected("page"));
@@ -215,7 +225,9 @@ public class NativeWidgetConfigurationActivity extends Activity {
                 typed.setSingleLine(true);typed.setHint("Enter another Files tag");typed.setContentDescription("Another Files tag");
                 typed.setFilters(new android.text.InputFilter[]{new android.text.InputFilter.LengthFilter(255)});
             }
-            checklistDialog(notes?"Files tags":"Tags",names,checked,false,()->{
+            List<CharSequence> labels=new ArrayList<>(names.size());
+            for(String name:names)labels.add(tagLabel(name));
+            checklistDialog(notes?"Files tags":"Tags",labels,checked,false,()->{
                 List<String> chosen=new ArrayList<>();
                 for(int i=0;i<checked.length;i++)if(checked[i])chosen.add(names.get(i));
                 JsonArray values=NativeWidgetSettings.chosenTags(chosen,typed==null?"":typed.getText().toString());
@@ -282,6 +294,7 @@ public class NativeWidgetConfigurationActivity extends Activity {
         check("hideUnscheduled","Hide unscheduled work in Timeline",NativeWidgetPolicy.flag(config,"hideUnscheduled",false));
         query=edit("Search text",NativeWidgetPolicy.text(config,"query",""),2000);
         section("Display");
+        check("showPriorityQuadrant","Show priority quadrant",NativeWidgetPolicy.flag(config,"showPriorityQuadrant",false));
         choose("dateRange","Dates",new String[]{"all","today","week","month","overdue"},new String[]{"All dates","Today","Next 7 days","Next 31 days","Overdue"});grouping();choose("sort","Sort",new String[]{"date","title"},new String[]{"Date","Title"});choose("calendarLayout","Calendar layout",new String[]{"agenda","day","week","month"},new String[]{"Agenda","Day","Week","Month"});calendarChoices();choose("density","Density",new String[]{"compact","comfortable"},new String[]{"Compact","Comfortable"});choose("theme","Widget theme",new String[]{"system","light","dark"},new String[]{"System","Light","Dark"});
         TextView alpha=label("Background transparency: "+NativeWidgetPolicy.number(config,"transparency",32)+"%");transparency=new SeekBar(themed);transparency.setMax(50);transparency.setProgress(NativeWidgetPolicy.number(config,"transparency",32));transparency.setContentDescription("Background transparency");transparency.setThumbTintList(ColorStateList.valueOf(palette.accent()));transparency.setProgressTintList(ColorStateList.valueOf(palette.accent()));section.addView(transparency,new LinearLayout.LayoutParams(-1,dp(48)));transparency.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){public void onProgressChanged(SeekBar b,int n,boolean user){alpha.setText("Background transparency: "+n+"%");}public void onStartTrackingTouch(SeekBar b){}public void onStopTrackingTouch(SeekBar b){}});
         section("Creation destinations");for(String kind:new String[]{"event","task","card","note"})destination(kind);
@@ -309,6 +322,7 @@ public class NativeWidgetConfigurationActivity extends Activity {
         }
         if(checks.containsKey("hideUnscheduled"))checks.get("hideUnscheduled").setVisibility("timeline".equals(selected("page"))?View.VISIBLE:View.GONE);
         if(checks.containsKey("groupLinkedTasks"))checks.get("groupLinkedTasks").setVisibility("board".equals(selected("page"))?View.VISIBLE:View.GONE);
+        if(checks.containsKey("showPriorityQuadrant"))checks.get("showPriorityQuadrant").setVisibility("notes".equals(selected("page"))?View.GONE:View.VISIBLE);
         Spinner spinner=spinners.get("calendarLayout");if(spinner==null)return;
         String current=selected("calendarLayout");if(current.isEmpty())current=NativeWidgetPolicy.text(config,"calendarLayout","week");
         // An older Overview agenda/month value displays Week but remains saved until the user chooses Today.
@@ -339,7 +353,7 @@ public class NativeWidgetConfigurationActivity extends Activity {
                 if(kinds.isEmpty())throw new IllegalArgumentException("Choose at least one supported item type.");
             }
             out.add("kinds",kinds);out.add("tagNames","notes".equals(selected("page"))?noteTags:workTags);
-            for(String key:List.of("includeUnassigned","showCompleted","groupLinkedTasks","hideUnscheduled"))
+            for(String key:List.of("includeUnassigned","showCompleted","groupLinkedTasks","hideUnscheduled","showPriorityQuadrant"))
                 out.addProperty(key,checks.get(key).isChecked());
             out.addProperty("transparency",transparency.getProgress());
             JsonObject destinations=new JsonObject();

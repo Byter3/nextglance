@@ -14,7 +14,9 @@ NextGlance brings Nextcloud calendars, tasks, Deck cards, notes and Collectives 
 | [Android](android/README.md) | Connect with Nextcloud Files or sign in through the browser. Add home-screen widgets from your launcher. | On your device, with saved views and background jobs for eligible reads and uploads. |
 | [Nextcloud app](web/DEPLOYMENT.md) | A server administrator installs the app. Open **NextGlance** from the Nextcloud app menu. | In your existing session, while connected to Nextcloud. |
 
-**Source version 0.6.64.** This revision includes Deck discussions and avatars, recurring event editing, Android background Calendar and Tasks sync improvements, and Windows Notes folder windows. The downloadable GitHub release is **0.6.56**. The release log identifies the locally packaged versions and their checksums. [Changes since 0.6.61](docs/RELEASE-NOTES-0.6.64.md) · [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Package history](docs/RELEASES.md)
+**Windows and Android 0.7.2** save eligible task and event changes on the device. If you move an ordinary event and then delete it, the upload queue keeps those actions in order. Check the cloud menu for pending changes or conflicts. Android can continue eligible interrupted checks while the app is closed. [Sync behavior and evidence](docs/RESPONSIVENESS-AND-UX.md#ordered-local-edits-on-android-and-windows)
+
+**Nextcloud app 0.7.1.** The Dependencies tab has one search for tasks and Deck cards and a full creation form for either direction. A delayed Deck reply triggers a targeted check before the app asks you to retry. Overview now offers a Priorities matrix alongside Timeline / Calendar. Set the urgency window in the main menu, mark important tasks and cards in Details, resize the Timeline columns, and jump to a task or card on the Board. The downloadable GitHub release is **0.6.56**. The release log identifies the locally packaged versions and their checksums. [Changes since 0.6.64](docs/RELEASE-NOTES-0.7.2.md) · [Published downloads](https://github.com/Byter3/nextglance/releases/tag/v0.6.56) · [Package history](docs/RELEASES.md)
 
 ## Work on NextGlance
 

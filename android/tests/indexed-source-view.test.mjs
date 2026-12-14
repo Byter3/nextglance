@@ -126,12 +126,14 @@ function storagePort() {
         return {revision}
       case 'patchRows':
         if(publishedStamp!==stamp)return {}
+        if(input.revision!==revision)throw stale()
         for(const row of input.changes) {
           if(row.record)rows.set(row.id,clone({...row,position:rows.get(row.id)?.position??rows.size}))
           else rows.delete(row.id)
         }
         revision=crypto.randomUUID()
         delete header.rowDigest
+        delete header.sourceRevision
         writes.push({kind:'patch',rows:input.changes.length})
         return {revision}
       default: assert.fail('Unexpected indexed operation')
@@ -159,12 +161,12 @@ function storagePort() {
   return {sourceView,durableSync,outbox,writes,operations,count:()=>afterCount,headlessPublication:()=>{stamp=crypto.randomUUID()}}
 }
 
-function mobile(port, {denials, online=false, readTimeline,readAll,readSourceAccess,primeDavState,davCheckpoint,cache,confirmSourceReads,metadataReady,launchHints,workspace=state.workspace}={}) {
+function mobile(port, {denials, online=false, readTimeline,readAll,readSourceAccess,primeDavState,davCheckpoint,cache,confirmSourceReads,metadataReady,launchHints,widgets,workspace=state.workspace}={}) {
   const archive=deferred(), history=deferred(), historyStarted=deferred(), counts={archiveReads:0,launchReads:0,launchWrites:0,archiveWrites:0,auth:0,history:0}
   const values = new Map()
   const metadata={workspace,revision:0,metadata:{ready:true},storage:{syncStatus:'synced'},deviceState:{}}
   const api = createMobileController({
-    launchHints,native:{sourceView:port.sourceView,durableSync:port.durableSync,confirmSourceReads,getSavedAccount:async()=>({account,authorizationMethod:'direct',readDenials:denials}),
+    launchHints,widgets,native:{sourceView:port.sourceView,durableSync:port.durableSync,confirmSourceReads,getSavedAccount:async()=>({account,authorizationMethod:'direct',readDenials:denials}),
       getAccount:async()=>{++counts.auth;return {account,authorizationMethod:'direct',capabilities:{davReadMode:'report',nativeEdits:'notes-dates-scheduling'}}}},
     cache:cache??{load:async key=>{
       if(key===cacheKey(account)) {++counts.archiveReads;return archive.promise}
@@ -345,6 +347,90 @@ test('10,000 indexed rows open offline and an ordinary task survives a process r
   reopened.close()
 })
 
+test('warm single-row receipts patch only their own rows and cannot overwrite a later publication',async()=>{
+  const port=storagePort(), index=createIndexedSourceView(port.sourceView)
+  await index.save(account,state)
+  const changed={...task,title:'Updated task'}
+  const start=performance.now()
+  assert.equal(await index.patch(account,[changed]),true)
+  const patchMs=performance.now()-start
+  assert.equal(await index.patch(account,[today],{deleted:true}),true)
+  assert.deepEqual(port.writes,[{kind:'generation',rows:10000},{kind:'patch',rows:1},{kind:'patch',rows:1}])
+  const fresh=createIndexedSourceView(port.sourceView)
+  const restored=await fresh.read(account,{from:now-day,to:now+day})
+  assert.deepEqual(restored.state.records.map(item=>item.title),[changed.title])
+  assert.equal(await fresh.patch(account,[{...changed,title:'Newer acknowledgement'}]),true)
+  await assert.rejects(index.patch(account,[task]),{code:'CANCELLED'})
+  assert.ok(Number.isFinite(patchMs))
+})
+
+test('an indexed writable Calendar admits ordinary widget captures before private history and restores its outbox',{timeout:3000},async t=>{
+  const port=storagePort(), target={...calendar,remote:{href:taskUrl}}
+  await createIndexedSourceView(port.sourceView).save(account,{...state,collections:[target],records:[today]})
+  const planner=deferred(),accountKey=cacheKey(account)
+  const config={version:1,widgetId:4,accountKey,generation:1,page:'calendar',scopeId:'all',sourceMode:'selected',collectionIds:[calendar.id],kinds:['event'],creationDefaults:{event:{collectionId:calendar.id}}}
+  const action={widgetId:4,accountKey,generation:1,action:'create',kind:'event'}
+  const device=mobile(port,{metadataReady:planner.promise,widgets:{consumeAction:async()=>({config,action})}})
+  t.after(()=>{planner.resolve();device.close()})
+  await device.open()
+  const ready=await until(device.api.getState,value=>value.queuedNativeOperations?.includes('createEvent'))
+  assert.equal(ready.collections.find(c=>c.id===calendar.id).localEdit,true)
+  assert.deepEqual(ready.nativeWriteSources,[])
+  assert.equal(ready.metadata.ready,false)
+  assert.equal(ready.deviceSync.restoring,true)
+  assert.deepEqual((await device.api.takeWidgetAction()).action,action)
+  const draft={collectionId:calendar.id,title:'A saved booking',start:today.start,end:today.end,requireRemote:false}
+  await assert.rejects(device.api.createEvent({...draft,attendees:[{email:'guest@example.test'}]}),{code:'UNAVAILABLE'})
+  await assert.rejects(device.api.createEvent({...draft,repeat:'daily'}),{code:'UNAVAILABLE'})
+  const local=await device.api.createEvent(draft)
+  assert.ok(local.records.some(row=>row.id===local.createdRecordId && row.title===draft.title))
+  assert.equal(port.outbox.size,1)
+  assert.equal(device.counts.archiveReads,0)
+  device.close()
+  const reopened=mobile(port)
+  t.after(reopened.close)
+  await reopened.open()
+  await until(reopened.api.getState,value=>value.records.some(row=>row.id===local.createdRecordId))
+  assert.equal(reopened.counts.archiveReads,0)
+})
+
+test('an indexed widget action rechecks identity, selection, generation and newly reported denials before local capture',{timeout:3000},async t=>{
+  const port=storagePort(),target={...calendar,remote:{href:taskUrl}},planner=deferred(),accountKey=cacheKey(account)
+  await createIndexedSourceView(port.sourceView).save(account,{...state,collections:[target],records:[today]})
+  const config={widgetId:4,accountKey,generation:1,page:'calendar',scopeId:'all',sourceMode:'selected',collectionIds:[calendar.id],kinds:['event']}
+  const action={widgetId:4,accountKey,generation:1,action:'create'}
+  const actions=[
+    {config,action:{...action,accountKey:'another'}},
+    {config:{...config,collectionIds:['outside']},action},
+    {config,action:{...action,generation:2}},
+    {config,action,readDenials:[{source:'calendar',code:'PERMISSION',collection:taskUrl}]},
+  ]
+  const device=mobile(port,{metadataReady:planner.promise,widgets:{consumeAction:async()=>actions.shift()}})
+  t.after(()=>{planner.resolve();device.close()})
+  await device.open()
+  await until(device.api.getState,value=>value.queuedNativeOperations?.includes('createEvent'))
+  for(let i=0;i<4;i++)await assert.rejects(device.api.takeWidgetAction(),{code:'WIDGET_UNAVAILABLE'})
+  assert.ok(!(await device.api.getState()).queuedNativeOperations?.includes('createEvent'))
+  assert.equal(device.counts.archiveReads,0)
+  assert.equal(port.outbox.size,0)
+})
+
+test('indexed Calendar capture rejects foreign DAV hosts, other accounts and saved permission denials',async t=>{
+  const draft={collectionId:calendar.id,title:'Do not save',start:today.start,end:today.end,requireRemote:false}
+  for(const [href,denials] of [[taskUrl,[{source:'calendar',code:'PERMISSION',collection:taskUrl}]],['https://other.example.test/cal/',[]]]){
+    const port=storagePort()
+    await createIndexedSourceView(port.sourceView).save(account,{...state,collections:[tasks,{...calendar,remote:{href}}],records:[task,today]})
+    await assert.rejects(createIndexedSourceView(port.sourceView).read({...account,username:'other'},{from:now-day,to:now+day}))
+    const device=mobile(port,{denials})
+    t.after(device.close)
+    await device.open()
+    const ready=await until(device.api.getState,value=>value.queuedNativeOperations?.includes('createTask'))
+    assert.ok(!ready.queuedNativeOperations.includes('createEvent'))
+    await assert.rejects(device.api.createEvent(draft),{code:'UNAVAILABLE'})
+    assert.equal(port.outbox.size,0)
+  }
+})
+
 test('saved revocations hide indexed rows and block the early local task destination',async t=>{
   const port=storagePort()
   assert.equal(await createIndexedSourceView(port.sourceView).save(account,{...state,records:[task,today]}),true)
@@ -400,6 +486,20 @@ test('mixed 10,000-record reopen reads the saved Space, browses offline, and pat
   assert.deepEqual(current.state.records.map(row=>row.title),[edit.title,today.title])
   await fresh.save(account,{...changed,records:changed.records.filter(row=>row!==edit)})
   assert.deepEqual(port.writes.at(-1),{kind:'generation',rows:1})
+})
+
+test('reopened indexed task and card previews retain native importance without reading private details',async()=>{
+  const port=storagePort(),board={id:'board',source:'deck',title:'Example board'}
+  const card={id:'card',source:'deck',collectionId:board.id,kind:'card',title:'Render review',tags:['High Priority'],tagDetails:[{id:'7',title:'High Priority',color:'#994422'}]}
+  const records=[{...task,priority:4},{...task,id:'approval',priority:7,tags:['High Priority']},card]
+  await createIndexedSourceView(port.sourceView).save(account,{...state,collections:[tasks,board],records})
+  const reopened=await createIndexedSourceView(port.sourceView).read(account,{from:now-day,to:now+day})
+  const byId=new Map(reopened.state.records.map(row=>[row.id,row]))
+  assert.equal(byId.get(task.id).priority,4)
+  assert.equal(byId.get('approval').priority,7)
+  assert.deepEqual(byId.get('approval').tags,['High Priority'])
+  assert.deepEqual(byId.get(card.id).tagDetails,card.tagDetails)
+  assert.ok(reopened.state.records.every(row=>!row.remote))
 })
 
 test('a fresh adapter can reuse an exact durable source revision without rehashing records',async()=>{
@@ -1001,6 +1101,32 @@ test('selected indexed items accept durable edits while planner restoration and 
   assert.equal(app.counts.archiveReads,0)
   planner.resolve();scoped.resolve(emptyWindow);app.close()
   await Promise.allSettled([resume,history])
+})
+
+test('a confirmed task deletion stays hidden when the next launch only has indexed display rows', {timeout:5000}, async t=>{
+  const port=storagePort(),href=taskUrl+task.id+'.ics'
+  const savedTask={...task,etag:'"reviewed"',identity:{source:'tasks',key:task.id,locator:href},
+    remote:{href,uid:task.id,raw:'BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:'+task.id+'\r\nEND:VTODO\r\nEND:VCALENDAR\r\n'}}
+  const saved={...state,records:[savedTask,today]}
+  await createIndexedSourceView(port.sourceView).save(account,saved)
+  const app=mobile(port)
+  t.after(()=>app.close())
+  await app.open()
+  await until(app.api.getState,s=>s.queuedNativeOperations?.includes('createTask'))
+  await app.api.readSavedRecordDetails({id:task.id})
+  const local=await app.api.deleteTask({id:task.id,expectedAccount:account,etag:savedTask.etag,requireRemote:false})
+  assert.ok(local.queuedNativeEditId)
+  assert.equal(local.records.some(item=>item.id===task.id),false)
+  app.close()
+  const receipt=port.outbox.get(local.queuedNativeEditId)
+  receipt.status='confirmed'
+  receipt.outcome={status:'confirmed',deleted:true,record:savedTask,collection:tasks}
+  const reopened=mobile(port)
+  t.after(()=>reopened.close())
+  await reopened.open()
+  const current=await until(reopened.api.getState,s=>!port.outbox.size&&!s.deviceSync.restoring)
+  assert.deepEqual(current.records.map(row=>row.id),[today.id])
+  assert.equal(reopened.counts.archiveReads,0)
 })
 
 test('private archive recovery offers allowed DAV rows for revision checks without a collection checkpoint',async t=>{

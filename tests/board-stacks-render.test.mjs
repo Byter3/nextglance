@@ -15,10 +15,11 @@ test('actual Board renders directional linked tasks once, expands selection and 
     const {default:Board}=await server.ssrLoadModule('/src/PlannerBoard.vue')
     const records=[{id:'deck',kind:'card',source:'deck',collectionId:'board',title:'Primary assignment',stackId:'todo',status:'To do'},
       {id:'input',kind:'task',source:'tasks',collectionId:'tasks',title:'Finished preparation',completed:true,status:'COMPLETED'},
-      {id:'output',kind:'task',source:'tasks',collectionId:'tasks',title:'After delivery',status:'NEEDS-ACTION'}]
+      {id:'output',kind:'task',source:'tasks',collectionId:'tasks',title:'After delivery',status:'NEEDS-ACTION',priority:3}]
     const props={records,collections:[{id:'board',source:'deck',title:'Board',stacks:[{id:'todo',title:'To do'},{id:'empty',title:'Empty status'}]},{id:'tasks',source:'tasks',title:'Tasks'}],relations:[{id:'a',type:'depends_on',fromId:'deck',toId:'input'},{id:'b',type:'depends_on',fromId:'output',toId:'deck'}],workflow:{},scopeId:'all',groupTasks:true,selectedId:'deck',colorFor:()=>'#123456',sourceColorFor:()=>'#abcdef'}
     const render=overrides=>renderToString(createSSRApp({render:()=>h(Board,{...props,...overrides})}))
     const html=await render({})
+    assert.match(html,/data-task-id="output"[^>]*>.*?aria-label="High Priority"/s)
     for(const title of ['Primary assignment','Finished preparation','After delivery'])assert.equal((html.match(new RegExp('>'+title+'<','g'))||[]).length,1,title+' must render once')
     assert.ok(html.indexOf('data-task-id="input"')<html.indexOf('data-record-id="deck"'))
     assert.ok(html.indexOf('data-task-id="output"')>html.indexOf('data-record-id="deck"'))

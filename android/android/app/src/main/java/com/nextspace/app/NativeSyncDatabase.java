@@ -247,6 +247,21 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             if (!entry.equals(saved) && !sameChecklistRequest(entry, saved)) throw invalidEntry();
             return previous;
         }
+        // Check the actual tail inside this admission transaction. An Activity
+        // snapshot cannot authorize skipping a concurrent edit or tombstone.
+        boolean deleting = deleting(entry);
+        JsonObject input = entry.getAsJsonObject("input");
+        String predecessor = input!=null && input.has("predecessorId") ? validId(field(input,"predecessorId")) : null;
+        long receipt = 0;
+        try (Cursor cursor = database.rawQuery("SELECT sequence,id,status FROM outgoing WHERE account=? AND target=? ORDER BY sequence DESC LIMIT 1",
+                new String[]{account,target})) {
+            if (cursor.moveToFirst()) {
+                if (isDeletion(database,cursor.getLong(0)) || "review".equals(cursor.getString(2)) ||
+                        (deleting || predecessor!=null) && !cursor.getString(1).equals(predecessor))
+                    throw failure("CONFLICT","This item already has a pending change. Check saved edits before continuing.");
+                if (predecessor!=null && "confirmed".equals(cursor.getString(2))) receipt = cursor.getLong(0);
+            } else if (deleting && predecessor != null) throw failure("CONFLICT","The saved item changed. Check its current version.");
+        }
         try (Cursor cursor = database.rawQuery("SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM outgoing WHERE account=?", new String[]{account})) {
             int capacity = entry.has("checklist") ? Math.max(MAX_PENDING_ENTRIES, 200) : MAX_PENDING_ENTRIES;
             if (!cursor.moveToFirst() || cursor.getLong(0) >= capacity || cursor.getLong(1) + payload.length > MAX_INTENT_BYTES)
@@ -260,7 +275,61 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
         values.put("status", "pending");
         long sequence = database.insertOrThrow("outgoing", null, values);
         writeParts(database, sequence, "entry", payload);
+        if (deleting) writeParts(database, sequence, "deleting", new byte[]{1});
+        if (receipt > 0) savePredecessor(database,receipt,sequence);
         return find(database, account, id);
+    }
+
+    private static boolean deleting(JsonObject entry) {
+        return entry.has("operation") && ("deleteTask".equals(entry.get("operation").getAsString()) ||
+                "deleteEvent".equals(entry.get("operation").getAsString()));
+    }
+
+    private static boolean isDeletion(SQLiteDatabase db, long sequence) {
+        try (Cursor cursor = db.rawQuery("SELECT 1 FROM outgoing_part WHERE sequence=? AND kind='deleting' AND offset=0",
+                new String[]{Long.toString(sequence)})) { return cursor.moveToFirst(); }
+    }
+
+    // Keep an immutable copy beside the next edit until its own acknowledgement.
+    // This also covers a process exit after the earlier receipt was adopted.
+    private static void savePredecessor(SQLiteDatabase db, long previous, long next) {
+        db.execSQL("INSERT INTO outgoing_part(sequence,kind,offset,bytes) SELECT ?,'predecessor',offset,bytes FROM outgoing_part WHERE sequence=? AND kind='outcome'",
+                new Object[]{next,previous});
+    }
+
+    private static void attachPredecessor(SQLiteDatabase db, JsonObject row) throws Exception {
+        var entry = row.getAsJsonObject("entry");
+        if (!entry.has("input") || !entry.getAsJsonObject("input").has("predecessorId")) return;
+        long sequence = row.get("sequence").getAsLong();
+        try (Cursor cursor = db.rawQuery("SELECT SUM(length(bytes)) FROM outgoing_part WHERE sequence=? AND kind='predecessor'",
+                new String[]{Long.toString(sequence)})) {
+            if (!cursor.moveToFirst() || cursor.getInt(0) == 0) return; // worker will require review
+            var proof = new JsonObject();
+            proof.add("id",entry.getAsJsonObject("input").get("predecessorId"));
+            proof.add("accountKey",entry.get("accountKey"));
+            proof.add("targetKey",entry.get("targetKey"));
+            proof.add("outcome",readParts(db,sequence,"predecessor",cursor.getInt(0)));
+            row.add("predecessor",proof);
+        }
+    }
+
+    private static long laterDeletion(SQLiteDatabase db, String account, long sequence) {
+        String sql = "SELECT q.sequence FROM outgoing q JOIN outgoing_part p ON p.sequence=q.sequence " +
+                "WHERE q.account=? AND q.target=(SELECT target FROM outgoing WHERE sequence=?) AND q.sequence>? AND p.kind='deleting' AND p.offset=0 LIMIT 1";
+        try (Cursor cursor = db.rawQuery(sql, new String[]{account,Long.toString(sequence),Long.toString(sequence)})) {
+            return cursor.moveToFirst() ? cursor.getLong(0) : 0;
+        }
+    }
+
+    private static void reviewDeletion(SQLiteDatabase db, long sequence) throws Exception {
+        var outcome = new JsonObject();
+        outcome.addProperty("status","review");
+        outcome.addProperty("code","CONFLICT");
+        byte[] bytes = checkedPayload(outcome);
+        String[] params = {Long.toString(sequence)};
+        db.delete("outgoing_part","sequence=? AND kind='outcome'",params);
+        writeParts(db,sequence,"outcome",bytes);
+        db.execSQL("UPDATE outgoing SET status='review',outcome_bytes=?,retry_at=0 WHERE sequence=?",new Object[]{bytes.length,sequence});
     }
 
     private static boolean sameChecklistRequest(JsonObject fresh, JsonObject saved) {
@@ -374,6 +443,7 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             var entry=row.getAsJsonObject("entry");
             var projected=new JsonObject();var display=new JsonObject();
             for(String field:java.util.List.of("id","accountKey"))display.add(field,entry.get(field));
+            if(deleting(entry))display.add("operation",entry.get("operation"));
             var optimistic=entry.getAsJsonObject("optimistic").deepCopy();
             if(optimistic.has("body")){
                 var content=optimistic.remove("body");
@@ -414,7 +484,12 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     }
 
     boolean currentWidgetEdits(String account,String revision)throws Exception{
-        return revision.equals(queueRevision(getReadableDatabase(),account));
+        return revision.equals(widgetEditRevision(account));
+    }
+
+    String widgetEditRevision(String account) throws Exception {
+        requireAccount(account);
+        return queueRevision(getReadableDatabase(),account);
     }
 
     QueueRead queue(String account, String knownRevision) throws Exception {
@@ -425,13 +500,26 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             JsonArray entries = new JsonArray();
             // Pending edits stay visible. Return confirmed receipts in bounded batches;
             // acknowledgement removes each adopted receipt before the next list.
-            String order = "CASE WHEN status='confirmed' THEN 1 ELSE 0 END, sequence";
+            // Both the Activity and native widgets must overlay later edits
+            // last, even if an earlier receipt is waiting for adoption.
+            String order = "sequence";
             int receiptBytes = 0;
             try (Cursor cursor = database.query("outgoing", ROW, "account=?", new String[]{account}, null, null, order)) {
                 while (cursor.moveToNext()) {
                     int size = cursor.getInt(4) + cursor.getInt(5);
                     if ("confirmed".equals(cursor.getString(1))) {
-                        if (receiptBytes + size > MAX_LIST_BYTES) break;
+                        if (receiptBytes + size > MAX_LIST_BYTES) {
+                            // Never expose a row just because its deletion
+                            // receipt falls outside this adoption batch.
+                            receiptBytes = MAX_LIST_BYTES;
+                            if (isDeletion(database,cursor.getLong(0))) {
+                                var tombstone = row(database,cursor);
+                                tombstone.remove("outcome");
+                                tombstone.addProperty("status","pending");
+                                entries.add(tombstone);
+                            }
+                            continue;
+                        }
                         receiptBytes += size;
                     }
                     entries.add(row(database, cursor));
@@ -493,7 +581,9 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
                 id = cursor.getString(0);
             }
             database.execSQL("UPDATE outgoing SET status='sending', drainer=?, attempts=attempts+1 WHERE account=? AND id=?", new Object[]{drainer, account, id});
-            return find(database, account, id);
+            var claim = find(database, account, id);
+            attachPredecessor(database,claim);
+            return claim;
         });
     }
 
@@ -524,6 +614,20 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
             database.update("outgoing", values, "sequence=?", new String[]{Long.toString(sequence)});
             database.delete("outgoing_part", "sequence=? AND kind='outcome'", new String[]{Long.toString(sequence)});
             writeParts(database, sequence, "outcome", payload);
+            if ("review".equals(values.getAsString("status"))) {
+                long deletion = laterDeletion(database,account,sequence);
+                if (deletion>0) reviewDeletion(database,deletion);
+            } else if ("confirmed".equals(values.getAsString("status"))) {
+                // Only the immediate predecessor can grant a new revision.
+                try (Cursor cursor = database.rawQuery("SELECT sequence,entry_bytes FROM outgoing WHERE account=? AND target=(SELECT target FROM outgoing WHERE sequence=?) AND sequence>? ORDER BY sequence LIMIT 1",
+                        new String[]{account,Long.toString(sequence),Long.toString(sequence)})) {
+                    if (cursor.moveToFirst()) {
+                        long next = cursor.getLong(0);
+                        var input = readParts(database,next,"entry",cursor.getInt(1)).getAsJsonObject("input");
+                        if (input!=null && input.has("predecessorId") && id.equals(field(input,"predecessorId"))) savePredecessor(database,sequence,next);
+                    }
+                }
+            }
             return null;
         });
     }
@@ -531,13 +635,24 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     boolean retry(String account, String id) throws Exception {
         requireAccount(account);
         validId(id);
-        return getWritableDatabase().update("outgoing", scheduled(), "account=? AND id=? AND status IN ('pending','review')", new String[]{account, id}) == 1;
+        return getWritableDatabase().update("outgoing", scheduled(), "account=? AND id=? AND status IN ('pending','review') " +
+                "AND NOT EXISTS (SELECT 1 FROM outgoing earlier WHERE earlier.account=outgoing.account AND earlier.target=outgoing.target " +
+                "AND earlier.sequence<outgoing.sequence AND earlier.status='review')",new String[]{account,id})==1;
     }
 
     boolean discard(String account, String id) throws Exception {
         requireAccount(account);
         validId(id);
-        return getWritableDatabase().delete("outgoing", "account=? AND id=? AND status IN ('pending','review')", new String[]{account, id}) == 1;
+        return transaction(database -> {
+            var row = find(database,account,id);
+            if (row==null || !java.util.Set.of("pending","review").contains(field(row,"status"))) return false;
+            long sequence = row.get("sequence").getAsLong();
+            if ("pending".equals(field(row,"status")) && row.get("mayHaveSent").getAsBoolean() && isDeletion(database,sequence))
+                throw failure("CONFLICT","This delete may already have reached Nextcloud. Verify it before discarding.");
+            if (laterDeletion(database,account,sequence)>0)
+                throw failure("CONFLICT","Review or discard the dependent deletion first.");
+            return database.delete("outgoing", "account=? AND id=? AND status IN ('pending','review')", new String[]{account, id}) == 1;
+        });
     }
 
     boolean acknowledge(String account, String id) throws Exception {
@@ -577,6 +692,7 @@ final class NativeSyncDatabase extends SQLiteOpenHelper implements NativeCacheFi
     private static JsonObject row(SQLiteDatabase database, Cursor cursor) throws Exception {
         long sequence = cursor.getLong(0);
         JsonObject result = new JsonObject();
+        result.addProperty("sequence",sequence);
         result.add("entry", readParts(database, sequence, "entry", cursor.getInt(4)));
         result.addProperty("status", cursor.getString(1));
         result.addProperty("attempts", cursor.getInt(2));

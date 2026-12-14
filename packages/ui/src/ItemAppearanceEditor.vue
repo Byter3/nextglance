@@ -3,7 +3,7 @@ import {taskCategoryOptions} from '@nextspace/core/known-tags.mjs'
 import {computed, nextTick, onBeforeUnmount, onMounted, ref, watch} from 'vue'
 import {Check, ChevronDown, LoaderCircle, Plus, Search, Tag, X} from 'lucide-vue-next'
 import type {Collection, RecordTag, Workspace, WorkspaceRecord} from '@nextspace/contracts'
-import {normalizeColor, recordTags, tagColorKey} from '@nextspace/core/record-presentation.mjs'
+import {normalizeColor, recordTags, tagAccent, tagColorKey} from '@nextspace/core/record-presentation.mjs'
 
 type AppearancePatch = {color?:string;tags?:string[];tagIds?:string[]}
 type TagColorChange = {title:string;color:string}
@@ -48,7 +48,12 @@ const filteredTags = computed(() => tagOptions.value.filter(tag => tag.title.toL
 const mayCreateTag = computed(() => (props.record.source !== 'deck'||Boolean(props.createNativeTag)) && Boolean(query.value.trim()) && query.value.trim().length <= (props.record.source==='deck'?100:200) && !/[\x00-\x1f]/.test(query.value) && !tagOptions.value.some(tag => tag.title.toLocaleLowerCase() === query.value.trim().toLocaleLowerCase()))
 function isTagSelected(tag:RecordTag){return props.record.source === 'deck' ? tagIds.value.includes(tag.id) : tags.value.includes(tag.title)}
 function savedTagColor(title:string){return normalizeColor(props.workspace?.properties?.['tag-colors']?.[tagColorKey(props.record.collectionId,title)]) || ''}
-function tagColor(tag:RecordTag){return normalizeColor(tag.color) || (props.record.source === 'tasks' ? normalizeColor(editing.value && Object.hasOwn(tagColorDraft.value,tag.title) ? tagColorDraft.value[tag.title] : savedTagColor(tag.title)) : undefined) || sourceColor.value}
+function tagColor(tag:RecordTag){
+  const taskColor = editing.value && Object.hasOwn(tagColorDraft.value,tag.title)
+    ? tagColorDraft.value[tag.title] : savedTagColor(tag.title)
+  return tagAccent(tag.title, normalizeColor(tag.color)
+    || (props.record.source === 'tasks' && normalizeColor(taskColor)) || sourceColor.value)
+}
 const displayedTags = computed(() => editing.value ? tagOptions.value.filter(isTagSelected).map(tag => ({...tag,color:tagColor(tag)})) : recordTags(props.record,props.workspace))
 const palette = ['#0082c9','#3975ce','#8b5bb1','#df4583','#e5534b','#d68b24','#d8bc46','#329b75','#657784']
 
@@ -179,7 +184,7 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
 </script>
 
 <template>
-  <section ref="root" class="item-appearance inline-appearance" aria-label="Item color and tags" @focusout="focusOutside" @keydown="escape">
+  <section ref="root" class="item-appearance inline-appearance" :class="{'compact-appearance':compact}" aria-label="Item color and tags" @focusout="focusOutside" @keydown="escape">
     <div class="inline-tags">
       <button class="tag-selector-trigger" type="button" aria-label="Choose tags" aria-haspopup="dialog" :aria-expanded="panel==='tags'" :disabled="locked" @click="open('tags')">
         <Tag :size="14"/>
@@ -191,7 +196,7 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
         <div class="tag-options" role="group" aria-label="Available tags">
           <div v-for="tag in filteredTags" :key="tag.id" class="tag-option-row">
             <label class="tag-option"><input type="checkbox" :checked="isTagSelected(tag)" :disabled="locked" @change="toggleTag(tag)"/><i :style="{backgroundColor:tagColor(tag)}"/><span>{{tag.title}}</span></label>
-            <template v-if="record.source==='tasks'&&isTagSelected(tag)&&saveTagColors">
+            <template v-if="record.source==='tasks'&&isTagSelected(tag)&&saveTagColors&&!tagAccent(tag.title)">
               <input class="tag-color-input" type="color" :value="tagColor(tag)" :aria-label="`Color for ${tag.title}`" :disabled="locked" @input="setTagColor(tag.title,($event.target as HTMLInputElement).value)"/>
               <button v-if="Object.hasOwn(tagColorDraft,tag.title)?tagColorDraft[tag.title]:savedTagColor(tag.title)" class="tag-color-reset" type="button" :aria-label="`Reset color for ${tag.title}`" :disabled="locked" @click="setTagColor(tag.title,'')"><X :size="12"/></button>
             </template>
@@ -203,8 +208,8 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
       </div>
     </div>
     <div class="appearance-title-row">
-      <button class="item-color-stripe" type="button" aria-label="Change item color" :aria-expanded="panel==='color'" aria-haspopup="dialog" :title="readOnly?'Item color': 'Change item color'" :disabled="locked" :style="{'--item-color':itemColor}" @click="open('color')"><span/></button>
-      <span v-if="compact" class="appearance-color-label">Item color</span><h2 v-else>{{record.title}}</h2>
+      <button class="item-color-stripe" type="button" aria-label="Change item color" :aria-expanded="panel==='color'" aria-haspopup="dialog" :title="readOnly?'Item color': 'Change item color'" :disabled="locked" :style="{'--item-color':itemColor}" @click="open('color')"><span/><template v-if="compact">Item color</template></button>
+      <h2 v-if="!compact">{{record.title}}</h2>
       <div v-if="panel==='color'" class="appearance-popover item-color-popover" role="dialog" aria-label="Item color" :aria-busy="saving||busy">
         <button class="source-default-color" type="button" :disabled="locked" @click="color='' "><i :style="{backgroundColor:sourceColor}"/>Use source color<Check v-if="!color" :size="14"/></button>
         <div class="item-color-palette" role="group" aria-label="Suggested item colors"><button v-for="swatch in palette" :key="swatch" type="button" :aria-label="`Use ${swatch}`" :aria-pressed="color===swatch" :disabled="locked" :style="{backgroundColor:swatch}" @click="color=swatch"><Check v-if="color===swatch" :size="15"/></button></div>
@@ -212,13 +217,21 @@ defineExpose({flush,hasDirty:() => dirty.value || saving.value || creatingTag.va
         <small class="popover-hint">Click away to save · Esc to cancel</small>
       </div>
     </div>
+    <slot/>
     <p v-if="!compact||saving||busy" class="appearance-source inspector-collection"><template v-if="!compact"><i :style="{backgroundColor:sourceColor}" title="Original source color"/>{{collection?.title||record.collectionTitle||'Source'}}</template><span v-if="saving||busy" class="appearance-save-status" role="status"><LoaderCircle :size="12" class="spinning"/>Saving…</span></p>
     <div v-if="shownError" class="appearance-error" role="alert"><span>{{shownError}}</span><div><button type="button" :disabled="locked" @click="flush(true)">Retry</button><button type="button" :disabled="saving||busy" @click="discard">Keep saved values</button></div></div>
   </section>
 </template>
 
 <style scoped>
-.appearance-color-label{align-self:center;font-size:12px;color:var(--muted)}
+.compact-appearance{display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px}
+.compact-appearance .inline-tags{min-width:0;max-width:100%;margin:0;position:static}
+.compact-appearance .appearance-title-row{position:static}
+.compact-appearance .item-color-stripe{align-items:center;gap:6px;min-height:28px;width:auto;flex:auto;margin:0;padding:3px 0;color:var(--muted);font-size:12px;white-space:nowrap}
+.compact-appearance .item-color-stripe span{width:11px;height:11px;min-height:0;align-self:center;border-radius:3px;box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--text) 25%,transparent)}
+.compact-appearance .appearance-popover{top:calc(100% - 10px)}
+.compact-appearance .appearance-source,.compact-appearance .appearance-error{flex-basis:100%}
+@media(pointer:coarse){.compact-appearance .tag-selector-trigger,.compact-appearance .item-color-stripe{min-height:44px}}
 .inline-appearance{position:relative;padding:0 0 16px;border:0;min-width:0}
 .inline-tags{position:relative;margin:0 0 13px}.tag-selector-trigger{display:flex;align-items:center;gap:7px;padding:3px 0;min-height:28px;max-width:100%;text-align:left;background:transparent;border:0;color:var(--muted)}.tag-selector-trigger>svg{flex:none}.tag-selector-trigger:disabled{opacity:1;cursor:default}.empty-tags{font-size:12px}.appearance-tags{display:flex;gap:5px;flex-wrap:wrap;min-width:0}.appearance-tag{display:inline-flex;align-items:center;gap:5px;max-width:100%;font-size:11px;line-height:1.4;padding:3px 7px;border:1px solid color-mix(in srgb,var(--tag-color) 50%,var(--border));background:color-mix(in srgb,var(--tag-color) 12%,var(--surface));color:var(--text);border-radius:7px;overflow-wrap:anywhere}.appearance-tag i{width:6px;height:6px;border-radius:50%;flex:none}
 .appearance-title-row{display:flex;align-items:stretch;position:relative;gap:10px;min-width:0}.appearance-title-row h2{margin:0;min-width:0;overflow-wrap:anywhere;line-height:1.35;flex:1;font-size:25px;font-weight:650}.item-color-stripe{display:flex;justify-content:center;flex:0 0 15px;width:15px;align-self:stretch;min-height:32px;margin-left:-4px;padding:3px 4px;border:0;background:transparent;border-radius:5px}.item-color-stripe span{width:5px;min-height:26px;align-self:stretch;background:var(--item-color);border-radius:3px}.item-color-stripe:hover:not(:disabled){background:var(--hover)}.item-color-stripe:disabled{opacity:1;cursor:default}.item-color-stripe:focus-visible,.tag-selector-trigger:focus-visible{outline:2px solid var(--primary);outline-offset:3px}

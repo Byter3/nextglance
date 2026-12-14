@@ -110,9 +110,12 @@ final class NativeWidgetDependencies {
     }
 
     private static String label(int prerequisites, int dependents, boolean accessible) {
-        String needs = prerequisites == 0 ? "" : prerequisites + (prerequisites == 1 ? " prerequisite" : " prerequisites");
-        String waiting = dependents == 0 ? "" : dependents + (accessible
-            ? dependents == 1 ? " item waiting for this item" : " items waiting for this item" : " waiting");
+        String needs = prerequisites == 0 ? "" : accessible
+            ? prerequisites + (prerequisites == 1 ? " prerequisite" : " prerequisites")
+            : "→| " + prerequisites;
+        String waiting = dependents == 0 ? "" : accessible
+            ? dependents + (dependents == 1 ? " item waiting for this item" : " items waiting for this item")
+            : "|→ " + dependents;
         if (needs.isEmpty()) return waiting;
         return waiting.isEmpty() ? needs : needs + " · " + waiting;
     }

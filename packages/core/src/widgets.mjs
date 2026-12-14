@@ -1,4 +1,5 @@
 /** Pure launcher-widget configuration and projections. No storage, UI or network. */
+import {nextPriorityChangeAt, priorityMarker} from './priorities.mjs'
 import {plannerAssignmentAndQueryMatch,scopeRecordIds,allRelations,isClosed,filterCompletedWork,boardColumns} from './planner.mjs'
 import {effectiveStatusMapping,mappedBoardColumns,unifiedStatus,filterUnifiedStatuses,statusMappingSpace} from './status-mapping.mjs'
 import {organizationMembership,organizationSourcePool,organizationTagKey,organizationTagOptions} from './organization-tags.mjs'
@@ -8,7 +9,7 @@ import {timelineSubtasks} from './subtasks.mjs'
 import {groupTimelineSubtaskRows} from './timeline-context.mjs'
 import {widgetCalendarGrid} from './widget-calendar.mjs'
 import {unscheduledRecords} from './unscheduled.mjs'
-import {itemColor,sourceColor} from './record-presentation.mjs'
+import {itemColor,sourceColor,tagAccent} from './record-presentation.mjs'
 import {widgetAppearance} from './theme-cache.mjs'
 import {notePreviewRuns} from './markdown.mjs'
 import {needsNotePreview,noteAttachments,noteColor,noteExcerpt,noteFolder,noteFolderPaths,collectionNoteFolder,validNoteFolder,selectNotes} from './notes-view.mjs'
@@ -45,6 +46,7 @@ export function normalizeWidgetConfig(input={},identity={}) {
   for(const kind of (page==='notes'?['note']:kinds)){const value=input.creationDefaults?.[kind];if(plain(value)&&id(value.collectionId))creationDefaults[kind]={collectionId:value.collectionId,...(kind==='card'&&id(value.stackId)?{stackId:value.stackId}:{})}}
   return {version:1,widgetId,accountKey,generation:input.generation??1,title:text(input.title,80)||pageTitle[page],page,
     ...(input.noteFolder!==undefined?{noteFolder:input.noteFolder}:{}),
+    ...(input.showPriorityQuadrant===true?{showPriorityQuadrant:true}:{}),
     ...(input.noteId?{noteId:input.noteId}:{}),
     scopeId:id(input.scopeId)?input.scopeId:'all',sourceMode:input.sourceMode==='selected'||list(input.collectionIds).length?'selected':'all',collectionIds:ids(input.collectionIds),
     kinds:[...new Set(Array.isArray(input.kinds)?input.kinds.filter(kind=>page==='notes'?kind==='note':kinds.includes(kind)):defaultKinds)].filter(kind=>page!=='board'||kind!=='event'),
@@ -61,16 +63,20 @@ export function normalizeWidgetConfig(input={},identity={}) {
 
 function dayAdd(value,count){const date=new Date(`${value}T12:00:00Z`);date.setUTCDate(date.getUTCDate()+count);return date.toISOString().slice(0,10)}
 
-function indexState(state, shareSelections = false) {
+function indexState(state, shareSelections = false, sourcesOnly = false) {
   const workspace=state?.workspace
   if(!workspace||!Array.isArray(workspace.spaces)||!Array.isArray(workspace.projects))return null
-  const records=uniqueRecords(state.records),collections=list(state.collections).filter(collection=>id(collection?.id)&&Object.values(kindSource).includes(collection.source))
+  const collections=list(state.collections).filter(collection=>id(collection?.id)&&Object.values(kindSource).includes(collection.source))
+  // My overview already includes every known source. Records, tags and
+  // contextual links cannot introduce another available destination there.
+  if(sourcesOnly)return {state,workspace,collections,scope:{id:'all',allowed:new Set(collections.map(collection=>collection.id))}}
+  const records=uniqueRecords(state.records)
   const membership=organizationMembership(workspace,records),relations=allRelations(workspace,records)
   return {state,workspace,records,collections,membership,relations,shareSelections}
 }
 function scopeCollections(index,scopeId) {
   const allowed=new Set(organizationSourcePool(index.workspace,scopeId,index.collections.map(collection=>collection.id)))
-  const recordIds=scopeRecordIds(index.workspace,index.records,scopeId,index.membership)
+  const recordIds=scopeRecordIds(index.workspace,index.records,scopeId,index.membership,index.relations)
   for(const record of index.records)if(recordIds.has(record.id)&&record.collectionId)allowed.add(record.collectionId)
   return {allowed,recordIds}
 }
@@ -86,7 +92,8 @@ function catalogFor(index,state,options) {
   const noteTags=new Map()
   for(const record of notes)for(const tag of list(record.fileTags)){
     const title=text(tag.title),key=organizationTagKey(title)
-    if(key)noteTags.set(key,{title,...(tag.color?{color:tag.color}:{})})
+    const color=tagAccent(title,tag.color)
+    if(key)noteTags.set(key,{title,...(color?{color}:{})})
   }
   const pools=new Map(spaces.map(space=>[space.id,scopeCollections(index,space.id)]))
   return {version:1,accountKey:options.accountKey,spaces,appearance:widgetAppearance(state),defaults:Object.fromEntries(pages.map(page=>[page,normalizeWidgetConfig({widgetId:1,accountKey:options.accountKey,page})])),
@@ -98,35 +105,51 @@ function catalogFor(index,state,options) {
     tags:organizationTagOptions(index.records,index.collections).map(tag=>({title:tag.title,...(tag.color?{color:tag.color}:{})}))}
 }
 
-function ranges(records,plans,relations,date) {
+function ranges(records,plans,relations,date,baseRanges) {
   const occupied=(start,end)=>{
     const first=date.day(start)
     if(!first)return {start:'',end:''}
-    if(!date.day(end)||Date.parse(end)<=Date.parse(start))return {start:first,end:first}
-    const last=validDay(end)?dayAdd(end,-1):date.day(new Date(Date.parse(end)-1).toISOString())
+    const until=typeof end==='string'?Date.parse(end):NaN
+    if(!Number.isFinite(until)||until<=Date.parse(start))return {start:first,end:first}
+    const last=validDay(end)?dayAdd(end,-1):date.day(new Date(until-1).toISOString())
     return {start:first,end:last<first?first:last}
   }
-  const result=new Map(records.map(record=>[record.id,record.kind==='event'?occupied(record.start,record.end):{start:date.day(record.start)||date.day(record.due),end:date.day(record.due)||date.day(record.start)}]))
+  const result=new Map()
+  for (const record of records) {
+    let range=baseRanges?.get(record)
+    if (!range) {
+      if (record.kind==='event') range=occupied(record.start,record.end)
+      else {
+        const start=date.day(record.start),due=date.day(record.due)
+        range={start:start||due,end:due||start}
+      }
+      baseRanges?.set(record,range)
+    }
+    result.set(record.id,range)
+  }
   const add=(recordId,start,end)=>{
     const previous=result.get(recordId)
     if(!previous)return
     const next=occupied(start,end)
     if(!next.start||!date.day(end)||Date.parse(end)<=Date.parse(start))return
     if(!previous.start)result.set(recordId,{...next,intervals:[next]})
-    else previous.intervals=[...(previous.intervals||[{start:previous.start,end:previous.end}]),next]
+    // Linked intervals belong only to this authorized selection. Never mutate
+    // a base range reused by a different Space, source set, or publication.
+    else result.set(recordId,{...previous,intervals:[...(previous.intervals||[{start:previous.start,end:previous.end}]),next]})
   }
   for(const plan of list(plans))add(plan.recordId,plan.start,plan.end)
   const events=new Map(records.filter(record=>record.kind==='event').map(record=>[record.id,record]))
   for(const edge of relations)if(edge.type==='scheduled_during')for(const [workId,eventId] of [[edge.fromId,edge.toId],[edge.toId,edge.fromId]]){const event=events.get(eventId);if(event)add(workId,event.start,event.end)}
   return result
 }
-function dateMatches(record,config,date,rangeMap) {
+function dateMatches(record,config,date,rangeMap,end) {
   if(config.dateRange==='all')return true
-  const due=date.day(record.due)
-  if(config.dateRange==='overdue')return record.kind!=='event'&&!isClosed(record)&&Boolean(due)&&due<date.today
+  if(config.dateRange==='overdue') {
+    const due=date.day(record.due)
+    return record.kind!=='event'&&!isClosed(record)&&Boolean(due)&&due<date.today
+  }
   const range=rangeMap.get(record.id)
   if(!range?.start)return config.page==='timeline' && !config.hideUnscheduled && record.kind!=='event'
-  const end=dayAdd(date.today,config.dateRange==='today'?1:config.dateRange==='week'?7:31)
   return (range.intervals||[range]).some(interval=>interval.start<end&&(interval.end||interval.start)>=date.today)
 }
 
@@ -143,8 +166,12 @@ function displayedRange(range, firstDay, endDay) {
   return scheduled
 }
 
-function contextFor(index,config,options,date,desktop=false) {
-  const unavailable=message=>({ok:false,message,config,records:[],collections:[],relations:[],settings:{},query:'',statusIds:[],boardGroupTasks:false,calendarMode:'week'})
+function unavailableContext(config,message) {
+  return {ok:false,message,config,records:[],collections:[],relations:[],settings:{},query:'',statusIds:[],boardGroupTasks:false,calendarMode:'week'}
+}
+
+function sourceContext(index,config,options) {
+  const unavailable=message=>unavailableContext(config,message)
   if(!config||config.accountKey!==options.accountKey)return unavailable('This widget belongs to an unavailable account. Open NextGlance to reconnect.')
   if(!index)return unavailable('Open NextGlance to load saved planner data.')
   if(config.scopeId!=='all'&&!index.workspace.spaces.some(space=>space.id===config.scopeId))return unavailable('This Space is no longer available. Edit this widget’s settings.')
@@ -164,18 +191,25 @@ function contextFor(index,config,options,date,desktop=false) {
     if(config.collectionIds.some(value=>!families.get(value)))return unavailable('A selected source is unavailable in this Space. Edit this widget’s settings.')
   }
   const collections=sourceCollections.filter(collection=>families.get(collection.id)===collection.source&&config.kinds.some(kind=>kindSource[kind]===collection.source))
-  const matchesSource=record=>families.get(record.collectionId)===record.source
-  const wantedTags=new Set(config.tagNames.map(organizationTagKey))
   const projects=list(index.workspace.projects).filter(project=>!project.archived&&(config.scopeId==='all'||project.spaceId===config.scopeId))
   if(config.projectIds.some(value=>!projects.some(project=>project.id===value)))return unavailable('A saved group is unavailable in this Space. Open widget settings to clear the group filter.')
-  const projectRecords=new Set(config.projectIds.flatMap(value=>[...scopeRecordIds(index.workspace,index.records,value,index.membership)]))
+  return {ok:true,collections,projects,recordIds,families}
+}
+
+function contextFor(index,config,options,date,desktop=false) {
+  const sources=sourceContext(index,config,options)
+  if(!sources.ok)return sources
+  const {collections,projects,recordIds,families}=sources
+  const matchesSource=record=>families.get(record.collectionId)===record.source
+  const wantedTags=new Set(config.tagNames.map(organizationTagKey))
+  const projectRecords=new Set(config.projectIds.flatMap(value=>[...scopeRecordIds(index.workspace,index.records,value,index.membership,index.relations)]))
   // Share only within a single publication, for the exact authorized sources.
   const notesPage=config.page==='notes'
   const sourceKey=JSON.stringify([notesPage,...families])
   let selection=index.rangeSelection
   if (!selection || selection.key!==sourceKey) {
     const records=index.records.filter(record=>recordIds.has(record.id)&&matchesSource(record)&&(notesPage?record.kind==='note':record.kind!=='note'))
-    selection={key:sourceKey,records,ranges:notesPage?new Map():ranges(records,index.workspace.plans,index.relations,date)}
+    selection={key:sourceKey,records,ranges:notesPage?new Map():ranges(records,index.workspace.plans,index.relations,date,index.baseRanges)}
     if(index.shareSelections) index.rangeSelection=selection
   }
   const rangeMap=index.shareSelections && isWorkTimeline(config.page)?new Map(selection.ranges):selection.ranges
@@ -188,9 +222,10 @@ function contextFor(index,config,options,date,desktop=false) {
   if(config.noteId)records=records.filter(record=>record.id===config.noteId)
   if(config.projectIds.length)records=records.filter(record=>projectRecords.has(record.id))
   if(wantedTags.size)records=records.filter(record=>(notesPage?list(record.fileTags).map(tag=>tag.title):[...list(record.tags),...list(record.tagDetails).map(tag=>tag.title)]).some(tag=>wantedTags.has(organizationTagKey(tag))))
-  if(config.noteId&&!records.length)return unavailable('This note is unavailable in this widget.')
+  if(config.noteId&&!records.length)return unavailableContext(config,'This note is unavailable in this widget.')
   const contextCandidates=records
-  records=filterUnifiedStatuses(records,settings.statusMapping,config.statusIds).filter(record=>dateMatches(record,config,date,rangeMap))
+  const end=dayAdd(date.today,config.dateRange==='today'?1:config.dateRange==='week'?7:31)
+  records=filterUnifiedStatuses(records,settings.statusMapping,config.statusIds).filter(record=>dateMatches(record,config,date,rangeMap,end))
   records=filterCompletedWork(records,index.relations,config.page,config.showCompleted)
   if(config.page==='board'&&config.groupLinkedTasks){
     const parents=records.filter(record=>record.kind==='card'),tasks=contextCandidates.filter(record=>record.kind==='task')
@@ -219,13 +254,24 @@ function contextFor(index,config,options,date,desktop=false) {
   else if(config.sort==='title')records=[...records].sort(compareTitle)
   else if(config.page==='timeline')records=orderTimelineRecords(records,index.relations,index.workspace.planner?.arrangements?.[config.scopeId]?.timelineRows)
   else records=[...records].sort((a,b)=>compare(rangeMap.get(a.id)?.start||'9999',rangeMap.get(b.id)?.start||'9999')||compare(String(a.start||a.due||''),String(b.start||b.due||''))||compareTitle(a,b))
-  return {ok:true,config,settings,records,collections,noteFolders,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
+  return {ok:true,config,priorityUrgencyHours:index.state.priorityUrgencyHours,settings,records,collections,noteFolders,relations:index.relations,query:config.query,statusIds:config.statusIds,boardGroupTasks:config.groupLinkedTasks,calendarMode:config.calendarLayout==='month'?'month':config.calendarLayout==='day'?'day':'week',rangeMap,date,scopeTitle:config.scopeId==='all'?'My overview':index.workspace.spaces.find(space=>space.id===config.scopeId).name,projects,membership:index.membership,workspace:index.workspace}
 }
 
 /** Unbounded current widget selection for snapshot projection and guarded action checks. */
 export function widgetPlannerContext(state,input,options={}) {
   const config=normalizeWidgetConfig(input),date=dates(options)
   return contextFor(indexState(state),config,options,date)
+}
+
+/** Recheck launch destinations without building a widget's display rows.
+ * A pinned note must still be visible under every saved filter. Other widgets
+ * can open for creation even when their current display selection is empty. */
+export function widgetCaptureContext(state,input,options={}) {
+  const config=normalizeWidgetConfig(input)
+  const context=config?.noteId
+    ?widgetPlannerContext(state,config,options)
+    :sourceContext(indexState(state,false,config?.scopeId==='all'),config,options)
+  return context.ok?{ok:true,collections:context.collections}:{ok:false,collections:[],message:context.message}
 }
 
 const timelineHorizon=config=>config.page==='overview'?(config.calendarLayout==='day'?1:7):config.dateRange==='month'?31:config.dateRange==='today'?1:7
@@ -259,7 +305,8 @@ function row(record,context,extras={}) {
   const offset=range?.start?(Date.parse(`${range.start}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000:0
   const end=range?.end?(Date.parse(`${range.end}T12:00:00Z`)-Date.parse(`${date.today}T12:00:00Z`))/86400000+1:offset+1
   const timeline={offset:Math.max(0,Math.min(100,offset/horizon*100)),length:range?.start?Math.max(0,Math.min(horizon,end)-Math.max(0,offset))/horizon*100:0}
-  return {type:'item',id:`record:${record.id}`,recordId:record.id,title:text(record.title,500),subtitle,color:itemColor(record,collections),kind:record.kind,source:record.source,collectionId:record.collectionId,completed:record.completed===true,depth:0,dateLabel,...rowPresentation(record,context,range,sourceTitle),...(dateKey?{dateKey}:{}),
+  const marker=priorityMarker(record,Date.parse(date.instant),context.priorityUrgencyHours,context.config.showPriorityQuadrant,date.timeZone)
+  return {type:'item',...(marker?{priorityMarker:marker}:{}),id:`record:${record.id}`,recordId:record.id,title:text(record.title,500),subtitle,color:itemColor(record,collections),kind:record.kind,source:record.source,collectionId:record.collectionId,completed:record.completed===true,depth:0,dateLabel,...rowPresentation(record,context,range,sourceTitle),...(dateKey?{dateKey}:{}),
     ...(typeof record.start==='string'?{start:record.start}:{}),...(typeof record.end==='string'?{end:record.end}:{}),...(typeof record.due==='string'?{due:record.due}:{}),...(record.allDay?{allDay:true}:{}),...(status?{statusId:status.id,statusLabel:status.title}:{}),...(range?.start?{rangeStartDay:range.start,rangeEndDay:range.end||range.start}:{}),...(['timeline','overview'].includes(context.config.page)?{timeline}:{}),...extras}
 }
 function nativeBoardStatuses(context) {
@@ -584,6 +631,24 @@ function snapshot(index,input,options,date,desktop=false) {
       base.calendarGrid.timed=base.calendarGrid.timed.slice(0,rowLimit*7);base.calendarGrid.allDay=base.calendarGrid.allDay.slice(0,rowLimit)
     }
     if(config.page==='calendar'&&config.calendarLayout==='month')base.month=month(context)
+    const presented = new Map()
+    for (const row of [...base.rows,...(base.month?.itineraryRows || [])]) {
+      if (row.recordId) presented.set(row.recordId,row.priorityMarker)
+    }
+    if (base.calendarGrid) {
+      for (const block of [...base.calendarGrid.allDay,...base.calendarGrid.timed]) {
+        const marker = presented.get(block.recordId)
+        if (marker) block.priorityMarker = marker
+      }
+    }
+    if (config.showPriorityQuadrant) {
+      const now = Date.parse(date.instant)
+      for (const record of context.records) {
+        if (!presented.has(record.id)) continue
+        const next = nextPriorityChangeAt(record,now,context.priorityUrgencyHours,date.timeZone)
+        if (next !== null && (base.nextPriorityChangeAt === undefined || next < base.nextPriorityChangeAt)) base.nextPriorityChangeAt = next
+      }
+    }
     if(!base.totalCount)base.message='No items match this widget’s filters.'
   }
   if(context.ok) {
@@ -610,14 +675,37 @@ export function projectWidgetPublication(state,configs,options={}) {
 }
 export function projectFloatingWindows(state,configs,options={}){const index=indexState(state,list(configs).length>1),date=dates(options);return list(configs).map(config=>snapshot(index,config,options,date,true))}
 
+/** Worker-local projection over immutable snapshots. Retain neither replaced
+ * snapshots nor removed rows. Unchanged rows can share their date conversions.
+ * Actions must still call validateWidgetIntent with the current source state. */
+export function createFloatingProjector() {
+  let account,zone,baseRanges,indexes
+  return (state,configs,options={})=>{
+    const date=dates(options)
+    if (!baseRanges || options.accountKey!==account || date.timeZone!==zone) {
+      account=options.accountKey
+      zone=date.timeZone
+      indexes=new WeakMap()
+      baseRanges=new WeakMap()
+    }
+    let index=indexes.get(state)
+    if (!index) {
+      index=indexState(state,true)
+      if (index) {index.baseRanges=baseRanges;indexes.set(state,index)}
+    }
+    return list(configs).map(config=>snapshot(index,config,options,date,true))
+  }
+}
+
 /** Re-derive current scope. A historical launcher snapshot is never action authority. */
 export function validateWidgetIntent(intent,input,state,options={}) {
   const config=normalizeWidgetConfig(input),fail=message=>({ok:false,message})
   if(!plain(intent)||!config||intent.widgetId!==config.widgetId||intent.accountKey!==config.accountKey||options.accountKey!==config.accountKey||intent.generation!==config.generation)return fail('This widget action is out of date. Reopen or configure the widget.')
   if(!['open','create','item','date'].includes(intent.action))return fail('This widget action is unavailable.')
-  const context=widgetPlannerContext(state,config,options)
+  const launch=intent.action==='create'||intent.action==='open'
+  const context=launch?widgetCaptureContext(state,config,options):widgetPlannerContext(state,config,options)
   if(!context.ok)return fail(context.message)
-  const result={ok:true,action:intent.action,page:config.page,scopeId:config.scopeId,config,context}
+  const result={ok:true,action:intent.action,page:config.page,scopeId:config.scopeId,config,...(launch?{}:{context})}
   if(intent.action==='item'){
     if(!id(intent.recordId)||!context.records.some(record=>record.id===intent.recordId))return fail('This item is no longer visible in this widget. Open NextGlance to review its sources or filters.')
     result.recordId=intent.recordId

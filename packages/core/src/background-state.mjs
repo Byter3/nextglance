@@ -17,8 +17,13 @@ export function reuseUnchangedState(previous,next){
   const result={...next}
   for(const field of ['records','collections']){
     if(previous[field]===next[field])continue
-    const byId=new Map(previous[field].map(item=>[item.id,item]))
-    const items=next[field].map(item=>share(byId.get(item.id),item))
+    // Most native saves replace a single row in place. Index only on a reorder.
+    let byId
+    const items=next[field].map((item,i)=>{
+      if(previous[field][i]?.id===item.id)return share(previous[field][i],item)
+      byId??=new Map(previous[field].map(row=>[row.id,row]))
+      return share(byId.get(item.id),item)
+    })
     result[field]=items.length===previous[field].length&&items.every((item,index)=>item===previous[field][index])?previous[field]:items
   }
   for(const key of Object.keys(next))if(key!=='records'&&key!=='collections')result[key]=share(previous[key],next[key])
@@ -61,9 +66,47 @@ function recordMap(records,normalize,rank=(original,record)=>original.id===recor
 }
 
 /** A late network response must not replace a newer local edit or editor draft. */
+function sameRegistry(a,b){
+  return a===b||a.length===b.length&&a.every((row,i)=>row.id===b[i].id&&row.source===b[i].source&&row.key===b[i].key)
+}
+
+// Same-order native snapshots can be reconciled in one pass. Any ambiguity
+// (including an ID remap, duplicate or unnormalised edge) uses the full merge.
+function alignedRows(before,current,incoming,protectedIds){
+  const count=incoming.records.length,registry=incoming.workspace.identities
+  if(count!==before.records.length||count!==current.records.length||
+    [before,current,incoming].some(s=>Object.keys(s.recordIdAliases||{}).length||!sameRegistry(s.workspace.identities,registry))||
+    incoming.statuses.some(s=>s.permissionDenied||s.revokedCollectionIds?.length))return
+  const sources=new Map()
+  for(const entry of registry){
+    let keys=sources.get(entry.source)
+    if(!keys)sources.set(entry.source,keys=new Set())
+    if(keys.has(entry.key))return
+    keys.add(entry.key)
+  }
+  const seen=new Set(),pending=new Set(protectedIds),rows=[]
+  const duplicate=list=>Array.isArray(list)&&list.length>1&&new Set(list).size!==list.length
+  for(let i=0;i<count;i++){
+    const row=incoming.records[i],live=current.records[i],base=before.records[i]
+    if(row.id!==base.id||row.id!==live.id||seen.has(row.id))return
+    seen.add(row.id)
+    if(duplicate(row.nativeDependencies)||duplicate(row.nativeDependents)||duplicate(row.nativeRelatedIds)||
+       duplicate(live.nativeDependencies)||duplicate(live.nativeDependents)||duplicate(live.nativeRelatedIds)||
+       duplicate(base.nativeDependencies)||duplicate(base.nativeDependents)||duplicate(base.nativeRelatedIds))return
+    rows.push(pending.has(row.id)||!equal(live,base)?live:row)
+  }
+  return rows
+}
+
 export function mergeBackgroundState(before,current,incoming,protectedIds=[],{reuseUnchanged=false}={}) {
   if(account(current)!==account(before)||account(incoming)!==account(before))return {state:reuseUnchanged?current:copy(current),conflicts:[]}
   if(incoming.revision<current.revision)return {state:reuseUnchanged?current:copy(current),conflicts:[]}
+  const aligned=reuseUnchanged&&alignedRows(before,current,incoming,protectedIds)
+  if(aligned){
+    const merged=mergeWorkspaces(before.workspace,current.workspace,incoming.workspace,{reuseUnchanged:true})
+    const workspace=merged.conflicts.length?alignWorkspaceIdentities(current.workspace,incoming.workspace):merged.workspace
+    return {state:reuseUnchangedState(current,{...incoming,records:aligned,workspace}),conflicts:merged.conflicts}
+  }
   const ids=canonicalRecordIds(before,current,incoming)
   const stableIds=Object.keys(ids.aliases).length===0
   const originalProtected=new Set(protectedIds),protectedSet=new Set(protectedIds.map(ids.resolve))

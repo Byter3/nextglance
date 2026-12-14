@@ -1,6 +1,6 @@
 import {collectionNoteFolder as categoryOf} from '@nextspace/core/notes-view.mjs'
 import {randomUUID} from 'node:crypto'
-import {widgetPlannerContext} from '@nextspace/core/widgets.mjs'
+import {widgetCaptureContext} from '@nextspace/core/widgets.mjs'
 import {organizationSourcePool} from '@nextspace/core/organization-tags.mjs'
 import {creationRequiresRemote} from '@nextspace/core/view-updates.mjs'
 import {allRelations,scopeRecordIds} from '@nextspace/core/planner.mjs'
@@ -16,14 +16,14 @@ const live=(state,source)=>canWriteNativeSource({source,connected:state.connecti
 
 // Only picker fields cross the child bridge. Native DAV bodies, locators, and unrelated notes stay in the host.
 export function captureOptions(state,{config,item,scopeId,options}) {
-  const view=config?widgetPlannerContext(state,config,options):null
+  const view=config?widgetCaptureContext(state,config,options):null
   if(config&&!view.ok)throw Error(view.message)
   const kinds=config?.kinds||Object.keys(sources), scope=config?.scopeId??scopeId??'all'
   const project=state.workspace.projects.find(p=>p.id===scope&&!p.archived)
   const category=state.workspace.categories.find(c=>c.id===scope)
   const spaceId=project?.spaceId||category?.spaceId||scope
   const space=state.workspace.spaces.find(s=>s.id===spaceId)
-  if(scope!=='all' && !space && !(spaceId==='all'&&(category||project)))throw Error('This window’s Space or group is unavailable. Close this window and pop out the item from an available Space.')
+  if(scope!=='all' && !space && !(spaceId==='all'&&(category||project)))throw Error('This windowâ€™s Space or group is unavailable. Close this window and pop out the item from an available Space.')
   let scoped=view?.collections||state.collections
   if(!config && scope!=='all'){
     const permitted=new Set(organizationSourcePool(state.workspace,spaceId,state.collections.map(c=>c.id)))
@@ -85,7 +85,7 @@ export function checkedCapture(draft,context) {
   const fields={title:title.trim(),collectionId:collectionId||undefined,requireRemote}
   if(kind==='note')Object.assign(fields,{content,category,tagIds,newTags})
   if(kind==='task')Object.assign(fields,{description:content,start,due,tags})
-  if(kind==='card')Object.assign(fields,{description:content,start,due,stackId,assignToMe})
+  if(kind==='card')Object.assign(fields,{description:content,start,due,stackId,assignToMe,...(draft.highPriority===true?{highPriority:true}:{})})
   if(kind==='event')Object.assign(fields,{description:content,start,end,allDay,location,reminders,busy,repeat,attendees,tags})
   return {method:operations[kind],fields,links}
 }

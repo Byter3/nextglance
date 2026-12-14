@@ -50,3 +50,24 @@ export function workCompletionVisible(record, days, now, showCancelled = false) 
   const completed = typeof record.completedAt === 'string' ? Date.parse(record.completedAt) : NaN
   return !Number.isFinite(completed) || completed >= now - retention * DAY
 }
+
+// Selection uses the civil day and an inclusive elapsed retention cutoff.
+// The minute clock itself still drives current-time indicators and priorities.
+export function completionSelectionClock(records, days, now, previous) {
+  const at = +now
+  const day = now.toDateString()
+  const offset = now.getTimezoneOffset()
+  if (previous && previous.records === records && previous.days === days &&
+      previous.day === day && previous.offset === offset &&
+      at >= previous.at && at <= previous.validThrough) return previous
+  let validThrough = Infinity
+  if (days > 0) {
+    for (const row of records) {
+      if (!row.completed || (row.kind !== 'task' && row.kind !== 'card') ||
+          typeof row.completedAt !== 'string') continue
+      const expiry = Date.parse(row.completedAt) + days * DAY
+      if (expiry >= at && expiry < validThrough) validThrough = expiry
+    }
+  }
+  return {records, days, at, day, offset, validThrough}
+}

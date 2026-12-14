@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {createPlannerWorkspace,plannerSettings,boardColumns} from '@nextspace/core/planner.mjs'
 import {validateWorkspace} from '@nextspace/core/planner-schema.mjs'
-import {defaultStatusMapping,statusSourceKey,nativeStatusKey,statusSourceOptions,mappedBoardColumns,statusMoveTargets,UNMAPPED_COLUMN} from '@nextspace/core/status-mapping.mjs'
+import {defaultStatusMapping,statusSourceKey,nativeStatusKey,statusSourceOptions,mappedBoardColumns,statusMoveTargets,createStatusMoveTargetLookup,UNMAPPED_COLUMN} from '@nextspace/core/status-mapping.mjs'
 
 const collections=[
   {id:'board-a',source:'deck',title:'Freelance',stacks:[{id:'a-todo',title:'Ideas'},{id:'a-doing',title:'Animating'},{id:'a-review',title:'Client review'}]},
@@ -43,6 +43,46 @@ test('compatible move targets belong to the item’s own source and preserve amb
   assert.deepEqual(statusMoveTargets(records[0],UNMAPPED_COLUMN,mapping,collections),[])
   assert.equal(statusMoveTargets(records[0],'done',mapping,collections)[0].completed,true)
   assert.equal(statusMoveTargets(records[0],'done',mapping,collections)[0].stackId,undefined)
+})
+
+test('Board move choices recheck the native source, stack and saved edit permission',()=>{
+  const sources=structuredClone(collections)
+  sources.push({id:'board-a',source:'tasks',title:'Another list'})
+  const mapping=mapped()
+  mapping.assignments[statusSourceKey('tasks','board-a','IN-PROCESS')]='doing'
+  mapping.assignments[statusSourceKey('deck','board-a','deleted-stack')]='doing'
+  const lookup=createStatusMoveTargetLookup(mapping,sources)
+  const item=records[0]
+  assert.deepEqual(lookup(item,'doing').map(target=>target.stackId),['a-doing','a-review'])
+  assert.deepEqual(lookup({...records[3],collectionId:'board-a'},'doing').map(target=>target.status),['IN-PROCESS'])
+  assert.deepEqual(lookup({...item,readonly:true},'doing'),[])
+  sources[0].readonly=true
+  assert.deepEqual(lookup(item,'doing'),[])
+  assert.deepEqual(lookup({...item,readonly:true},'doing',true).map(target=>target.stackId),['a-doing','a-review'])
+  assert.deepEqual(lookup(item,'doing'),[],'Queued permission applies to one call only')
+  assert.deepEqual(lookup({...item,collectionId:'missing'},'doing',true),[])
+  assert.deepEqual(lookup(item,UNMAPPED_COLUMN,true),[])
+  sources[0].stacks.pop()
+  const confirm=createStatusMoveTargetLookup(mapping,sources)
+  assert.deepEqual(confirm(item,'doing',true).map(target=>target.stackId),['a-doing'])
+  assert.equal(confirm(item,'done',true)[0].completed,true)
+})
+
+test('rendering 40 Unified Board movement controls reuses the 80-assignment reverse map',t=>{
+  const boards=Array.from({length:8},(_,i)=>({source:'deck',id:'board-'+i,stacks:['todo','doing','cancelled'].map(id=>({id,title:id}))}))
+  const sources=[...boards,...Array.from({length:12},(_,i)=>({source:'tasks',id:'list-'+i}))]
+  const mapping=defaultStatusMapping(sources)
+  for(const board of boards)for(const stack of board.stacks)mapping.assignments[statusSourceKey('deck',board.id,stack.id)]=stack.id
+  const rows=[...sources,...sources].map(({source,id},i)=>source==='deck'?card(String(i),id,'todo'):task(String(i),'NEEDS-ACTION',{collectionId:id}))
+  const columns=[UNMAPPED_COLUMN,...mapping.columns.map(column=>column.id)]
+  assert.equal(Object.keys(mapping.assignments).length,80)
+  const lookup=createStatusMoveTargetLookup(mapping,sources)
+  const parse=t.mock.method(JSON,'parse')
+  for(const row of rows){
+    assert.ok(columns.some(id=>lookup(row,id).length))
+    for(const id of columns)if(id!==UNMAPPED_COLUMN)assert.equal(lookup(row,id).length,1)
+  }
+  assert.equal(parse.mock.callCount(),0,'Never reparse assignment keys for individual options')
 })
 
 test('native completion/cancellation wins over an old stack or missing completed flag',()=>{

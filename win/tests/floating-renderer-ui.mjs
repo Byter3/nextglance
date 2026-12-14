@@ -24,7 +24,7 @@ state.workspace.relations.push({id:'approval-needs-references',type:'depends_on'
 state.workspace.relations.push({id:'cut-after-notes',type:'depends_on',fromId:'card-mine',toId:due.id})
 state.records.find(row=>row.id==='card-mine').stackId='stack-review'
 state.workspace.relations.push({id:'rough-cut-booking',type:'scheduled_during',fromId:'card-mine',toId:'event-review'})
-const server=await createServer({configFile:path.join(root,'win/vite.config.ts'),server:{host:'127.0.0.1',port:0},logLevel:'error'})
+const server=await createServer({configFile:path.join(root,'win/vite.config.ts'),server:{host:'127.0.0.1',port:0,strictPort:false},logLevel:'error'})
 const dataset=(page,options={},folded=[])=>{
   const config=floatingWindowConfig({title:'Production · '+page[0].toUpperCase()+page.slice(1),scopeId:'all',page,options:{theme:'dark',transparency:43,...options}},key)
   if(folded.length)config.collapsedListGroups=folded
@@ -101,6 +101,14 @@ try {
   assert.ok(await page.locator('.rail .session').count())
   const approval=work('Approval milestone')
   assert.equal(await approval.locator('.bar,.milestone,.session').count(),0)
+  const directions=locator=>locator.locator('.relation-count').evaluateAll(nodes=>nodes.map(el=>[
+    el.querySelector('svg')?.dataset.direction,el.textContent.trim(),el.title,el.getAttribute('aria-label')]))
+  const incoming=['incoming','1','Incoming · 1 prerequisite','Incoming · 1 prerequisite']
+  const outgoing=['outgoing','1','Outgoing · 1 dependent','Outgoing · 1 dependent']
+  assert.deepEqual(await directions(approval),[incoming,outgoing])
+  assert.deepEqual(await directions(work('Collect reference material')),[outgoing])
+  assert.deepEqual(await directions(work('Edit the opening sequence')),[incoming])
+  assert.notEqual(await approval.locator('.dependency-icon path').first().getAttribute('d'),await approval.locator('.dependency-icon path').last().getAttribute('d'))
   const edge=(from,to)=>page.locator(`.connector[data-from="${from}"][data-to="${to}"]`)
   await edge('task-undated','task-approval').waitFor()
   await edge('task-approval',due.id).waitFor()
@@ -151,6 +159,40 @@ try {
   assert.ok(await page.locator('.list .item').count())
   await groupToggle.click()
   await todayGroup.getByText('Prepare review notes',{exact:true}).waitFor()
+  // Whole projection payloads are cloned over IPC. Unchanged groups should
+  // retain keyboard focus while a different group updates or disappears.
+  const peer=page.locator('.list .item').filter({hasNotText:due.title}).first()
+  await peer.focus()
+  const oldTitle=due.title
+  due.title='Review the new cut'
+  await show(dataset('list'))
+  await todayGroup.getByText(due.title,{exact:true}).waitFor()
+  assert.equal(await todayGroup.getByText(oldTitle,{exact:true}).count(),0)
+  assert.equal(await peer.evaluate(node=>node===document.activeElement),true)
+  await todayGroup.getByText(due.title,{exact:true}).click()
+  assert.equal((await readIntents()).at(-1),due.id)
+  const beforeDeletion=state.records
+  state.records=beforeDeletion.filter(record=>record!==due)
+  await show(dataset('list'))
+  assert.equal(await page.getByText(due.title,{exact:true}).count(),0)
+  state.records=beforeDeletion
+  due.title=oldTitle
+  due.priority=2
+  await page.setViewportSize({width:920,height:560})
+  const defaultMarker=page.getByRole('img',{name:'High Priority',exact:true})
+  await show(dataset('list'))
+  await defaultMarker.first().waitFor()
+  assert.equal(await defaultMarker.first().locator('svg.priority-flag').count(),1)
+  assert.equal(await defaultMarker.first().textContent(),'')
+  for(const view of ['list','board','timeline','calendar']){
+    await show(dataset(view,{showPriorityQuadrant:true,kinds:['task','card','event'],dateRange:'week'}))
+    const marker=page.getByRole('img',{name:'Focus now',exact:true}).first()
+    await marker.waitFor()
+    assert.equal(await marker.getAttribute('title'),'Focus now',view)
+    assert.equal(await marker.locator('rect').count(),4,view)
+    assert.equal(await marker.locator('rect:not([fill="none"])').count(),1,view)
+    assert.equal(await defaultMarker.count(),0,view)
+  }
   assert.deepEqual(errors,[])
   console.log('Passed floating Calendar, work geometry, undated dependency arrows, persistent subtask and List group controls, chart controls, source status columns and responsive surface checks.')
 } finally {await browser?.close();await server.close()}

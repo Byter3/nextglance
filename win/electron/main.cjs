@@ -1,4 +1,6 @@
-const { app, BrowserWindow, ipcMain, shell, safeStorage, dialog, session, Tray, Menu, screen, nativeTheme } = require('electron')
+const { app, BrowserWindow, ipcMain:electronIpc, shell, safeStorage, dialog, session, Tray, Menu, screen, nativeTheme } = require('electron')
+const {actionHandlers}=require('./ipc-feedback.cjs')
+const ipcMain=actionHandlers(electronIpc)
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
 const { randomUUID } = require('node:crypto')
@@ -9,6 +11,7 @@ const { safeUrl, trustedSender, LoginFlowRegistry, deniedSource } = require('./s
 const { OperationLanes } = require('./operation-lanes.cjs')
 const { createPageHandlers, removeDeniedPage } = require('./pages.cjs')
 const { createCalendarDeleteHandler } = require('./calendar-delete.cjs')
+const {createNativeActions}=require('./native-actions.cjs')
 const { createTaskDeleteHandler } = require('./task-delete.cjs')
 const { createDeckCommentsHandler } = require('./deck-comments.cjs')
 const {refreshEditRecord} = require('./edit-review.cjs')
@@ -17,7 +20,10 @@ const { CalendarScheduler } = require('./scheduling.cjs')
 const { migrateDeckNoteLinks } = require('./note-link-migration.cjs')
 const { createViewPreferenceHandlers } = require('./view-preferences.cjs')
 const {sendNoteCapture} = require('./note-capture.cjs')
-const { createNativeEditQueue, projectNativeEdits, publicNativeEditStatus } = require('./native-edit-queue.cjs')
+const { createNativeEditQueue, publicNativeEditStatus } = require('./native-edit-queue.cjs')
+const {davOperations,eligibleDavEdit,prepareDavEdit,sendDavEdit}=require('./dav-edits.cjs')
+const {createPublicationReader}=require('./publication.cjs')
+const readPublication=createPublicationReader()
 
 configureProfile(app)
 const testMode = !app.isPackaged && process.env.NEXTSPACE_TEST_MODE === '1'
@@ -26,6 +32,7 @@ let validateNoteFolder, validateNoteTagSelection
 let notePreviews
 let WorkspaceStore, accountScope, atomicWriteJson, NextcloudClient, beginLoginFlow, pollLoginFlow, calendarInterval, createPlannerWorkspace, createEmptyState, normalizeEventDetails, adoptCalendarSeriesEdit, normalizeEventAttendees, normalizeEventParticipation, taskCreationOptions, ViewPreferencesClient
 let taskDeleteOperation
+let priorityUrgencyHours,readPriorityHours,savePriorityHours
 let recoverLocalEdit, deckDescriptionMatches
 let dataDirectory, credentialPath, credentialDirectory, activeCredentialPath, entryUrl, startupWarning
 const operations = new OperationLanes()
@@ -43,16 +50,18 @@ const nativeEdits = createNativeEditQueue({
   changed: phase => {
     if (phase !== 'status' || !connection.connected) return sendWorkspaceUpdate()
     if (!window || window.isDestroyed() || window.webContents.isDestroyed()) return
+    const statuses=store.statusSnapshot()
     window.webContents.send('nextspace:nativeQueueChanged', {
       expectedAccount:{serverUrl:connection.serverUrl,username:connection.username},
-      pendingNativeEdits:publicNativeEditStatus(nativeEdits.entries(store), id=>store.resolveRecordId(id)),
+      pendingNativeEdits:publicNativeEditStatus(nativeEdits.entries(store), id=>store.resolveRecordId(id),
+        entry=>!deniedSource(statuses,entry.source,entry.collectionId)),
     })
   },
 })
 const cleanClone = value => structuredClone(value)
 
 function sendWorkspaceUpdate() {
-  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('nextspace:stateChanged', state({forIpc:true}))
+  if (window && !window.isDestroyed() && !window.webContents.isDestroyed()) window.webContents.send('nextspace:stateChanged', state())
 }
 
 function nativeClient(credentials, accountStore) {
@@ -64,7 +73,8 @@ function nativeClient(credentials, accountStore) {
   return next
 }
 async function switchHistory(accountStore) {
-  const days = await readCalendarHistory(accountStore.directory)
+  const [days,hours] = await Promise.all([readCalendarHistory(accountStore.directory),readPriorityHours(accountStore.directory)])
+  priorityUrgencyHours=hours
   historySession?.close()
   if(client)resourceCaches.get(client)?.close()
   historySession = new SourceHistorySession(days)
@@ -94,23 +104,12 @@ async function writeCredentials(credentials, scope) {
   if (activeCredentialPath && activeCredentialPath !== accountPath) await fs.unlink(activeCredentialPath).catch(() => {})
   activeCredentialPath = accountPath
 }
-function state({forIpc=false}={}) {
-  const current = forIpc ? store.publicProjectionForIpc() : store.publicSnapshot()
+function state() {
+  const {current,queued}=readPublication(store,nativeEdits)
   const statuses = current.cache.statuses
-  const collections = new Map(current.cache.collections.map(collection => [collection.id,collection]))
-  const collectionAllowed = id => {
-    const collection = collections.get(id)
-    return Boolean(collection && !collection.readonly && !deniedSource(statuses, collection.source, id))
-  }
-  const queued = projectNativeEdits(nativeEdits.entries(store), current.cache.records, current.cache.collections, {
-    canEdit:nativeEdits.ready(store), collectionAllowed,
-    noteAllowed:id=>!deniedSource(statuses,'notes',id),
-    recordAllowed:record=>record.source==='deck' && record.kind==='card' && !record.readonly && collectionAllowed(record.collectionId),
-    resolveRecordId:id=>store.resolveRecordId(id),
-  })
   const warning = nativeEdits.warning(store) || startupWarning
   const snapshot = {
-    mode, workspace: current.workspace, revision: current.revision, recordIdAliases: store.recordIdAliases(), calendarHistoryDays: historySession?.days ?? null,
+    mode, workspace: current.workspace, revision: current.revision, recordIdAliases: store.recordIdAliases(), calendarHistoryDays: historySession?.days ?? null,priorityUrgencyHours,
     ...queued, statuses: statuses.map(status => mode === 'live' && !verifiedSources.has(status.source) && status.state === 'connected' ? { ...status, state: 'unavailable', message: 'Cached from a previous session. Refresh to check this source before editing.' } : status),
     connection: cleanClone(connection), storage: { ...store.storage(), ...(warning ? { message: warning } : {}) },
     pendingSchedules: scheduler.pending(store).map(pending => ({...pending,recordId:store.resolveRecordId(pending.recordId)})),
@@ -211,14 +210,31 @@ async function commitCreatedItem(source, saved, collection, {returnState = true}
   const {creationWarning, ...record} = await client.createdRecord(source, saved, collection)
   const createdRecordId = record.source === source ? await store.adoptCreatedRecord(record, saved?.verifiedCollection) : undefined
   if (!createdRecordId) throw new Error('The item was created, but its planner identity could not be resolved. Refresh before creating another item.')
-  if (returnState) return {...state({forIpc:true}), createdRecordId, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
+  if (returnState) return {...state(), createdRecordId, ...(saved?.warning || creationWarning ? {creationWarning: saved?.warning || creationWarning} : {})}
 }
 function localEditCollection(owner, id, source) {
   const collection = owner.collectionSnapshot(id, source)
   return collection && !collection.readonly && !deniedSource(owner.statusSnapshot(), source, id) ? collection : undefined
 }
 function localNativeRequest(name, input) {
+  if(davOperations.includes(name) && typeof input?.id==='string' && store && nativeEdits.ready(store) &&
+    eligibleDavEdit(name,input,findRecord(input.id)))return true
   return input?.requireRemote===false && (name==='createTask' && input.requestId===undefined || name==='updateDescription' || name==='createNote')
+}
+function relatedEdits(owner,record,entries=nativeEdits.entries(owner)){
+  return entries.filter(entry=>entry.recordId && (owner.resolveRecordId(entry.recordId)===record.id ||
+    entry.dav && entry.dav.reviewed.remote.href===record.remote?.href))
+}
+async function enqueueDavEdit(operation,input){
+  requireLiveConnection()
+  const owner=store
+  const id=await nativeEdits.enqueue(owner,entries=>{
+    const record=owner.recordSnapshot(input.id)
+    if(!record)throw Error('This item is no longer available. Review your change.')
+    return prepareDavEdit({id:randomUUID(),operation,input,record,account:connection,
+      collection:localEditCollection(owner,record.collectionId,record.source),previous:relatedEdits(owner,record,entries)})
+  })
+  return {...state(),queuedNativeEditId:id}
 }
 async function enqueueTask(input, change) {
   const owner = store
@@ -228,17 +244,22 @@ async function enqueueTask(input, change) {
   const prepared = client.prepareTaskCreation(change, collection)
   const id = await nativeEdits.enqueue(owner, {id:randomUUID(),operation:'createTask',source:'tasks',collectionId:collection.id,destination:collection.remote.href,title:prepared.title.trim(),
     task:{description:prepared.description,start:change.start,due:change.due,completed:prepared.completed,tags:prepared.tags}})
-  return {...state({forIpc:true}),queuedNativeEditId:id}
+  return {...state(),queuedNativeEditId:id}
 }
 async function enqueueDeckDescription(record, description, baseline) {
   const owner = store
   const collection = record && localEditCollection(owner, record.collectionId, 'deck')
   if (record?.kind!=='card' || record.readonly || !collection?.remote?.nativeId || String(record.remote?.boardId)!==String(collection.remote.nativeId) || baseline===undefined)
     throw new Error('Choose a writable Deck card with its original description.')
-  if (!deckDescriptionMatches(baseline,record.body)) throw new Error('The Deck description changed while you were editing. Your draft was kept.')
-  const id = await nativeEdits.enqueue(owner, {id:randomUUID(),operation:'updateDescription',source:'deck',collectionId:record.collectionId,recordId:record.id,
-    destination:String(record.remote.boardId),nativeId:String(record.remote.nativeId),title:record.title,description,baseDescription:baseline})
-  return {...state({forIpc:true}),queuedNativeEditId:id}
+  const id = await nativeEdits.enqueue(owner, entries=>{
+    const current=owner.recordSnapshot(record.id,'deck')
+    const previous=relatedEdits(owner,record,entries).at(-1)
+    if(!current || current.readonly || !localEditCollection(owner,current.collectionId,'deck') ||
+      !deckDescriptionMatches(baseline,previous?.description??current.body))throw Error('The Deck description changed while you were editing. Your draft was kept.')
+    return {id:randomUUID(),operation:'updateDescription',source:'deck',collectionId:record.collectionId,recordId:record.id,
+      destination:String(record.remote.boardId),nativeId:String(record.remote.nativeId),title:record.title,description,baseDescription:baseline}
+  })
+  return {...state(),queuedNativeEditId:id}
 }
 async function sendNativeEdit(entry, owner, current, checkpoint) {
   const available = () => current() && store===owner && mode==='live' && Boolean(client && connection.connected)
@@ -262,6 +283,34 @@ async function sendNativeEdit(entry, owner, current, checkpoint) {
     })
   }
   const source = entry.source, collection = localEditCollection(owner, entry.collectionId, source)
+  if(entry.dav){
+    const record=owner.recordSnapshot(entry.recordId,source)
+    const checkActive=()=>{
+      if(!available())throw Object.assign(Error('The active account changed.'),{code:'AUTH'})
+      if(!localEditCollection(owner,entry.collectionId,source))throw Object.assign(Error('Access to this source changed.'),{code:'PERMISSION'})
+    }
+    return sendDavEdit(entry,{client,collection,record,checkActive,checkpoint,
+      adopt:async (updated,verified)=>{
+        await owner.updateCache(cache=>{
+          checkActive()
+          const currentId=owner.resolveRecordId(entry.recordId)
+          const live=cache.records.find(row=>row.id===currentId)
+          if(!live||live.remote?.href!==updated.remote.href||live.remote.uid!==updated.remote.uid || live.readonly ||
+             live.etag!==record.etag && live.etag!==updated.etag)throw Object.assign(Error('The item changed during upload.'),{code:'CONFLICT'})
+          const records=cache.records.map(item=>item===live?{...updated,id:currentId}:item)
+          const collections=cache.collections.map(item=>item.id===verified.id && item.remote?.href===verified.remote.href?verified:item)
+          return {...cache,collections,records}
+        },{returnSnapshot:false})
+      },
+      remove:async (reviewed,destination)=>{
+        const latest=owner.recordSnapshot(entry.recordId,source)
+        if(latest && (latest.etag!==reviewed.etag || latest.remote?.href!==reviewed.remote.href || latest.remote.uid!==reviewed.remote.uid))
+          throw Object.assign(Error('The item changed during deletion.'),{code:'CONFLICT'})
+        await owner.removeConfirmedDavRecord(reviewed,destination)
+        if(source==='calendar')historySession.calendarHorizon=undefined
+      },
+    })
+  }
   const destination = source==='tasks' ? collection?.remote?.href : String(collection?.remote?.nativeId || '')
   if (!collection || destination!==entry.destination) return {status:'review',code:'PERMISSION'}
   if (source==='tasks') {
@@ -353,6 +402,14 @@ function readableRecord(input, source) {
   if (!record) throw new Error('That record is no longer available. Refresh and try again.')
   return record
 }
+function editReviewContext(record) {
+  const collection=currentCollection(record.collectionId,record.source)
+  const owner=store,activeClient=client
+  const checkActive=()=>{
+    if (store!==owner || client!==activeClient || !connection.connected) throw new Error('The active account changed. Your draft was kept.')
+  }
+  return {client:activeClient,store:owner,record,collection,checkActive}
+}
 async function rememberAttachments(record, result, refreshCard = false) {
   const {attachments,card} = result
   const attachmentFileIds = [...new Set(attachments.flatMap(attachment => attachment.fileId ? [attachment.fileId] : []))]
@@ -370,15 +427,39 @@ async function rememberNoteTags(record, result) {
   return result
 }
 const handlers = {
+  ...createNativeActions({
+    getAccount:()=>connection,
+    validateFolder:category=>validateNoteFolder(category),
+    getContext:(source,id)=>{
+      requireWritableSource(source)
+      if(id)return editReviewContext(currentRecord(id,source))
+      const owner=store,active=client
+      return {client,store,checkActive:()=>{
+        if(owner!==store || active!==client)throw Error('The active account changed. Refresh Notes.')
+        requireWritableSource('notes')
+      }}
+    },
+    notesChanged:()=>{notePreviews?.invalidate(client);desktopWindows?.noteTagsChanged()},
+    state:()=>state(),
+  }),
   setCalendarHistoryDays,
+  setPriorityUrgencyHours: async hours => {
+    await savePriorityHours(store.directory,hours,atomicWriteJson)
+    priorityUrgencyHours=hours
+    sendWorkspaceUpdate()
+  },
   ...createViewPreferenceHandlers({
     getClient: () => { requireLiveConnection(); return client },
     createClient: nativeClient => new ViewPreferencesClient(nativeClient),
   }),
   deleteEvent: createCalendarDeleteHandler({getContext: id => {
     const record = currentEventRecord(id)
-    return {client, store, record, collection: currentCollection(record.collectionId, 'calendar')}
-  }, state:()=>state({forIpc:true})}),
+    const context=editReviewContext(record)
+    return {...context,checkActive:()=>{
+      context.checkActive()
+      if(deniedSource(store.statusSnapshot(),'calendar',record.collectionId))throw Error('Access to this Calendar changed. Refresh first.')
+    }}
+  },getAccount:()=>connection,invalidated:()=>{historySession.calendarHorizon=undefined},state:()=>state()}),
   deleteTask: createTaskDeleteHandler({
     getContext: id => {
       const record = currentRecord(id, 'tasks')
@@ -388,7 +469,7 @@ const handlers = {
     },
     getAccount: () => connection,
     isCurrent: context => context.client === client && context.store === store,
-    state:()=>state({forIpc:true}),
+    state:()=>state(),
   }),
   ...createPageHandlers({
     getContext: input => ({ mode, connection, client, cache: {records:[store.recordSnapshot(input?.id,'collectives')].filter(Boolean),statuses:store.statusSnapshot()}, resolveRecordId: id => store.resolveRecordId(id) }),
@@ -397,7 +478,7 @@ const handlers = {
       await store.updateCache(cache => removeDeniedPage(cache, {...record,id:store.resolveRecordId(record.id)}, error), {purgeBackup: true,returnSnapshot: false})
     },
   }),
-  getState: async () => state({forIpc:true}),
+  getState: async () => state(),
   retryNativeEdit: async input => {await nativeEdits.manage(store,inputObject(input).id,false);return state()},
   discardNativeEdit: async input => {await nativeEdits.manage(store,inputObject(input).id,true);return state()},
   retryConnection: async () => {
@@ -461,14 +542,14 @@ const handlers = {
     validateNoteTagSelection(tagIds,newTags)
     if (local) {
       const id=await nativeEdits.enqueue(store,{id:randomUUID(),operation:'createNote',source:'notes',title,collectionId,note:{category,content,tagIds,newTags}})
-      return {...state({forIpc:true}),queuedNativeEditId:id,createdRecordId:'pending:'+id}
+      return {...state(),queuedNativeEditId:id,createdRecordId:'pending:'+id}
     }
     const result=await commitCreatedItem('notes',await client.createNote({title,content,category}),collection)
     if (!tagIds.length && !newTags.length) return result
     const record=store.recordSnapshot(result.createdRecordId,'notes')
     try {await rememberNoteTags(record,await client.addNoteTags({tagIds,newTags},record))}
     catch {return {...result,pendingNoteTags:{tagIds,newTags},creationWarning:'Note created. Its file tags still need to be saved.'}}
-    return {...state({forIpc:true}),createdRecordId:result.createdRecordId}
+    return {...state(),createdRecordId:result.createdRecordId}
   },
   updateNote: async input => {
     inputObject(input)
@@ -606,6 +687,7 @@ const handlers = {
     if (!item || !['tasks','calendar','deck'].includes(item.source)) throw new Error('Choose a task, event or Deck card.')
     const record = currentRecord(id, item.source)
     const collection = store.collectionSnapshot(record.collectionId)
+    if ('highPriority' in input && (!collection || collection.readonly || deniedSource(store.statusSnapshot(),record.source,record.collectionId))) throw Error('This item is unavailable for editing.')
     return commitSourceEdit(record, await client.updateRecordAppearance(input, record, collection))
   },
   updateTaskStatus: async input => {
@@ -635,12 +717,7 @@ const handlers = {
   refreshRecordForEdit: async input => {
     const record = readableRecord(input)
     if (!['tasks','deck'].includes(record.source)) throw new Error('Choose a task or Deck card to review.')
-    const collection = currentCollection(record.collectionId,record.source)
-    const owner = store, activeClient = client
-    const checkActive = () => {
-      if (store !== owner || client !== activeClient || !connection.connected) throw new Error('The active account changed. Your draft was kept.')
-    }
-    await refreshEditRecord({client:activeClient,store:owner,record,collection,checkActive})
+    await refreshEditRecord(editReviewContext(record))
     return state()
   },
   createTask: async input => {
@@ -659,6 +736,8 @@ const handlers = {
   },
   createCard: async input => {
     inputObject(input)
+    assertExpectedAccount(input.expectedAccount)
+    if(input.highPriority!==undefined && typeof input.highPriority!=='boolean')throw Error('Choose a valid card priority.')
     const collection = currentCollection(input.collectionId, 'deck')
     const title = boundedString(input.title, 'Deck card title', 255)
     const stackId = boundedString(input.stackId, 'Deck stack', 2048)
@@ -666,7 +745,7 @@ const handlers = {
     const start = input.start === undefined || input.start === '' ? undefined : boundedString(input.start, 'Card start date', 80)
     const due = input.due === undefined || input.due === '' ? undefined : boundedString(input.due, 'Card due date', 80)
     if (input.assignToMe !== undefined && typeof input.assignToMe !== 'boolean') throw new Error('Choose whether to assign this card to yourself.')
-    return commitCreatedItem('deck', await client.createCard({title, stackId, description, start, due, assignToMe: input.assignToMe === true}, collection), collection)
+    return commitCreatedItem('deck', await client.createCard({title, stackId, description, start, due, assignToMe: input.assignToMe === true,...(input.highPriority?{highPriority:true}:{})}, collection), collection)
   },
   setTaskCompleted: async input => {
     inputObject(input)
@@ -740,8 +819,10 @@ const handlers = {
     if (!to) throw new Error('The prerequisite Deck card is no longer available. Refresh and try again.')
     if (from.id === to.id) throw new Error('Choose a different Deck card to link.')
     if (input.remove !== undefined && typeof input.remove !== 'boolean') throw new Error('Choose a valid card link action.')
-    const saved = await client.setDeckDependency({ fromId: from.id, toId: to.id, remove: input.remove === true }, from, to)
-    return commitSourceEdit(from, saved)
+    const context = editReviewContext(from)
+    const confirmedDependency = await client.setDeckDependency({ fromId: from.id, toId: to.id, remove: input.remove === true }, from, to)
+    await refreshEditRecord({...context,confirmedDependency,expectedDependency:{nativeId:to.remote.nativeId,remove:input.remove===true}})
+    return state()
   },
   syncWorkspace: async expectedAccount => { assertExpectedAccount(expectedAccount); requireLiveConnection(); startupWarning = undefined; await store.syncWith(client, {returnSnapshot: false}); return state() },
   exportWorkspace: async () => {
@@ -751,6 +832,21 @@ const handlers = {
     return { exported: true, path: result.filePath }
   },
   openExternal: async url => { await shell.openExternal(safeUrl(url).href) },
+}
+
+// Route ordinary changes through the same admission path for the main window
+// and floating items. Unsupported changes keep their original online guards.
+for(const name of davOperations){
+  const direct=handlers[name]
+  handlers[name]=input=>{
+    inputObject(input)
+    const record=findRecord(boundedString(input.id,'Record id',2048))
+    if(record && nativeEdits.ready(store) && eligibleDavEdit(name,input,record))return enqueueDavEdit(name,input)
+    if(record && relatedEdits(store,record).some(entry=>entry.dav))throw Error('Review pending changes to this item before editing online.')
+    if(input.requireRemote===false && !(name==='updateDescription' && record?.source==='deck'))
+      throw Error('This change needs a verified online edit. Review the current item.')
+    return direct(input)
+  }
 }
 
 function installBridge() {
@@ -764,7 +860,10 @@ function installBridge() {
   for (const [name, handler] of Object.entries(handlers)) ipcMain.handle(`nextspace:${name}`, async (event, ...args) => {
     if (!trustedSender(event, window?.webContents, entryUrl)) throw new Error('This page is not allowed to access the workspace.')
     const generation = ['beginLogin', 'connect', 'disconnect'].includes(name) ? loginFlows.begin() : undefined
-    const requestOwner = ['updateRecordDates','refreshRecordForEdit','readDeckComments','createDeckComment','readDeckCommentAvatar','updateEvent'].includes(name) ? {store,client} : undefined
+    // Capture the active profile before entering the operation lane. An edit
+    // queued behind reconnect cannot be replayed against a different profile.
+    const contextChange=['connect','disconnect','retryConnection','pollLogin','beginLogin'].includes(name)
+    const requestOwner=contextChange || ['getState','refresh','openExternal'].includes(name) ? undefined : {store,client}
     const operation = operations.run(async () => {
       try {
         if (requestOwner && (store !== requestOwner.store || client !== requestOwner.client)) throw new Error('The active account changed. Your draft was kept.')
@@ -775,16 +874,9 @@ function installBridge() {
           const {cardCommentReadFailure} = await import('@nextspace/core/card-comments.mjs')
           return {discussionReadError: cardCommentReadFailure(error)}
         }
-        // Native fs errors can contain paths; network errors can contain headers. Only known safe messages reach the UI.
-        if (error.code && ['EACCES', 'EPERM', 'ENOSPC', 'ENOENT', 'EROFS', 'EIO'].includes(error.code)) throw new Error('The local workspace could not be saved or read. Check available disk space and folder permissions. Existing data was preserved.')
-        const message = typeof error.message === 'string' ? error.message : 'The action could not finish. Please try again.'
-        if (/authorization|basic [a-z0-9+/=]+|password[=:]|token[=:]/i.test(message)) throw new Error('The Nextcloud request failed. Check your connection and sign in again if necessary.')
-        // Electron drops custom Error properties on invoke and contextBridge.
-        // Keep the native date editor's conflict category across the bridge.
-        if (name === 'updateRecordDates' && error.code === 'CONFLICT') return {dateEditConflict:true,message:message.slice(0,1200)}
-        throw new Error(message.slice(0, 1200))
+        throw error
       }
-    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'checkTimeline', 'refreshTimeline', 'readCalendarWindow', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'readDeckComments', 'readDeckCommentAvatar', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange: ['connect', 'disconnect', 'retryConnection', 'pollLogin', 'beginLogin'].includes(name) })
+    }, { parallel: localNativeRequest(name,args[0]) || ['refresh', 'checkTimeline', 'refreshTimeline', 'readCalendarWindow', 'setCalendarHistoryDays', 'syncWorkspace', 'getViewPreferences', 'saveViewPreferences', 'getState', 'saveWorkspace', 'listFiles', 'listNoteFolders', 'readDeckComments', 'readDeckCommentAvatar', 'readRelatedResources', 'retryNativeEdit', 'discardNativeEdit'].includes(name), contextChange })
     return operation
   })
 }
@@ -843,6 +935,7 @@ if (!app.requestSingleInstanceLock()) app.quit()
 else {
   app.on('second-instance', () => { if (window && !testMode) { if (window.isMinimized()) window.restore(); window.show(); window.focus() } })
   app.whenReady().then(async () => {
+    await require('./dav-edits.cjs').loadDavRules()
     const workspaceModule = await import('@nextspace/nextcloud-node/workspace.mjs')
     const connectorModule = await import('@nextspace/nextcloud-node/nextcloud.mjs')
     ;({validateNoteFolder,validateNoteTagSelection}=await import('@nextspace/nextcloud-client'))
@@ -854,6 +947,7 @@ else {
     ;({taskDeleteOperation} = await import('@nextspace/core/native-operations.mjs'))
     ;({recoverLocalEdit,deckDescriptionMatches} = await import('@nextspace/core/record-edits.mjs'))
     ;({SourceHistorySession,readCalendarHistory,saveCalendarHistory,calendarHistoryCovers} = await import('./calendar-history.mjs'))
+    ;({readPriorityHours,savePriorityHours} = await import('./priority-preferences.mjs'))
     ;({createResourceCache} = await import('./resource-cache.mjs'))
     ;({refreshNativeSources:refreshSourceSession,refreshTimelineSources:refreshTimelineSession} = await import('./source-refresh.mjs'))
     ;({normalizeTimelineScope} = await import('@nextspace/core/timeline-refresh.mjs'))
@@ -881,7 +975,8 @@ else {
           guard()
           return result.tags
         }
-        const record=findRecord(id)
+        const record=readPublication(store,nativeEdits).queued.records.find(row=>row.id===id)
+        if(!record)throw Error('This item is no longer available.')
         if (action==='saveNote') {
           await handlers.updateNote({id,title:input.title,content:input.content,category:input.category,etag:input.etag,base:input.base})
           guard()
@@ -905,7 +1000,8 @@ else {
           if (description!==record.body) await handlers.updateDescription({id,description,baseDescription:record.body,requireRemote:false})
         }
         sendWorkspaceUpdate()
-      })
+      },{parallel:action==='saveChecklist'||action==='completeTask'||action==='saveDescription' &&
+        (findRecord(input.id)?.source==='deck'||localNativeRequest('updateDescription',input))})
       const {saveFloatingCapture}=await import('./floating-capture.mjs')
       const captureOperation=(action,input,current)=>operations.run(async()=>{
         if(action==='captureTags'){

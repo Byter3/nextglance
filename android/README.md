@@ -1,6 +1,6 @@
 # NextGlance for Android
 
-The local package is `android/release/NextGlance-0.6.64-Android-debug.apk` (versionCode 66). It supports Android 7.0 (API 24) and later. To update a previous local build, open the matching signed APK on the device and choose **Update**. The application ID is `com.nextspace.app`. Version 0.6.64 uses the same signer as 0.6.63. If Android rejects an update, check the installed version and signing certificate before changing the installation. [Release packages and SHA-256 checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
+The local build target is **0.7.2** (versionCode 70). The build writes `android/release/NextGlance-0.7.2-Android-debug.apk`. It supports Android 7.0 (API 24) and later. To update a previous local build, open the matching signed APK on the device and choose **Update**. The application ID is `com.nextspace.app`. If Android rejects an update, check the installed version and signing certificate before changing the installation. [Release packages and SHA-256 checksums](../docs/RELEASES.md) · [Published downloads](https://github.com/Byter3/nextglance/releases)
 
 ## Connect and use
 
@@ -8,17 +8,27 @@ The local package is `android/release/NextGlance-0.6.64-Android-debug.apk` (vers
 2. To switch an existing Files connection, choose **Use direct connection** and authorize the **same Nextcloud user**. This retains that user's saved planner, edits and sync settings. A saved account that needs consent again offers reconnection.
 3. Open a Space or **My overview**, then choose Overview, Calendar, Timeline, Board, List or Notes. Create items in a writable native source. The cloud button shows how many accepted native edits still await upload. [Illustrated user guide](../docs/GETTING-STARTED.md) · [Native account and transport details](android/SSO.md)
 
-Use an item's **Dependencies** tab to create or assign subtasks or link incoming and outgoing dependencies. On a Deck card, **Assigned to** shows names with avatars or initials. **Comments** supports reading and posting on readable cards. Use **Retry** after a failed discussion read. If confirmation is lost after posting, refresh the discussion before deciding whether to send the draft again. For a supported recurring Calendar appointment, choose **This occurrence** or **Entire series**. Recurring invitations and unsupported series changes open in Nextcloud Calendar.
+In **Overview**, choose **Priorities** in the date toolbar to sort open tasks and Deck cards into four quadrants. Tap a dependency name or its arrow to open the related item. An arrow toward the bar (→|) shows a prerequisite. An arrow away from the bar (|→) shows work that depends on this item. Timeline widgets use the same symbols for connections they cannot draw. Use **High priority** when creating a task or Deck card, or change it later under **Details**. The main menu lets you adjust the default 48-hour urgency window. NextGlance remembers your Overview mode for each Space on this device.
+
+In **Dependencies**, choose **Link existing** to search tasks and Deck cards together, or **Create new** to add work. Choose **Waits for** or **Needed by** to set the direction. To group tasks under a card, use the separate **Subtasks** section.
+
+On a Deck card, **Assigned to** shows names with avatars or initials. Open **Comments** to read the discussion and use **Post comment** where permitted. If confirmation is lost after posting, refresh the discussion before deciding whether to send the draft again. **Mark done** sets completion and leaves the card in its current Deck stack. Use **Move to Done** to change its stack. **Archive card** removes the card from active work after Deck confirms the change.
+
+In **Notes**, choose **New folder** at the Notes root or inside an existing folder. **Delete note** asks for confirmation and preserves related items.
+
+When editing or deleting a supported repeating appointment, choose **This occurrence** or **Entire series**. Check the occurrence date before confirming deletion. Use Nextcloud Calendar for recurring invitations and unsupported series changes.
 
 ## Saved views, edits and refresh
 
-On reopening, an account-scoped SQLite index or saved launch snapshot can display the selected Space and Calendar dates while NextGlance restores the complete sources and checks access. Calendar reads additional saved dates as you navigate. **Calendar history** defaults to **All history** and can be limited by account and device.
+On reopening, NextGlance can show the selected Space and dates from the account's saved data while it checks access and looks for changes. Calendar reads additional saved dates as you navigate. **Calendar history** defaults to **All history** and can be limited by account and device.
 
 The default periodic check is **six hours** for Calendar/Tasks and Deck. Set each interval and the Wi-Fi preference under **Settings & connection → Background sync**. Opening or returning to the app also checks enabled sources. **Manual only** opts that source group out of automatic checks. Use **Refresh sources** for a manual pass. Planner metadata has its own check. Settings distinguishes **Nextcloud unreachable** from **Source refresh incomplete** and retains the time of the last successful source check.
 
 A direct connection can use a DAV change report for a verified Calendar or Tasks collection. Files uses bounded listings and exact versions. On API 26+ with a supported Android JavaScript sandbox, a background job can verify and publish the saved view after the activity closes. The previous valid view remains available if publication is interrupted. Android may defer jobs for network or battery conditions. Removing the activity from Recents allows background work to continue. An Android Settings **Force stop** requires reopening the app. Older or unsupported providers can save downloaded resources for foreground processing. [Background sync settings and diagnostics](../docs/ANDROID-BACKGROUND-SYNC.md)
 
-On supported devices, the durable upload queue saves eligible ordinary tasks, non-inviting events, Deck cards and notes locally before upload. Eligible checklist conversions queue the selected tasks and their intended card links for recovery across a restart. Local acknowledgment and server confirmation are separate. Check the pending count and resolve reported conflicts before retrying uncertain creations. Attachments, deletes, linked bookings, invitations and recurring-event changes use their interactive workflows. Direct connections with a supported provider can also upload pending planner changes after the app closes.
+On supported devices, the durable upload queue saves eligible ordinary tasks, non-inviting events, Deck cards and notes locally before upload. Eligible checklist conversions queue the selected tasks and their intended card links for recovery across a restart. Local acknowledgment and server confirmation are separate. Check the pending count and resolve reported conflicts before retrying uncertain creations. Direct connections with a supported provider can also upload pending planner changes after the app closes.
+
+Starting in 0.7.2, you can confirm deletion of an eligible saved task or an event without guests or recurrence while a previous change is uploading. The item disappears from your views and widgets while the cloud indicator tracks delivery. NextGlance sends changes to each item in order, even after a restart. If it cannot verify the version to delete, it stops for review and shows the item again where access permits. Attachments, other deletions, linked bookings, invitations and recurring-event changes still require a live connection.
 
 ## Home widgets
 

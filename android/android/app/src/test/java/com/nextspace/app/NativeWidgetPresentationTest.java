@@ -30,6 +30,30 @@ public class NativeWidgetPresentationTest {
         throw new AssertionError("Missing widget view: "+id);
     }
     private int dp(Element e,String key){return Integer.parseInt(attr(e,key).replace("dp",""));}
+    @Test public void itemRowsExposeTheVisiblePriorityNameWithOnePassiveIcon()throws Exception{
+        JsonObject row=object("{'title':'Approve delivery','type':'item','kind':'task','priorityMarker':{'label':'Important','cell':1,'color':'#c97820'}}");
+        var priority=NativeWidgetPriority.from(row);
+        assertEquals(1,priority.cell());assertEquals(0xffc97820,priority.fill());
+        for(String page:List.of("board","calendar","timeline","list"))
+            assertTrue(NativeWidgetPresentation.row(row,page).accessible().contains("Important"));
+        row.add("priorityMarker",object("{'label':'High Priority'}"));
+        assertEquals(-1,NativeWidgetPriority.from(row).cell());
+        assertTrue(NativeWidgetPresentation.row(row,"timeline").accessible().contains("High Priority"));
+        row.remove("priorityMarker");assertNull(NativeWidgetPriority.from(row));
+        for(String layout:List.of("row","card","timeline","timeline_split_row")){
+            var icon=find(xml("nextglance_widget_"+layout),"widget_priority");
+            assertEquals("gone",attr(icon,"visibility"));assertEquals("no",attr(icon,"importantForAccessibility"));
+            assertTrue(dp(icon,"layout_marginStart")>=3);
+        }
+    }
+    @Test public void quadrantGlyphKeepsOneFilledCellAndThreeQuarterUnitGridAtEachSize(){
+        float[][] origins={{1,1},{8,1},{1,8},{8,8}};
+        for(int cell=0;cell<4;cell++){
+            var marker=new NativeWidgetPriority("Example",cell,0xffc97820);
+            assertEquals(new NativeWidgetPriority.Grid(1,8,15,.75f,origins[cell][0],origins[cell][1]),marker.grid(16));
+            assertEquals(new NativeWidgetPriority.Grid(2,16,30,1.5f,origins[cell][0]*2,origins[cell][1]*2),marker.grid(32));
+        }
+    }
     @Test public void singleAndCollectionNotesFollowTheShellAndRespectTheExplicitColor(){
         var plain=object("{}");
         int glass=NativeWidgetPresentation.surfaceAlpha(plain,false);
@@ -96,7 +120,7 @@ public class NativeWidgetPresentationTest {
         for (var fallback : List.of(legacy,compact,tinyBudget)) {
             assertFalse(fallback.alignedRaster());
             assertTrue(fallback.dependencies().routes().isEmpty());
-            assertEquals("1 prerequisite",fallback.dependencies().fallback(2));
+            assertEquals("→| 1",fallback.dependencies().fallback(2));
             assertEquals("1 item waiting for this item",fallback.dependencies().description(0));
         }
     }
@@ -129,15 +153,25 @@ public class NativeWidgetPresentationTest {
     }
     @Test public void chartPanelsMaintainTextContrastAgainstBlackAndWhiteWallpaper(){
         for(boolean dark:List.of(true,false))for(int wallpaper:List.of(0,255)){
-            int panel=NativeWidgetPresentation.panelColor(dark),ink=dark?0xeff4fb:0x243044;double alpha=(panel>>>24)/255.0;
-            double background=0,foreground=0;double[] weights={.2126,.7152,.0722};
-            for(int channel=0;channel<3;channel++){
-                int shift=(2-channel)*8;double p=((((panel>>shift)&255)*alpha+wallpaper*(1-alpha))/255),f=((ink>>shift)&255)/255.0;
-                background+=weights[channel]*(p<=.04045?p/12.92:Math.pow((p+.055)/1.055,2.4));foreground+=weights[channel]*(f<=.04045?f/12.92:Math.pow((f+.055)/1.055,2.4));
-            }
-            assertTrue((Math.max(background,foreground)+.05)/(Math.min(background,foreground)+.05)>=7);
+            int panel=NativeWidgetPresentation.panelColor(dark);
+            double background=luminance(panel,wallpaper);
+            assertTrue(contrast(luminance(dark?0xffeff4fb:0xff243044,wallpaper),background)>=7);
+            assertTrue(contrast(luminance(NativeWidgetPriority.pennantInk(dark),wallpaper),background)>=3);
         }
         assertEquals(0x06ffffff,NativeWeekend.OVERLAY);
+    }
+    private double luminance(int color,int wallpaper){
+        double result=0,alpha=(color>>>24)/255.0;
+        double[] weights={.2126,.7152,.0722};
+        for(int channel=0;channel<3;channel++){
+            int shift=(2-channel)*8;
+            double value=(((color>>shift)&255)*alpha+wallpaper*(1-alpha))/255;
+            result+=weights[channel]*(value<=.04045?value/12.92:Math.pow((value+.055)/1.055,2.4));
+        }
+        return result;
+    }
+    private double contrast(double first,double second){
+        return (Math.max(first,second)+.05)/(Math.min(first,second)+.05);
     }
     @Test public void overviewGroupsAreSeparateRowsRatherThanRepeatedTitlePrefixes(){
         JsonObject snapshot=object("{\"overviewRangeIds\":[\"one\",\"two\",\"three\"],\"rows\":[{\"type\":\"heading\",\"title\":\"Studio\"},{\"type\":\"item\",\"recordId\":\"one\",\"title\":\"Draft\"},{\"type\":\"item\",\"recordId\":\"two\",\"title\":\"Review\"},{\"type\":\"heading\",\"title\":\"Workshop\"},{\"type\":\"item\",\"recordId\":\"three\",\"title\":\"Prepare\"}]}");
@@ -212,7 +246,7 @@ public class NativeWidgetPresentationTest {
         }
         assertTrue(bytes<=64_000);
         assertEquals("2 prerequisites",wide.dependencies().description(2));
-        assertEquals("1 prerequisite",wide.dependencies().fallback(2));
+        assertEquals("→| 1",wide.dependencies().fallback(2));
         var narrow=NativeWidgetPresentation.timeline(snapshot,240,1,64_000,true);
         assertTrue(narrow.split()); assertFalse(narrow.columns().metadataColumns());
         var large=NativeWidgetPresentation.timeline(snapshot,680,2,64_000,true);
@@ -243,8 +277,8 @@ public class NativeWidgetPresentationTest {
         assertSame(find(row,"widget_timeline_content"),find(row,"widget_timeline_bar").getParentNode());
         assertEquals("1",attr(find(row,"widget_row_subtitle"),"maxLines"));
         assertEquals(0,row.getElementsByTagName("include").getLength());
-        assertEquals("1 prerequisite · Reviewing · Delivery board",
-            NativeWidgetPresentation.timelineContext("Reviewing · Delivery board","1 prerequisite"));
+        assertEquals("→| 1 · Reviewing · Delivery board",
+            NativeWidgetPresentation.timelineContext("Reviewing · Delivery board","→| 1"));
     }
     @Test public void invalidChartNumbersNeverCreateUnboundedBitmaps(){
         assertEquals(0,NativeWidgetPresentation.range(object("{\"offset\":\"NaN\",\"length\":4}")).length(),0.001);

@@ -5,7 +5,7 @@ import {createDiagnosticCheckpoint} from '../diagnostic-checkpoint.mjs'
 import {COMMANDS,EFFECTS,USER_ACTION_COMMANDS,WORKER_PROTOCOL,checkedCall,checkedFileEffect,checkedExternalUrl,createRpc,fail,wireError} from './protocol.mjs'
 
 /** UI adapter: bounded platform effects, public state and a diagnostic mirror. */
-export function createWorkerApi({createWorker,effects,isNative,hostAvailable=true,appVersion='Development',hint,timeZone='UTC',locale='en',saveDiagnostics,copyDiagnostics,diagnosticStorage,onDiagnosticsChange=()=>{},now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin,wallNow=Date.now,timers=globalThis,sessionId=()=>crypto.randomUUID()}){
+export function createWorkerApi({createWorker,effects,isNative,readonlyResults=false,hostAvailable=true,appVersion='Development',hint,timeZone='UTC',locale='en',saveDiagnostics,copyDiagnostics,diagnosticStorage,onDiagnosticsChange=()=>{},now=()=>performance.now(),timeOrigin=()=>performance.timeOrigin,wallNow=Date.now,timers=globalThis,sessionId=()=>crypto.randomUUID()}){
   let ownerEpoch=Date.now(),worker,rpc,session,failed,disposed=false,startPending,readyControl,diagnosticGeneration=0,recordingOrigin=0
   let states=createPublicState(),fallback,sync,publishTimer,pendingFull=false,needsResnapshot=false,durationTimer
   const listeners=new Map(),syncListeners=new Set(),fileQueues=new Map()
@@ -113,7 +113,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
     if(!value?.$nextglanceState||!states.peek()||value.$nextglanceState>states.sequence)throw fail('The background state has not arrived.','STATE_GAP')
   }
   const decode=value=>{
-    if(value?.$nextglanceState){requirePublished(value);return {...snapshot(),...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}}
+    if(value?.$nextglanceState){requirePublished(value);return {...snapshot(readonlyResults),...(value.createdRecordId?{createdRecordId:value.createdRecordId}:{}),...(value.creationWarning?{creationWarning:value.creationWarning}:{}),...(value.queuedNativeEditId?{queuedNativeEditId:value.queuedNativeEditId}:{})}}
     if(value&&typeof value==='object'&&value.state?.$nextglanceState)return {...value,state:decode(value.state)}
     return value
   }
@@ -219,7 +219,7 @@ export function createWorkerApi({createWorker,effects,isNative,hostAvailable=tru
       const picked=await call('chooseDeckAttachment',input)
       return picked.cancelled?picked:call('finishDeckAttachment',input)
     },
-    getState:async()=>{if(!failed || !states.peek()&&!fallback)await start();return snapshot()},
+    getState:async()=>{if(!failed || !states.peek()&&!fallback)await start();return snapshot(readonlyResults)},
     subscribe(listener,onFreshness,{readonlyRows=false}={}){listeners.set(listener,{onFreshness,readonlyRows});return()=>listeners.delete(listener)},subscribeSync(listener){syncListeners.add(listener);return()=>syncListeners.delete(listener)},
     startDiagnostics(){++diagnosticIntent;recordingOrigin=timeOrigin()+now();const result=diagnostics.start();armDuration(0);checkpoint?.save();diagnosticControl();diagnosticChange();return result},
     stopDiagnostics:()=>stopDiagnostics(),clearDiagnostics,getDiagnostics:()=>diagnostics.summary(),readDiagnostics:()=>diagnostics.read(),getDiagnosticHistory:()=>diagnostics.recentFailures(),recordDiagnostic,

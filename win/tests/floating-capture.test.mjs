@@ -2,11 +2,64 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {plannerFixture} from '../../tests/fixtures.mjs'
 import {floatingWindowConfig} from '@nextspace/core/floating-windows.mjs'
+import {widgetCaptureContext,widgetPlannerContext,validateWidgetIntent,widgetNavigation} from '@nextspace/core/widgets.mjs'
 import {captureOptions,checkedCapture,saveFloatingCapture} from '../electron/floating-capture.mjs'
 
 const options={accountKey:'fixture',now:Date.UTC(2026,6,6),locale:'en-GB',timeZone:'UTC'}
 const configFor=(page,selected,kinds)=>floatingWindowConfig({title:'Fixture',scopeId:'all',page,
   options:{sourceMode:'selected',collectionIds:selected,kinds}},options.accountKey)
+test('opening a global widget and creating from it require no record access, even during startup',()=>{
+  const state=plannerFixture(), config=configFor('calendar',['calendar-work'],['event'])
+  const {widgetId,accountKey,generation}=config
+  Object.defineProperty(state,'records',{get(){throw Error('must not enumerate the calendar')}})
+  const validate=action=>validateWidgetIntent({widgetId,accountKey,generation,action},config,state,options)
+  assert.deepEqual(widgetCaptureContext(state,config,options).collections.map(c=>c.id),['calendar-work'])
+  assert.deepEqual(widgetNavigation(validate('open')),{page:'calendar',scopeId:'all'})
+  assert.equal(validate('create').collectionId,'calendar-work')
+  state.collections.find(c=>c.id==='calendar-work').readonly=true
+  assert.equal(validate('open').ok,true)
+  assert.equal(validate('create').ok,false)
+  state.collections=state.collections.filter(c=>c.id!=='calendar-work')
+  assert.equal(validate('open').ok,false)
+  assert.equal(validate('create').ok,false)
+})
+test('launch source checks match full projection for Spaces, associations, projects and pinned notes',()=>{
+  const state=plannerFixture()
+  const check=(config,expected)=>{
+    const full=widgetPlannerContext(state,config,options), fast=widgetCaptureContext(state,config,options)
+    assert.equal(fast.ok,expected)
+    assert.equal(fast.ok,full.ok)
+    assert.equal(fast.message,full.message)
+    assert.deepEqual(fast.collections,full.collections)
+  }
+  const work={...configFor('list',['tasks-personal'],['task']),scopeId:'space-work'}
+  check(work,false)
+  state.workspace.projects[0].recordIds=['task-personal']
+  check(work,true)
+  check({...work,scopeId:'space-missing'},false)
+  check({...work,projectIds:['project-gig']},true)
+  check({...work,scopeId:'space-personal',projectIds:['project-gig']},false)
+  check({...work,accountKey:'former'},false)
+  state.workspace.projects[0].archived=true
+  check({...work,projectIds:['project-gig']},false)
+  const note={...configFor('notes',['notes'],['note']),noteId:'note-brief'}
+  check(note,true)
+  check({...note,query:'will not match'},false)
+  check({...note,noteId:'gone'},false)
+})
+test('floating card capture forwards High priority and keeps a confirmed creation when the label needs attention',async()=>{
+  const state=plannerFixture(),board=state.collections.find(row=>row.source==='deck')
+  board.stacks=[{id:'one',title:'Planning'}]
+  const current=()=>captureOptions(state,{options})
+  const outcome=await saveFloatingCapture({type:'card',title:'New card',content:'',collectionId:board.id,stackId:'one',highPriority:true},{
+    current,getState:()=>state,handlers:{createCard:async request=>{
+      assert.equal(request.highPriority,true)
+      return {createdRecordId:'confirmed',creationWarning:'Label missing.'}
+    }}
+  })
+  assert.equal(outcome.createdRecordId,'confirmed')
+  assert.equal(outcome.warning,'Label missing.')
+})
 test('restricted note folders cannot be redirected; picker data excludes native bodies and URLs',()=>{
   const state=plannerFixture(),folder=state.collections.find(row=>row.source==='notes')
   folder.remote={category:'Studio',href:'https://example.invalid/private-source'}

@@ -6,4 +6,6 @@ export function boardItemColor(record:WorkspaceRecord, workspace:Workspace|undef
 export function sourceColor(record: WorkspaceRecord, collections: Collection[], fallback?:string): string
 export function itemColor(record: WorkspaceRecord, collections: Collection[], fallback?:string): string
 export function tagColorKey(collectionId: string|undefined, title: string): string
+export function tagAccent(title: string, fallback: string): string
+export function tagAccent(title: string, fallback?: string): string | undefined
 export function recordTags(record: WorkspaceRecord, workspace?: Workspace): DisplayTag[]

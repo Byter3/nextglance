@@ -62,7 +62,8 @@ interface SsoPlugin {
   enqueuePlannerUpload(options: {accountName: string}): Promise<void>
   getSyncState(options: {accountName: string}): Promise<{background: DeviceSync['background']}>
   retainReadDenials(options:{accountName:string;denials:unknown[]}):Promise<unknown>
-  confirmSourceReads(options: {accountName: string; sources: string[]; davReceipt?: {version:number;discoveryStamp:string;sourceRevision:string;acknowledgedSequence:number;calendarHistoryDays:number|null;from:number;to:number;collectionCount:number}}): Promise<unknown>
+  beginSourceReads(options: {accountName: string; sources: string[]}): Promise<{readTicket?:string}>
+  confirmSourceReads(options: {accountName: string; sources: string[]; readTicket?:string; ticketOnly?:boolean; davReceipt?: {version:number;discoveryStamp:string;sourceRevision:string;acknowledgedSequence:number;calendarHistoryDays:number|null;from:number;to:number;collectionCount:number}}): Promise<unknown>
   selectAccount(): Promise<HostAccountResult>
   disconnect(): Promise<void>
   request(options: {accountName: string; url: string; method: string; headers: Record<string, string>; body?: string; maxBytes: number; deadlineAt?: number}): Promise<{status: number; url: string; headers: Record<string, string>; bodyBase64: string}>
@@ -76,7 +77,7 @@ export function createAndroidApi(): MobileWorkspaceApi {
   const previewAttachments=isNative?undefined:createPreviewAttachments()
   const effects:Record<string,(...args:any[])=>any>={
     ...Object.fromEntries(['state','publish','consumeAction'].map(name=>[`widgets.${name}`,(args:Record<string,unknown>)=>(widgets as any)[name](args)])),
-    ...Object.fromEntries(['cacheFile','sourceView','durableSync','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','enqueuePlannerUpload','getSyncState','confirmSourceReads','retainReadDenials'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
+    ...Object.fromEntries(['cacheFile','sourceView','durableSync','chooseAttachment','uploadAttachment','getAccount','getSavedAccount','selectAccount','disconnect','beginLogin','pollLogin','cancelLogin','request','resourceCache','configureSync','enqueuePlannerUpload','getSyncState','beginSourceReads','confirmSourceReads','retainReadDenials'].map(name=>[`native.${name}`,(...args:any[])=>(native as any)[name](...args)])),
     ...Object.fromEntries(Object.entries(cacheFiles).map(([name,operation])=>[`files.${name}`,operation])),
     ...(!isNative?{'native.chooseAttachment':(args:any)=>previewAttachments!.chooseAttachment(args),'native.uploadAttachment':(args:any)=>previewAttachments!.uploadAttachment(args)}:{}),
     'network.status':()=>isNative?Network.getStatus():Promise.resolve({connected:navigator.onLine,connectionType:'unknown'}),
@@ -87,7 +88,7 @@ export function createAndroidApi(): MobileWorkspaceApi {
     'planner.export':(document:string)=>isNative?native.exportPlanner({document:checkedPlannerExport(document)}):savePlannerInBrowser(document),
   }
   return createWorkerApi({createWorker:()=>new Worker(new URL('./controller.worker.ts',import.meta.url),{type:'module',name:'nextglance-data'}),
-    effects,isNative,hostAvailable:isNative||import.meta.env.DEV,appVersion:packageInfo.version,hint:launchHints.snapshot(),timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,locale:navigator.language,
+    effects,isNative,readonlyResults:true,hostAvailable:isNative||import.meta.env.DEV,appVersion:packageInfo.version,hint:launchHints.snapshot(),timeZone:Intl.DateTimeFormat().resolvedOptions().timeZone,locale:navigator.language,
     diagnosticStorage:isNative?{
       load:()=>native.diagnosticCheckpoint({operation:'load'}),
       save:(report:string)=>native.diagnosticCheckpoint({operation:'save',report}),

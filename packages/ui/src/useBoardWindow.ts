@@ -57,14 +57,14 @@ export function useBoardWindow(root:Ref<HTMLElement|undefined>,columns:Ref<Colum
     if(old)observer?.unobserve(old)
     if(node){nodes.set(id,node);observer?.observe(node,{box:'border-box'})}else nodes.delete(id)
   }
-  async function reveal(columnId:string,id:string){
+  async function reveal(columnId:string,id:string,focus=true){
     if(!alive)return
     const position=layouts.value.get(columnId)?.items.find(item=>item.id===id);if(!position)return
     scrollport ||= findScrollport();readViewports()
     const view=viewports.value[columnId]||{top:0,height:640}
     if(scrollport){if(position.top<view.top)scrollport.scrollTop+=position.top-view.top;else if(position.bottom>view.top+view.height)scrollport.scrollTop+=position.bottom-view.top-view.height}
     readViewports();await nextTick()
-    nodes.get(id)?.querySelector<HTMLElement>('.board-card-main')?.focus({preventScroll:true})
+    if(focus)nodes.get(id)?.querySelector<HTMLElement>('.board-card-main')?.focus({preventScroll:true})
   }
   function dragTick(){
     dragFrame=0;if(!point||!alive)return

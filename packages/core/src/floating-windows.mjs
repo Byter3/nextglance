@@ -3,7 +3,7 @@ import {normalizeWidgetConfig} from './widgets.mjs'
 
 export const floatingWindowPages = Object.freeze(['overview', 'calendar', 'timeline', 'board', 'list', 'notes'])
 const optionKeys = ['noteId','noteFolder','sourceMode','collectionIds','kinds','statusIds','projectIds','tagNames','assignment','includeUnassigned','showCompleted',
-  'query','dateRange','hideUnscheduled','groupLinkedTasks','groupBy','sort','boardMode','calendarLayout','transparency','density','theme','creationDefaults']
+  'query','dateRange','hideUnscheduled','showPriorityQuadrant','groupLinkedTasks','groupBy','sort','boardMode','calendarLayout','transparency','density','theme','creationDefaults']
 
 /** Project with the host's actual account and revision. Saved definitions never supply either identity. */
 export function floatingWindowConfig(draft, accountKey, generation = 1) {
@@ -27,6 +27,7 @@ export function normalizeFloatingWindowDraft(input) {
   if (input.options === undefined) return draft
   const options = input.options
   if (!options || ![Object.prototype,null].includes(Object.getPrototypeOf(options))) return null
+  if (options.showPriorityQuadrant!==undefined && typeof options.showPriorityQuadrant!=='boolean') return null
   for (const key of ['collectionIds','kinds','statusIds','projectIds','tagNames']) {
     if (Object.hasOwn(options,key) && (!Array.isArray(options[key]) || options[key].length > 5000 ||
       options[key].some(value => typeof value !== 'string' || !value.trim() || value.length > 512 || value.includes('\0')))) return null

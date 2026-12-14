@@ -125,7 +125,7 @@ export class ItemWindowSession extends WindowLibrary {
   decode(row) {
     const valid=id=>typeof id==='string' && id.trim() && id.length<=8192 && !/[\u0000-\u001f]/.test(id)
     if (!valid(row?.id) || row.recordId!==undefined && !valid(row.recordId) || row.scopeId!==undefined && !valid(row.scopeId)) return null
-    return {...(row.recordId?{recordId:row.recordId}:{}),...(row.scopeId?{scopeId:row.scopeId}:{})}
+    return {...(row.recordId?{recordId:row.recordId}:{}),...(row.scopeId?{scopeId:row.scopeId}:{}),...(row.showPriorityQuadrant===true?{showPriorityQuadrant:true}:{})}
   }
   add(id,scopeId) {
     if (!this.decode({id,scopeId})) throw Error('This item is unavailable.')

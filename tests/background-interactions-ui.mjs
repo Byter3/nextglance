@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict'
 import {mkdir,writeFile} from 'node:fs/promises'
 import {chromium} from 'playwright'
+import {createServer} from 'vite'
+import {fileURLToPath} from 'node:url'
 import {plannerFixture} from './fixtures.mjs'
 
 const fixed=new Date('2026-11-11T08:00:00Z'),fixture=plannerFixture(fixed)
@@ -12,6 +14,8 @@ fixture.storage={syncStatus:'synced',lastSyncedAt:fixed.toISOString(),localPath:
 Object.assign(fixture.records.find(record=>record.id==='task-today'),{status:'NEEDS-ACTION',percentComplete:0})
 Object.assign(fixture.records.find(record=>record.id==='card-mine'),{body:'Initial Deck description.',etag:'deck-v1'})
 await mkdir('artifacts',{recursive:true})
+const server=await createServer({configFile:fileURLToPath(new URL('../win/vite.config.ts',import.meta.url)),server:{host:'127.0.0.1',port:0,strictPort:false,hmr:false},logLevel:'error'})
+await server.listen()
 const browser=await chromium.launch({headless:true,channel:'msedge'})
 const page=await browser.newPage({viewport:{width:1680,height:1100},timezoneId:'Europe/Budapest'})
 page.setDefaultTimeout(15000)
@@ -25,21 +29,21 @@ await page.addInitScript(initial=>{
   const persist=()=>sessionStorage.setItem(key,JSON.stringify(state))
   const control=window.__background={holdSync:false,holdRefresh:false,holdNative:false,holdSave:false,failSync:false,failRefresh:false,failNative:false,failSave:false,staleNextSave:false,remapTaskOnSync:false,heldSync:null,heldRefresh:null,heldNative:null,heldSave:null,saves:[],writes:[],reads:0,syncCalls:0,refreshCalls:0,remoteDeckDescription:null,
     snapshot(){return {state:clone(state),saves:clone(control.saves),writes:clone(control.writes),reads:control.reads,syncCalls:control.syncCalls,refreshCalls:control.refreshCalls,heldSync:Boolean(control.heldSync),heldRefresh:Boolean(control.heldRefresh),heldNative:Boolean(control.heldNative),heldSave:Boolean(control.heldSave)}},
-    setConnected(value){state.connection.connected=value;persist()},
+    setConnected(value){state.connection.connected=value;for(const status of state.statuses)status.cached=!value;persist()},
     release(kind){const name=`held${kind}`;if(!control[name])throw Error(`No held ${kind} operation`);const release=control[name];control[name]=null;release()},
   }
   const read=async()=>{control.reads++;return clone(state)}
   const stamp=()=>{state.storage={...state.storage,syncStatus:'synced',message:undefined,lastSyncedAt:new Date().toISOString()};persist()}
   function remoteProperty(name){state.workspace.properties[name]={value:'retained remote data'};state.workspace.spaces.find(space=>space.id==='space-work').name=name;state.revision++;persist()}
-  function canonicalizeTask(){
+  function canonicalizeTask(target){
     const old='task-today',canonical='task-today-cloud'
-    state.records.find(record=>record.id===old).id=canonical
-    state.workspace.identities.find(identity=>identity.id===old).id=canonical
-    state.recordIdAliases={...state.recordIdAliases,[old]:canonical}
-    for(const plan of state.workspace.plans)if(plan.recordId===old)plan.recordId=canonical
-    for(const edge of state.workspace.relations){if(edge.fromId===old)edge.fromId=canonical;if(edge.toId===old)edge.toId=canonical}
-    if(state.workspace.properties[old]){state.workspace.properties[canonical]=state.workspace.properties[old];delete state.workspace.properties[old]}
-    state.revision++;persist()
+    target.records.find(record=>record.id===old).id=canonical
+    target.workspace.identities.find(identity=>identity.id===old).id=canonical
+    target.recordIdAliases={...target.recordIdAliases,[old]:canonical}
+    for(const plan of target.workspace.plans)if(plan.recordId===old)plan.recordId=canonical
+    for(const edge of target.workspace.relations){if(edge.fromId===old)edge.fromId=canonical;if(edge.toId===old)edge.toId=canonical}
+    if(target.workspace.properties[old]){target.workspace.properties[canonical]=target.workspace.properties[old];delete target.workspace.properties[old]}
+    target.revision++
   }
   async function sync(){
     control.syncCalls++
@@ -48,12 +52,18 @@ await page.addInitScript(initial=>{
     if(control.holdSync){
       await new Promise(resolve=>control.heldSync=resolve)
       control.holdSync=false;remoteProperty('Remote sync change')
-      if(control.remapTaskOnSync){control.remapTaskOnSync=false;canonicalizeTask()}
-      state.storage={...state.storage,syncStatus:state.revision===revision+1?'synced':'pending'};persist()
       // Deliberately return a snapshot from before concurrent local edits.
       before.workspace.properties['Remote sync change']={value:'retained remote data'}
       before.workspace.spaces.find(space=>space.id==='space-work').name='Remote sync change'
       before.revision=revision+1;before.storage={...before.storage,syncStatus:'synced'}
+      // Check both publication orders. The older bridge reply may carry the
+      // new aliases, or the native acknowledgement may be first to carry them.
+      if(control.remapTaskOnSync){
+        canonicalizeTask(state)
+        if(control.remapTaskOnSync==='sync')canonicalizeTask(before)
+        control.remapTaskOnSync=false
+      }
+      state.storage={...state.storage,syncStatus:state.revision===before.revision?'synced':'pending'};persist()
       return before
     }
     stamp();return read()
@@ -94,7 +104,9 @@ await page.addInitScript(initial=>{
 
 const snapshot=()=>page.evaluate(()=>window.__background.snapshot())
 const settle=async()=>{await page.evaluate(()=>Promise.resolve());await page.evaluate(()=>Promise.resolve())}
-const button=()=>page.getByRole('button',{name:'Show done',exact:true})
+const filters=()=>page.getByRole('button',{name:'Filters',exact:true})
+const toggle=()=>page.locator('.filter-popover').getByRole('checkbox',{name:/^Show (completed and cancelled|cancelled tasks)$/})
+const completion=()=>page.locator('.filter-popover').getByRole('combobox',{name:'Completed items',exact:true})
 const topbar=()=>page.locator('.app-topbar')
 const cloud=()=>topbar().locator('.sync-button')
 const refresh=()=>topbar().getByRole('button',{name:'Refresh Nextcloud sources',exact:true})
@@ -103,61 +115,96 @@ const status=()=>details().getByLabel('Task status',{exact:true})
 async function chooseStatus(value){await status().click();await page.locator(`.status-select-option[data-value="${value}"]`).click()}
 const taskRow=()=>page.locator('.list-table-row').filter({hasText:'Prepare review notes'})
 const release=kind=>page.evaluate(kind=>window.__background.release(kind),kind)
-async function click(locator){await locator.click({force:true});await settle()}
+async function click(locator){
+  // The fake clock is paused. Check availability before skipping Playwright's
+  // two-frame movement check, then let the actual click reach its handler.
+  await locator.waitFor({state:'visible'})
+  assert.equal(await locator.isEnabled(),true,`Expected an enabled control: ${locator}`)
+  await locator.click({force:true});await settle()
+}
+async function tick(ms=60){await page.clock.runFor(ms);await settle()}
 async function until(predicate,message){const end=Date.now()+15000;while(Date.now()<end){if(predicate(await snapshot()))return;await new Promise(resolve=>setTimeout(resolve,25))}assert.fail(message)}
-async function view(label){await click(page.getByRole('tab',{name:label,exact:true}));await until(value=>value.state.workspace.planner.view===label.toLowerCase(),`Save ${label} view`)}
-async function showDone(value){if((await button().getAttribute('aria-pressed'))!==String(value))await click(button());await until(data=>(data.state.workspace.planner.showCompletedByView?.[data.state.workspace.planner.view]??data.state.workspace.planner.showCompleted)===value,`Save Show done=${value}`);assert.equal(await button().getAttribute('aria-pressed'),String(value))}
+async function view(label){
+  const tab=page.getByRole('tab',{name:label,exact:true})
+  if(await tab.getAttribute('aria-selected')!=='true')await click(tab)
+  assert.equal(await tab.getAttribute('aria-selected'),'true',`Open ${label}`)
+}
+// FILTER-03 stores page filters independently of planner writes. HISTORY-03
+// gives Timeline and Board separate completion history and cancellation fields.
+async function showDone(value,change=true){
+  if(await filters().getAttribute('aria-expanded')!=='true')await click(filters())
+  await toggle().waitFor()
+  assert.equal(await toggle().isEnabled(),true)
+  if(change&&await toggle().isChecked()!==value)await click(toggle())
+  assert.equal(await toggle().isChecked(),value)
+  const history=await topbar().getByRole('tab',{name:/^(Timeline|Board)$/,selected:true}).count()===1
+  assert.equal(await completion().count(),Number(history))
+  if(history){
+    const mode=value?'all':'zero'
+    if(change)await completion().selectOption(mode)
+    assert.equal(await completion().inputValue(),mode)
+    assert.equal(await toggle().isChecked(),value,'Completion history must leave cancelled-task visibility unchanged')
+  }
+  await click(filters())
+}
 async function cloudState(expected){const end=Date.now()+15000;while(Date.now()<end){if(await cloud().getAttribute('data-sync-state')===expected)return;await new Promise(resolve=>setTimeout(resolve,25))}assert.equal(await cloud().getAttribute('data-sync-state'),expected)}
 async function openTask(){if(await details().count())return;await taskRow().click();await status().waitFor()}
 async function sourceSaved(value){await until(data=>data.state.records.find(record=>record.id===(data.state.recordIdAliases?.['task-today']||'task-today')).status===value,`Native status ${value} must save`);await settle()}
 async function closeDetails(){if(await details().count())await click(details().getByRole('button',{name:'Close item details',exact:true}))}
-async function syncNow(){await click(cloud());await cloudState('synced')}
+async function syncNow(){await startSync();await cloudState('synced')}
+async function closeDialog(){await click(page.getByRole('button',{name:'Close dialog',exact:true}))}
+async function startSync(){
+  const count=(await snapshot()).syncCalls
+  const dialog=await settingsDialog()
+  const planner=dialog.locator('.planner-storage-settings').getByRole('button',{name:'Sync planner',exact:true})
+  assert.equal(await planner.isEnabled(),true)
+  await click(planner)
+  await until(data=>data.syncCalls>count,'Manual planner sync must reach the bridge')
+  await closeDialog()
+}
 async function settingsDialog(){
-  await closeDetails()
-  const navigation=topbar().getByRole('button',{name:'Open navigation',exact:true})
-  if(await navigation.isVisible())await click(navigation)
-  await click(page.locator('.sidebar-settings'))
+  await click(cloud());await tick()
   const dialog=page.getByRole('dialog',{name:'Settings and connection',exact:true})
   await dialog.waitFor();return dialog
 }
 
 try{
-  await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173');await page.locator('.list-view').waitFor();await settle()
+  await page.goto('http://127.0.0.1:'+server.httpServer.address().port);await page.locator('.list-view').waitFor();await settle()
   const matching=topbar().getByRole('button',{name:'Find matching events',exact:true})
-  assert.equal((await matching.textContent()).trim(),'','Matching events is icon-only')
+  assert.equal(await matching.isVisible(),true)
+  assert.equal(await matching.locator('.global-action-label').isVisible(),false,'Wide layout hides the narrow menu label')
   assert.ok(await matching.getAttribute('title'));assert.ok(await matching.locator('svg').count())
   await cloudState('synced');assert.equal(await cloud().locator('.cloud-check').count(),1)
   checks.push('Global matching action is an accessible icon with a tooltip, and a checked cloud identifies a current healthy connection')
 
   const choices={Overview:true,Calendar:true,Timeline:false,Board:true,List:false}
   for(const [label,value] of Object.entries(choices)){await view(label);await showDone(!value);await showDone(value)}
-  for(const [label,value] of Object.entries(choices)){await view(label);assert.equal(await button().getAttribute('aria-pressed'),String(value),`${label} restores its choice`)}
-  await page.reload();await button().waitFor();await settle()
-  for(const [label,value] of Object.entries(choices)){await view(label);assert.equal(await button().getAttribute('aria-pressed'),String(value),`${label} restores after reload`)}
+  for(const [label,value] of Object.entries(choices)){await view(label);await showDone(value,false)}
+  await page.reload();await filters().waitFor();await settle()
+  for(const [label,value] of Object.entries(choices)){await view(label);await showDone(value,false)}
   await view('List');await showDone(true);await openTask();await chooseStatus('COMPLETED');await sourceSaved('COMPLETED')
-  assert.equal(await taskRow().count(),1,'Completing a task keeps it in the list when Show done is enabled')
+  assert.equal(await taskRow().count(),1,'The completed task stays visible when completed work is included')
   await showDone(false);assert.equal(await taskRow().count(),0)
   await showDone(true);assert.equal(await taskRow().count(),1)
   await chooseStatus('NEEDS-ACTION');await sourceSaved('NEEDS-ACTION');await closeDetails()
-  await page.getByLabel('Search this view',{exact:true}).fill('Prepare review notes')
+  await page.getByRole('textbox',{name:'Search this view',exact:true}).fill('Prepare review notes')
   await click(page.getByRole('button',{name:'Filters',exact:true}))
   await click(page.getByRole('button',{name:'Reset',exact:true}))
-  assert.equal(await button().getAttribute('aria-pressed'),'true','Resetting filters preserves the remembered layout preference')
-  if(await page.locator('.filter-popover').count())await click(page.getByRole('button',{name:'Filters',exact:true}))
-  checks.push('All five layouts remember independent done visibility through navigation and reload; completion stays visible when enabled and filter reset preserves the choice')
+  await showDone(true,false)
+  checks.push('Five work views remember visibility through navigation and reload. Timeline and Board keep separate completion histories. Reset preserves the selected visibility.')
 
   await openTask();await syncNow()
-  await page.evaluate(()=>window.__background.holdSync=true);await click(cloud())
+  await page.evaluate(()=>window.__background.holdSync=true);await startSync()
   await until(value=>value.heldSync,'Cloud sync should be held');await cloudState('syncing')
-  assert.equal(await topbar().locator('.sync-activity-icon.spinning').count(),1)
-  assert.equal(await button().isEnabled(),true);assert.equal(await status().isEnabled(),true)
+  assert.equal(await topbar().locator('.sync-activity-icon.spinning:visible').count(),1)
+  assert.equal(await filters().isEnabled(),true);assert.equal(await status().isEnabled(),true)
   await view('Board');await showDone(false)
   await chooseStatus('IN-PROCESS');await sourceSaved('IN-PROCESS')
   assert.equal(await status().getAttribute('data-value'),'IN-PROCESS')
   await release('Sync');await settle()
   await until(value=>!value.heldSync&&value.state.workspace.properties['Remote sync change'],'Remote metadata commits on completion')
   assert.equal(await page.getByRole('tab',{name:'Board',exact:true}).getAttribute('aria-selected'),'true')
-  assert.equal(await button().getAttribute('aria-pressed'),'false')
+  await showDone(false,false)
   assert.equal(await status().getAttribute('data-value'),'IN-PROCESS','A stale sync response cannot revert a newer native edit')
   await page.locator('.space-nav').filter({hasText:'Remote sync change'}).waitFor({state:'attached'})
   assert.equal((await snapshot()).state.workspace.properties['Remote sync change'].value,'retained remote data')
@@ -171,20 +218,25 @@ try{
   assert.equal(await status().getAttribute('data-value'),'CANCELLED','Native status changes optimistically during refresh')
   await release('Refresh');await settle()
   assert.equal(await status().getAttribute('data-value'),'CANCELLED','Refresh must preserve the pending native edit')
-  assert.equal(await button().getAttribute('aria-pressed'),'true')
-  assert.equal(await topbar().locator('.sync-activity-icon.spinning').count(),1,'Native write keeps the small activity icon spinning')
+  await showDone(true,false)
+  assert.equal(await topbar().locator('.sync-activity-icon.spinning:visible').count(),1,'Native write keeps the small activity icon spinning')
   await page.evaluate(()=>window.__background.holdNative=false);await release('Native');await sourceSaved('CANCELLED')
   await syncNow();await closeDetails()
   checks.push('Native refresh stays interactive and preserves pending task edits, while one compact icon indicates refresh and write activity')
 
+  const staleSettings=await settingsDialog()
   await page.evaluate(()=>window.__background.staleNextSave=true)
-  await showDone(false)
+  await click(staleSettings.getByRole('button',{name:'Light',exact:true}))
+  await until(data=>data.state.workspace.appearance.mode==='light','Retry the theme edit on top of the new planner revision')
   assert.equal((await snapshot()).state.workspace.properties['Remote save-race change'].value,'retained remote data')
   assert.equal((await snapshot()).saves.at(-1).workspace.spaces.find(space=>space.id==='space-work').name,'Remote save-race change')
   assert.equal(await page.getByRole('button',{name:'Retry save',exact:true}).count(),0,'A safe revision rebase should finish automatically')
+  await click(staleSettings.getByRole('button',{name:'Dark',exact:true}))
+  await until(data=>data.state.workspace.appearance.mode==='dark','Restore the dark theme before testing a failed save')
+  await closeDialog()
   await page.locator('.space-nav').filter({hasText:'Remote save-race change'}).waitFor({state:'attached'})
   await syncNow()
-  checks.push('A background revision change rebases and saves the local preference without overwriting independent remote properties or forcing a manual retry')
+  checks.push('A stale planner revision rebases a shared theme edit while keeping independent remote properties')
 
   const settings=await settingsDialog()
   assert.equal((await snapshot()).state.workspace.appearance.mode,'dark')
@@ -202,16 +254,19 @@ try{
   await page.evaluate(()=>{window.__background.holdSave=true;window.__background.failSave=true})
   await click(queuedSettings.getByRole('button',{name:'Dark',exact:true}))
   await until(value=>value.heldSave,'The first shared edit is held before its failed acknowledgment')
-  await click(queuedSettings.getByRole('button',{name:'Close dialog',exact:true}))
-  const queuedVisibility=await button().getAttribute('aria-pressed')!=='true'
-  await click(button())
+  await click(queuedSettings.locator('summary').filter({hasText:'Calendar colors'}))
+  const color=queuedSettings.locator('input[type=color]').first()
+  await color.waitFor()
+  await color.fill('#12789a')
+  await color.dispatchEvent('change')
+  await closeDialog()
   await page.evaluate(()=>window.__background.holdSave=false);await release('Save')
-  await until(value=>value.state.workspace.appearance.mode==='dark'&&value.state.workspace.planner.showCompletedByView.list===queuedVisibility,'A later queued save must retain the first failed shared edit as well as the later visibility change')
+  await until(value=>value.state.workspace.appearance.mode==='dark'&&Object.values(value.state.workspace.appearance.calendarColors).includes('#12789a'),'A queued calendar color must retain the earlier failed theme edit')
   assert.equal(await page.getByRole('button',{name:'Retry save',exact:true}).count(),0)
   await syncNow()
   checks.push('Failed metadata saves retain their shared-field intent on Retry and through a later queued save; an unsaved draft never becomes its own merge baseline')
 
-  await page.evaluate(()=>window.__background.failSync=true);await click(cloud());await cloudState('error')
+  await page.evaluate(()=>window.__background.failSync=true);await startSync();await cloudState('error')
   assert.equal(await cloud().locator('.cloud-check').count(),0,'Failed metadata sync cannot claim everything is current')
   await syncNow()
   await page.evaluate(()=>window.__background.failRefresh=true);await click(refresh());await cloudState('stale')
@@ -226,6 +281,7 @@ try{
 
   await closeDetails();await view('List');await syncNow()
   await click(page.locator('.list-table-row').filter({hasText:'Edit the opening sequence'}))
+  await tick() // The inspector mounts its description after the first frame.
   assert.match(await details().locator('.description-section').textContent(),/Initial Deck description/)
   const beforePoll=await snapshot()
   await page.evaluate(()=>window.__background.remoteDeckDescription='Deck description changed on another device.')
@@ -238,36 +294,57 @@ try{
   assert.match(await cloud().getAttribute('title'),/\d{1,2}[:.]\d{2}/,'Cloud tooltip includes the last successful refresh time')
   checks.push('Minute polling checks native sources and custom metadata, updates an open Deck description, and exposes the successful refresh time in the cloud tooltip')
 
-  await closeDetails();await page.evaluate(()=>window.__background.setConnected(false));await page.reload();await button().waitFor();await cloudState('offline')
+  // Signed-in cached records awaiting access verification are distinct from
+  // an actual network disconnect. Keep the saved account in both cases.
+  await closeDetails();await page.evaluate(()=>window.__background.setConnected(false));await page.reload();await filters().waitFor();await cloudState('saved')
   assert.equal(await cloud().locator('.cloud-check').count(),0)
-  assert.equal(await cloud().isDisabled(),true)
-  assert.match(await cloud().getAttribute('title'),/offline|not connected/i)
+  await page.context().setOffline(true);await cloudState('offline')
+  assert.equal(await cloud().locator('.cloud-check').count(),0)
+  assert.equal(await cloud().isEnabled(),true)
+  assert.match(await cloud().getAttribute('title'),/offline|not connected|sign in|reconnect/i)
+  const offlineDialog=await settingsDialog()
+  const offlineSync=offlineDialog.getByRole('button',{name:'Sync planner',exact:true})
+  assert.ok(await offlineSync.count())
+  for(const action of await offlineSync.all())assert.equal(await action.isDisabled(),true)
+  await closeDialog()
   assert.equal(await page.locator('.list-table-row').filter({hasText:'Edit the opening sequence'}).count(),1,'Cached Deck work remains visible offline')
-  await page.evaluate(()=>window.__background.setConnected(true));await page.reload();await button().waitFor();await cloudState('synced')
+  await page.context().setOffline(false)
+  await page.evaluate(()=>window.__background.setConnected(true));await page.reload();await filters().waitFor();await cloudState('synced')
   checks.push('Offline state is distinct from stale/syncing/current and keeps cached source content available')
 
-  await view('List');await showDone(true);await openTask()
-  await chooseStatus('NEEDS-ACTION');await sourceSaved('NEEDS-ACTION');await syncNow()
-  await page.evaluate(()=>{window.__background.holdSync=true;window.__background.remapTaskOnSync=true})
-  await click(cloud());await until(value=>value.heldSync,'Hold sync before canonical identity adoption')
-  await page.evaluate(()=>window.__background.holdNative=true)
-  await chooseStatus('IN-PROCESS');await until(value=>value.heldNative,'Hold the native edit under the old UUID')
-  await release('Sync')
-  await until(value=>value.state.recordIdAliases?.['task-today']==='task-today-cloud','Sync should align the local UUID to the cloud identity')
-  await settle()
-  assert.equal(await status().getAttribute('data-value'),'IN-PROCESS','The selected inspector and optimistic status survive canonical ID adoption')
-  assert.equal(await taskRow().count(),1,'The old and cloud UUID must not produce duplicate task rows')
-  await page.evaluate(()=>window.__background.holdNative=false);await release('Native');await sourceSaved('IN-PROCESS')
-  assert.equal(await page.locator('.source-edit-error').count(),0,'A native acknowledgment under the canonical ID must resolve the original save queue')
-  await chooseStatus('COMPLETED');await sourceSaved('COMPLETED')
-  assert.equal((await snapshot()).writes.at(-1).id,'task-today-cloud','The next inspector edit targets the canonical ID')
-  assert.equal(await status().getAttribute('data-value'),'COMPLETED');assert.equal(await taskRow().count(),1)
-  assert.equal((await snapshot()).state.records.filter(record=>['task-today','task-today-cloud'].includes(record.id)).length,1)
-  await syncNow()
-  checks.push('Canonical UUID adoption during a held native edit keeps one task, preserves its inspector and optimistic draft, accepts the remapped acknowledgment, and uses the canonical ID for subsequent edits')
+  for(const firstAlias of ['sync','acknowledgement']){
+    if(firstAlias==='acknowledgement'){
+      await page.evaluate(()=>sessionStorage.removeItem('background-interactions-fixture'))
+      await page.reload();await filters().waitFor();await cloudState('synced')
+    }
+    await view('List');await showDone(true);await openTask()
+    if(await status().getAttribute('data-value')!=='NEEDS-ACTION')await chooseStatus('NEEDS-ACTION')
+    await sourceSaved('NEEDS-ACTION');await syncNow()
+    await page.evaluate(timing=>{window.__background.holdSync=true;window.__background.remapTaskOnSync=timing},firstAlias)
+    await startSync();await until(value=>value.heldSync,'Hold sync before canonical identity adoption')
+    await page.evaluate(()=>window.__background.holdNative=true)
+    await chooseStatus('IN-PROCESS');await until(value=>value.heldNative,'Hold the native edit under the old UUID')
+    assert.equal((await snapshot()).writes.at(-1).id,'task-today')
+    await release('Sync')
+    await until(value=>value.state.recordIdAliases?.['task-today']==='task-today-cloud','Sync should align the local UUID to the cloud identity')
+    await settle()
+    assert.equal(await status().getAttribute('data-value'),'IN-PROCESS','The selected inspector and optimistic status survive canonical ID adoption')
+    assert.equal(await taskRow().count(),1,'The old and cloud UUID must not produce duplicate task rows')
+    await page.evaluate(()=>window.__background.holdNative=false);await release('Native');await sourceSaved('IN-PROCESS')
+    assert.equal(await page.locator('.source-edit-error').count(),0,'A native acknowledgment under the canonical ID must resolve the original save queue')
+    const acknowledged=(await snapshot()).state.records.find(item=>item.id==='task-today-cloud')
+    await chooseStatus('COMPLETED');await sourceSaved('COMPLETED')
+    const updated=await snapshot()
+    assert.equal(updated.writes.at(-1).id,'task-today-cloud',`The next inspector edit targets the canonical ID after the alias arrives in the ${firstAlias}`)
+    assert.equal(updated.writes.at(-1).etag,acknowledged.etag,'The next edit checks the newly acknowledged ETag')
+    assert.equal(await status().getAttribute('data-value'),'COMPLETED');assert.equal(await taskRow().count(),1)
+    assert.equal(updated.state.records.filter(record=>['task-today','task-today-cloud'].includes(record.id)).length,1)
+    await syncNow()
+    checks.push(`The ${firstAlias} provides the alias first. One task, inspector, and optimistic draft survive, and the next edit uses the canonical ID and version.`)
+  }
 
   await page.screenshot({path:'artifacts/background-interactions.png'})
   assert.deepEqual(errors,[])
   const report={passed:checks.length,checks,rendererErrors:errors}
   await writeFile('artifacts/background-interactions-ui.json',JSON.stringify(report,null,2));console.log(JSON.stringify(report,null,2))
-}catch(error){await page.screenshot({path:'artifacts/background-interactions-failure.png',fullPage:true});throw error}finally{await browser.close()}
+}catch(error){await page.screenshot({path:'artifacts/background-interactions-failure.png',fullPage:true});throw error}finally{await browser.close();await server.close()}

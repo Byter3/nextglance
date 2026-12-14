@@ -84,7 +84,7 @@ async function precise(){await editor().locator('.dates-precise>summary').click(
 async function shift(locator,days){const handle=await locator.boundingBox(),lane=await editor().locator('.dates-edit-lane').boundingBox();await page.mouse.move(handle.x+handle.width/2,handle.y+handle.height/2);await page.mouse.down();await page.mouse.move(handle.x+handle.width/2+lane.width/14*days,handle.y+handle.height/2,{steps:10});await page.mouse.up()}
 try{
   await page.clock.setFixedTime(new Date('2026-11-04T08:00:00Z'))
-  await page.goto('http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
+  await page.goto(process.env.NEXTSPACE_TEST_URL||'http://127.0.0.1:5173');await page.locator('.overview-split').waitFor()
   await open('Collect reference material');await inspector().getByRole('button',{name:'Set dates',exact:true}).waitFor();await edit()
   const dates=await readDays();await select(2,5)
   assert.equal((await writes()).length,0,'Dragging must only edit the draft')

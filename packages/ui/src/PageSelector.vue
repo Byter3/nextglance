@@ -35,7 +35,13 @@ async function keyboard(event:KeyboardEvent){
   if(event.key==='Enter'||event.key===' '){event.preventDefault();event.stopPropagation();if(open.value)choose(active.value);else await reveal()}
 }
 function outside(event:Event){if(open.value&&!trigger.value?.contains(event.target as Node)&&!menu.value?.contains(event.target as Node))close()}
-function scroll(event:Event){if(open.value&&!menu.value?.contains(event.target as Node))close()}
+function scroll(event:Event){
+  if(!open.value)return
+  // Only a scrolling ancestor can move the anchor. The Board may still be
+  // scrolling to the selected card when the header menu opens.
+  const target=event.target
+  if(target===window||target===document||(target instanceof Element&&target.contains(trigger.value??null)))close()
+}
 function resize(){close()}
 watch(()=>[props.modelValue,props.scopeName,props.disabled],()=>close())
 onMounted(()=>{document.addEventListener('pointerdown',outside,true);document.addEventListener('focusin',outside,true);window.addEventListener('scroll',scroll,true);window.addEventListener('resize',resize)})

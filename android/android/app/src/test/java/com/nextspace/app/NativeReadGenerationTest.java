@@ -6,6 +6,30 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public class NativeReadGenerationTest {
+    @Test public void widgetQueueReadsUploaderNamespaceAndLoadsBodiesOnlyOnProjection()throws Exception{
+        var account=new NativeLoginFlow.Account("fixture","https://cloud.example","alex");
+        var session=new NativeSyncRuntime.Session(null,account,"selection",0,0);
+        String queueKey=NativeLoginFlow.digest("fixture\0https://cloud.example\0alex");
+        String archiveKey=NativeLoginFlow.digest("https://cloud.example\0alex\0fixture");
+        assertNotEquals(queueKey,archiveKey);
+        var rows=new com.google.gson.JsonArray();rows.add("pending");
+        var loaded=new java.util.concurrent.atomic.AtomicInteger();
+        NativeReadGeneration.Revision revision=key->{assertEquals(queueKey,key);return "1";};
+        NativeReadGeneration.PendingRows bodies=key->{
+            assertEquals(queueKey,key);
+            loaded.incrementAndGet();
+            return new NativeSyncDatabase.QueueRead("1",rows);
+        };
+        var pending=NativeReadGeneration.PendingWidgets.inspect(session,revision);
+        assertTrue(pending.current(revision));
+        assertEquals(0,loaded.get());
+        assertSame(rows,pending.load(bodies));
+        assertEquals(1,loaded.get());
+        assertFalse(pending.current(key->"2"));
+        var conflict=assertThrows(NativeLoginFlow.Failure.class,()->pending.load(key->new NativeSyncDatabase.QueueRead("2",rows)));
+        assertEquals("CONFLICT",conflict.code);
+    }
+
     @Test public void projectionReceiptExpiresOnCoverageAccessOrSettingsChange()throws Exception{
         var input=new com.google.gson.JsonObject();
         input.addProperty("now",java.time.Instant.parse("2026-01-03T22:00:00Z").toEpochMilli());
@@ -13,6 +37,12 @@ public class NativeReadGenerationTest {
         input.add("readDenials",new com.google.gson.JsonArray());
         var slots=Map.of("archive","a","edits","b","settings","c");
         String old=NativeHeadlessProjector.localStamp(slots,input);
+        input.addProperty("pendingRevision","pending");
+        String pending=NativeHeadlessProjector.localStamp(slots,input);
+        assertNotEquals(old,pending);
+        input.addProperty("pendingRevision","confirmed");
+        assertNotEquals(pending,NativeHeadlessProjector.localStamp(slots,input));
+        input.remove("pendingRevision");
         input.addProperty("now",java.time.Instant.parse("2026-01-03T22:01:00Z").toEpochMilli());
         assertEquals(old,NativeHeadlessProjector.localStamp(slots,input));
         assertNotEquals(old,NativeHeadlessProjector.localStamp(Map.of("archive","a","edits","b","settings","changed"),input));

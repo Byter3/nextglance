@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { CalendarDays, Link2, Plus, ChevronRight, X, AlertCircle } from 'lucide-vue-next'
 import { linkedWorkSessions, scheduledWorkFor, eventConflicts } from '@nextspace/core/scheduling.mjs'
 import {recordTags} from '@nextspace/core/record-presentation.mjs'
+import type {JumpIntent} from '@nextspace/core/linked-navigation.mjs'
 import LinkedJump from './LinkedJump.vue'
 import RecordTagMarkers from './RecordTagMarkers.vue'
 import type { PlannerView, RecordTag, Relation, WorkspaceRecord } from '@nextspace/contracts'
@@ -11,7 +12,7 @@ const props=defineProps<{view?:PlannerView;record:WorkspaceRecord;records:Worksp
 const sourceTint=(record:WorkspaceRecord)=>props.sourceColorFor?.(record)||props.colorFor(record)
 const itemTags=(record:WorkspaceRecord)=>props.tagsFor?.(record)||recordTags(record)
 const itemTitle=(record:WorkspaceRecord)=>`${record.title} · ${record.collectionTitle||record.source}${itemTags(record).length?' · Tags: '+itemTags(record).map(tag=>tag.title).join(', '):''}`
-const emit=defineEmits<{jump:[intent:{id:string;view?:'calendar'|'timeline'}];schedule:[];link:[];open:[record:WorkspaceRecord];unlink:[relation:Relation]}>()
+const emit=defineEmits<{jump:[intent:JumpIntent];schedule:[];link:[];open:[record:WorkspaceRecord];unlink:[relation:Relation]}>()
 const work=computed(()=>props.record.kind==='task'||props.record.kind==='card')
 const sessions=computed(()=>linkedWorkSessions(props.record.id,props.records,props.relations).map(session=>({...session,conflicts:eventConflicts(session.event,props.records)})))
 const tasks=computed(()=>scheduledWorkFor(props.record.id,props.records,props.relations))
@@ -31,7 +32,7 @@ const missing=computed(()=>props.relations.filter(edge=>edge.type==='scheduled_d
     </div>
     <div v-for="relation in missing" :key="relation.id" class="missing-session"><span>Linked event unavailable in loaded calendars</span><button class="icon-button" :disabled="locked" aria-label="Unlink unavailable work session" @click="emit('unlink',relation)"><X :size="13"/></button></div>
     <p v-if="work&&!sessions.length&&!missing.length" class="field-hint">Reserve time for this work in a Nextcloud calendar, or link an existing booking.</p>
-    <div v-for="{record:task,relation} in tasks" :key="relation.id" class="scheduled-task" :style="{'--item-color':colorFor(task),'--source-color':sourceTint(task)}"><Link2 :size="16" :style="{color:sourceTint(task)}"/><button :title="itemTitle(task)" @click="emit('open',task)"><strong>{{task.title}}</strong><small class="connection-source"><i class="connection-source-dot" :style="{backgroundColor:sourceTint(task)}"/>{{task.collectionTitle}}</small><RecordTagMarkers class="connection-tags" :tags="itemTags(task)" :compact="false" :limit="2"/></button><LinkedJump :record-id="task.id" :title="task.title" :view="view||'overview'" @jump="emit('jump',$event)"/><button class="icon-button" :disabled="locked" :aria-label="`Unlink scheduled work ${task.title}`" @click="emit('unlink',relation)"><X :size="13"/></button></div>
+    <div v-for="{record:task,relation} in tasks" :key="relation.id" class="scheduled-task" :style="{'--item-color':colorFor(task),'--source-color':sourceTint(task)}"><Link2 :size="16" :style="{color:sourceTint(task)}"/><button :title="itemTitle(task)" @click="emit('open',task)"><strong>{{task.title}}</strong><small class="connection-source"><i class="connection-source-dot" :style="{backgroundColor:sourceTint(task)}"/>{{task.collectionTitle}}</small><RecordTagMarkers class="connection-tags" :tags="itemTags(task)" :compact="false" :limit="2"/></button><LinkedJump :kind="task.kind" :record-id="task.id" :title="task.title" :view="view||'overview'" @jump="emit('jump',$event)"/><button class="icon-button" :disabled="locked" :aria-label="`Unlink scheduled work ${task.title}`" @click="emit('unlink',relation)"><X :size="13"/></button></div>
     <p v-if="!work&&!tasks.length" class="field-hint">No work linked to this event. Open a task or card and choose Link existing event.</p>
     <div v-if="eventOverlaps.length" class="booking-collision"><AlertCircle :size="15"/><span>Overlapping busy bookings<button v-for="other in eventOverlaps" :key="other.id" @click="emit('open',other)">{{other.title}} · {{eventLabel(other)}}</button></span></div>
   </section>

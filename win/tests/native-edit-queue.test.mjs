@@ -4,6 +4,9 @@ import {createRequire} from 'node:module'
 
 const {createNativeEditQueue,projectNativeEdits} = createRequire(import.meta.url)('../electron/native-edit-queue.cjs')
 const {sendNoteCapture} = createRequire(import.meta.url)('../electron/note-capture.cjs')
+const {prepareDavEdit,sendDavEdit,advanceDavEdit,validDavEntry,applyDavEdit,loadDavRules}=createRequire(import.meta.url)('../electron/dav-edits.cjs')
+const {createPublicationReader}=createRequire(import.meta.url)('../electron/publication.cjs')
+await loadDavRules()
 const account = character => ({scope:`account-${character.repeat(64)}`,directory:`fictional-profile-${character}`})
 const id = number => `30000000-0000-4000-8000-${String(number).padStart(12,'0')}`
 const task = number => ({id:id(number),operation:'createTask',source:'tasks',collectionId:'tasks',destination:'https://cloud.example.test/remote.php/dav/calendars/fixture/tasks/',title:`Task ${number}`,task:{description:'',tags:['category']}})
@@ -153,4 +156,122 @@ test('transient failure waits and another queued edit gets an independent attemp
   await f.advance(3000)
   assert.deepEqual(q.entries(accountA),[])
   assert.deepEqual(f.sent.map(send=>send[0]),[id(7),id(8),id(7)])
+})
+
+const davAccount={serverUrl:'https://cloud.example.test',username:'fixture',connected:true}
+const collection={source:'tasks',id:'tasks',remote:{href:task(10).destination}}
+const record={source:'tasks',kind:'task',title:'Private task',body:'Original',id:'item',collectionId:'tasks',
+  status:'NEEDS-ACTION',tags:['Other'],etag:'"v1"',identity:{source:'tasks',key:'key'},
+  remote:{href:collection.remote.href+'item.ics',uid:'fixture-uid',raw:'Private raw'}}
+const prepared=(number,operation,change,previous=[],row=record)=>prepareDavEdit({id:id(number),operation,
+  input:{id:row.id,etag:row.etag,expectedAccount:{serverUrl:davAccount.serverUrl,username:davAccount.username},requireRemote:false,...change},record:row,collection,account:davAccount,previous})
+const initial=prepared(30,'updateDescription',{description:'Revised'})
+const removal=prepared(31,'deleteTask',{},[initial])
+const updated={...record,body:'Revised',etag:'"v2"',remote:{...record.remote,raw:'New raw'}}
+const delivery=(fresh,options={})=>({record,collection,client:{serverUrl:davAccount.serverUrl,
+  refreshRecordForEdit:async()=>({record:fresh})},checkActive(){},checkpoint:async()=>{},adopt:async()=>{},...options})
+
+test('ordered DAV only adopts the exact confirmed earlier revision for a deletion, including restart',async()=>{
+  assert.equal(removal.dav.reviewed.body,'Revised')
+  const first=delivery(record)
+  let persisted
+  first.checkpoint=async patch=>{persisted=structuredClone(patch)}
+  first.client.updateDescription=async input=>{
+    assert.equal(input.etag,record.etag)
+    return {raw:updated.remote.raw,etag:updated.etag}
+  }
+  first.client.savedRecord=async()=>updated
+  const confirmed=await sendDavEdit(initial,first)
+  assert.equal(persisted.dav.receipt,updated.etag)
+  assert.equal(confirmed.verifiedRecord.etag,updated.etag)
+  const recovered=await sendDavEdit({...initial,...persisted},delivery(updated))
+  const authorized=advanceDavEdit(removal,recovered.verifiedRecord)
+  assert.equal(authorized.dav.reviewed.etag,updated.etag)
+  assert.equal(authorized.dav.reviewed.remote.raw,'New raw')
+  assert.ok(validDavEntry(authorized))
+  let deleted=false
+  const deletePorts=delivery(updated,{record:updated,remove:async()=>{deleted=true}})
+  deletePorts.client.deleteTask=async input=>{assert.equal(input.etag,updated.etag);return {deleted:true}}
+  assert.equal((await sendDavEdit(authorized,deletePorts)).status,'confirmed')
+  assert.equal(deleted,true)
+  for(const changed of [{title:'Other'},{etag:'"v3"'},{remote:{...updated.remote,uid:'other'}},{readonly:true}]){
+    deleted=false
+    assert.equal((await sendDavEdit(authorized,{...deletePorts,record:{...updated,...changed}})).status,'review')
+    assert.equal(deleted,false)
+  }
+})
+
+test('an uncertain acknowledgement confirms matching edit content but cannot authorize a delete, even on retry',async()=>{
+  const f=fixture(), q=f.queue(entry=>sendDavEdit(entry,delivery(updated)))
+  await q.activate(accountA,true)
+  await q.enqueue(accountA,initial);await q.enqueue(accountA,removal)
+  await f.advance()
+  assert.deepEqual(q.entries(accountA).map(row=>[row.operation,row.status]),[['deleteTask','review']])
+  await assert.rejects(q.manage(accountA,removal.id,false),/discard/i)
+  await q.activate(accountA,true);await f.advance(30000)
+  assert.equal(f.sent.length,1)
+  await q.manage(accountA,removal.id,true)
+  assert.deepEqual(q.entries(accountA),[])
+  assert.equal(advanceDavEdit(removal,{...updated,title:'Unrelated change'}).status,'review')
+})
+
+test('a same-resource conflict fences further edits, permits another upload and restores the readable row',async()=>{
+  const f=fixture(), q=f.queue(async entry=>entry.id===initial.id?sendDavEdit(entry,delivery({...updated,body:'Another draft'})):{status:'confirmed'})
+  await q.activate(accountA,true)
+  await q.enqueue(accountA,initial);await q.enqueue(accountA,removal)
+  await q.enqueue(accountA,task(32))
+  const project=()=>projectNativeEdits(q.entries(accountA),[record],[collection],{
+    recordAllowed:()=>true,collectionAllowed:()=>true,resolveRecordId:value=>value,canEdit:true,
+  })
+  assert.equal(project().records.some(row=>row.id===record.id),false)
+  await f.advance();await f.advance()
+  assert.deepEqual(f.sent.map(row=>row[0]),[initial.id,id(32)])
+  assert.equal(project().records[0].body,'Original')
+  assert.equal(project().pendingNativeEdits[0].status,'review')
+  await assert.rejects(q.manage(accountA,initial.id,true),/later changes/)
+  await assert.rejects(q.manage(accountA,removal.id,false),/earlier change/)
+  await q.manage(accountA,removal.id,true);await q.manage(accountA,initial.id,true)
+  assert.deepEqual(q.entries(accountA),[])
+})
+
+test('reviewed task priority, completion and date clearing are projected without changing unrelated fields',()=>{
+  const priority=prepared(40,'updateRecordAppearance',{highPriority:true})
+  const completion=prepared(41,'setTaskCompleted',{completed:true},[priority])
+  const due=prepared(42,'setTaskDue',{due:'2026-12-24'},[priority,completion])
+  const clear=prepared(43,'setTaskDue',{},[priority,completion,due])
+  const projected=[priority,completion,due,clear].reduce(applyDavEdit,record)
+  assert.deepEqual(projected.tags,['Other','High Priority'])
+  assert.equal(projected.priority,1)
+  assert.equal(projected.percentComplete,100)
+  assert.equal(projected.completed,true)
+  assert.equal(projected.due,undefined)
+  assert.equal(projected.body,record.body)
+  assert.equal(clear.dav.reviewed.due,'2026-12-24')
+  for(const change of [{requireRemote:true},{expectedAccount:{...davAccount,username:'other'}},{etag:'W/"v1"'},{etag:'"v0"'},{href:'invalid'}])
+    assert.throws(()=>prepared(44,'deleteTask',change))
+  for(const changes of [{eventSeries:{}},{readonly:true},{eventScheduling:{role:'attendee'}},{remote:{...record.remote,raw:''}},{remote:{...record.remote,href:'https://wrong.example.test/item.ics'}}])
+    assert.throws(()=>prepared(44,'deleteTask',{},[],{...record,...changes}))
+  assert.throws(()=>prepared(44,'updateRecordDates',{due:'2026-02-31'}))
+})
+
+test('safe sparse projection preserves untouched row identity and redacts private and revoked data',()=>{
+  let entries=[]
+  const read=createPublicationReader()
+  const queue={ready:()=>true,entries:()=>entries}
+  const records=[record,{...record,id:'other'}]
+  const store={value:{cache:{records}},resolveRecordId:id=>id,publicProjectionForIpc(){
+    return {cache:{statuses:[{source:'tasks',permissionDenied:this.value.denied}],
+      records:records.map(({identity,remote,...row})=>row),collections:[{source:'tasks',id:collection.id}]}}
+  }}
+  const before=read(store,queue).queued
+  entries=[initial]
+  const after=read(store,queue).queued
+  assert.equal(after.records[0].body,'Revised')
+  assert.equal(after.records[1],before.records[1])
+  assert.doesNotMatch(JSON.stringify(after),/fixture-uid|Private raw|item\.ics/)
+  store.value={...store.value,denied:true}
+  const denied=read(store,queue).queued
+  assert.equal(denied.records[0].body,record.body)
+  assert.equal(denied.records[0].localEdit,undefined)
+  assert.doesNotMatch(JSON.stringify(denied.pendingNativeEdits),/Revised|Private task/)
 })

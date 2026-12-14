@@ -26,7 +26,7 @@ export function calendarHistoryCovers(status, days, {from,to}) {
 export class SourceHistorySession {
   constructor(days=null){this.days=normalizeCalendarHistoryDays(days);this.generation=0;this.queue=Promise.resolve();this.closed=false;this.calendarHorizon=undefined}
   ticket(){const generation=this.generation;return {days:this.days,current:()=>!this.closed&&this.generation===generation}}
-  publish(operation){const result=this.queue.then(operation);this.queue=result.catch(()=>{});return result}
+  publish(operation){const result=this.queue.then(operation);this.queue=result.then(()=>{},()=>{});return result}
   set(days,persist){return this.publish(async()=>{if(this.closed)throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'});const value=await persist(days);this.days=value;this.generation++;this.calendarHorizon=undefined;return this.ticket()})}
   close(){this.closed=true;this.generation++}
 }

@@ -85,6 +85,32 @@ final class NativeRequestPolicy {
         java.util.regex.Pattern.quote(TAG_REPORT_PREFIX) + "[1-9][0-9]{0,15}" + java.util.regex.Pattern.quote(TAG_REPORT_LIMIT)
             + "[0-9]{1,5}" + java.util.regex.Pattern.quote(TAG_REPORT_END));
 
+    static String notesRoot(int status, byte[] body) {
+        if (status != 200 || body == null || body.length>65536) return null;
+        try {
+            JsonObject settings=JsonParser.parseString(new String(body, StandardCharsets.UTF_8)).getAsJsonObject();
+            if (!string(settings,"notesPath")) return null;
+            String path=settings.get("notesPath").getAsString();
+            if (path.length()>4096 || path.chars().anyMatch(c->c<=31||c==127||c=='\\'))return null;
+            String root=path.replaceFirst("^/","").replaceFirst("/$","");
+            for(String part:root.split("/",-1)) if(part.isBlank()||part.equals(".")||part.equals(".."))return null;
+            return root;
+        } catch(RuntimeException invalid) { return null; }
+    }
+
+    static void checkedNoteFolder(String transport,String base,String username,String target,String root,
+                                  Map<String,List<String>> headers,String body) throws Exception {
+        URI uri=checkedTarget(base,target);
+        String prefix=trimTrailingSlashes(new URI(base).getPath())+"/remote.php/dav/files/"+username+"/";
+        String relative=uri.getPath().startsWith(prefix)?uri.getPath().substring(prefix.length()):"";
+        Map<String,String> normalized=singleHeaders(headers);
+        if (nativeEdits(transport)==null || root==null || !relative.startsWith(root+"/") ||
+            relative.equals("Workspace/Nextspace") || relative.startsWith("Workspace/Nextspace/") ||
+            java.util.Arrays.stream(relative.split("/",-1)).anyMatch(String::isBlank) ||
+            uri.getRawQuery()!=null || !"*".equals(normalized.get("if-none-match")) || normalized.containsKey("if-match") ||
+            body!=null&&!body.isEmpty())throw new NativeLoginFlow.Failure("VALIDATION","Choose a folder inside the configured Notes directory.");
+    }
+
     static String noteTagReport(String id, int offset) {
         return TAG_REPORT_PREFIX + id + TAG_REPORT_LIMIT + offset + TAG_REPORT_END;
     }
@@ -175,6 +201,16 @@ final class NativeRequestPolicy {
         }
         if(detach){if(body!=null&&!body.isEmpty())throw new NativeLoginFlow.Failure("VALIDATION","Attachment deletion requires an empty body.");return;}
         String deckCard = "index\\.php/apps/deck/api/v1\\.0/boards/[1-9]\\d*/stacks/[1-9]\\d*/cards/[1-9]\\d*/";
+        if ("PUT".equals(method) && path.matches(deckCard+"archive")) {
+            deckVersion(headers);
+            if (body != null && !body.isEmpty()) throw new NativeLoginFlow.Failure("VALIDATION", "Archiving requires an empty body.");
+            return;
+        }
+        if ("DELETE".equals(method) && path.matches("index\\.php/apps/notes/api/v1/notes/[1-9]\\d*")) {
+            conditional(headers, false);
+            if (body != null && !body.isEmpty()) throw new NativeLoginFlow.Failure("VALIDATION", "Note deletion requires an empty body.");
+            return;
+        }
         if (List.of("POST", "DELETE").contains(method) && path.matches(deckCard + "dependentCards/[1-9]\\d*")) {
             deckVersion(headers);
             if (body != null && !body.isEmpty()) throw new NativeLoginFlow.Failure("VALIDATION", "A Deck dependency change requires an empty body.");

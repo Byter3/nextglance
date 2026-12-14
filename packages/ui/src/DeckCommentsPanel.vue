@@ -52,7 +52,7 @@ const dates = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle
           <label>Add a comment<textarea :value="form.draft" :disabled="form.sending" rows="2" @input="composer.edit(($event.target as HTMLTextAreaElement).value)" @keydown.ctrl.enter.prevent="post"/></label>
           <p v-if="form.error" class="inline-error" role="alert">{{form.error}}</p>
           <span v-if="Array.from(form.draft).length>1000" class="field-hint">Comments can contain up to 1,000 characters.</span>
-          <button type="submit" class="primary" :disabled="form.sending||form.checkDelivery||!validDeckCommentMessage(form.draft)">{{form.sending?'Posting…':'Post comment'}}</button>
+          <button type="submit" class="button primary post-comment" :disabled="form.sending||form.checkDelivery||!validDeckCommentMessage(form.draft)">{{form.sending?'Posting…':'Post comment'}}</button>
         </form>
         <p v-if="!state.comments.length" class="field-hint" role="status">No comments yet.</p>
         <ol v-else aria-label="Comments">
@@ -81,4 +81,6 @@ const dates = new Intl.DateTimeFormat(undefined, {dateStyle: 'medium', timeStyle
 .deck-comments time,.deck-comments blockquote {color:var(--muted); font-size:.88em}
 .deck-comments blockquote {margin:10px 0; padding-inline-start:12px; border-inline-start:2px solid var(--border)}
 .deck-comments ol + button {margin-top:12px}
+.comment-composer .button.post-comment{display:inline-flex;justify-self:end;align-self:flex-end;align-items:center;justify-content:center;min-height:40px;padding:8px 18px;border-radius:20px;border:1px solid var(--primary);background:var(--primary);color:var(--primary-text,#fff);font-weight:600}
+.comment-composer .post-comment:disabled{opacity:.6;cursor:default}
 </style>

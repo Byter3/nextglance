@@ -62,4 +62,28 @@ public class NativeWidgetRolloverPolicyTest {
         config.remove("generation");
         assertFalse(NativeWidgetRolloverPolicy.eligible(config, account));
     }
+
+    @Test public void nearestVisiblePriorityChangeSharesTheRolloverJobAndPastBoundariesAreNotRearmed() {
+        String account="a".repeat(64);
+        Instant now=Instant.parse("2026-11-23T12:00:00Z");
+        long boundary=now.plusSeconds(18).toEpochMilli();
+        JsonObject state=NativeWidgetState.empty(), boundaries=new JsonObject();
+        JsonObject config=new JsonObject();
+        config.addProperty("version",1);config.addProperty("widgetId",7);config.addProperty("generation",1);
+        config.addProperty("scopeId","test");config.addProperty("title","Fixture widget");config.addProperty("accountKey",account);
+        config.addProperty("page","board");config.addProperty("showPriorityQuadrant",true);
+        NativeWidgetPolicy.object(state,"configs").add("7",config);
+        boundaries.addProperty("7",boundary);state.add("priorityBoundaries",boundaries);
+        int[] ids={7};ZoneId zone=ZoneId.of("UTC");
+        var target=NativeWidgetRolloverPolicy.next(state,ids,account,now,zone,10_000);
+        assertEquals(18_000,target.delayMillis());assertEquals(28_000,target.elapsedMillis());
+        assertNull(NativeWidgetRolloverPolicy.next(state,ids,"b".repeat(64),now,zone,10_000));
+        assertNull(NativeWidgetRolloverPolicy.next(state,ids,account,now.plusSeconds(18),zone,28_000));
+        config.addProperty("showPriorityQuadrant",false);
+        assertNull(NativeWidgetRolloverPolicy.next(state,ids,account,now,zone,10_000));
+        config.addProperty("page","timeline");config.addProperty("showPriorityQuadrant",true);
+        assertEquals(boundary,NativeWidgetRolloverPolicy.next(state,ids,account,now,zone,10_000).wallMillis());
+        boundaries.addProperty("7",now.plusSeconds(86400).toEpochMilli());
+        assertEquals(NativeWidgetRolloverPolicy.nextMidnight(now,zone,10_000),NativeWidgetRolloverPolicy.next(state,ids,account,now,zone,10_000));
+    }
 }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import {createPreviewHost} from '../dev/preview-host.mjs'
 import {createMobileController, schedulingKey, cacheKey, sourceEditsKey, launchKey} from '../src/controller.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
-import {reconcileIdentities} from '@nextspace/core/identity.mjs'
+import {projectNativeIdentities,reconcileIdentities} from '@nextspace/core/identity.mjs'
 import {createSchedulingJournal,schedulingRequest,checkedSchedulingJournal} from '../src/scheduling.mjs'
 import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {mergeEditedRefresh} from '../src/native-edits.mjs'
@@ -20,7 +20,7 @@ const row = (href, props) => `<d:response><d:href>${href}</d:href><d:propstat><d
 const multi = rows => new Response(`<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">${rows}</d:multistatus>`, {status:207})
 const ics = lines => ['BEGIN:VCALENDAR','VERSION:2.0','PRODID:-//Fixture//EN',...lines,'END:VCALENDAR',''].join('\r\n')
 
-async function fixture({isNative = false, metadataReady = true, durable = false, davReadMode = 'report', readonlyBoard = false} = {}) {
+async function fixture({isNative = false, metadataReady = true, durable = false, davReadMode = 'report', readonlyBoard = false, project = reconcileIdentities} = {}) {
   let time = 0, noteSequence = 1, fileSequence = 1, capabilities = {davReadMode,nativeEdits:'notes-dates-scheduling'}
   const calls = [], cacheValues = new Map(), sources = new Map([[`${calendar}task.ics`, {etag:'"file-1"', body:ics(['BEGIN:VTODO','UID:task','SUMMARY:Work item','END:VTODO'])}]])
   const f = {
@@ -70,14 +70,20 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
       if(input.method==='PROPFIND')return existing?multi(row(url,`<d:getetag>${escape(existing.etag)}</d:getetag>`)):new Response(null,{status:404})
       if(input.method==='DELETE'){if(new Headers(input.headers).get('If-Match')!==existing?.etag)return new Response(null,{status:412});sources.delete(url);return new Response(null,{status:204})}
       if(input.method==='PUT') {
+        if(f.beforeDavPut)await f.beforeDavPut()
         const headers=new Headers(input.headers)
         if(headers.get('If-None-Match')==='*' && existing || headers.has('If-Match') && headers.get('If-Match')!==existing?.etag)return new Response(null,{status:412})
-        const etag=`"file-${++fileSequence}"`; sources.set(url,{body:input.body,etag})
+        const etag=f.keepDavEtag?existing.etag:`"file-${++fileSequence}"`; sources.set(url,{body:input.body,etag})
         if(f.loseCreate&&headers.has('If-None-Match')){f.loseCreate=false;throw new Error('Lost response after native commit')}
-        return new Response(null,{status:201,headers:{ETag:f.createEtag===false&&headers.has('If-None-Match')?'':etag}})
+        return new Response(null,{status:201,headers:{ETag:f.omitDavEtag||f.createEtag===false&&headers.has('If-None-Match')?'':etag}})
       }
       if(f.failEventReads&&existing?.body.includes('BEGIN:VEVENT'))return new Response(null,{status:503})
       return existing?new Response(existing.body,{headers:{ETag:f.calendarRepresentationEtag??existing.etag,'Content-Type':'text/calendar'}}):new Response(null,{status:404})
+    }
+    if(url===base+'/index.php/apps/notes/api/v1/settings')return Response.json({notesPath:'Team Notes'})
+    if(url.startsWith(dav+'files/tester/Team%20Notes')){
+      if(input.method==='MKCOL'){f.noteFolder=url;return new Response(null,{status:201})}
+      return multi(row(f.noteFolder,'<oc:fileid>71</oc:fileid><d:displayname>Design</d:displayname><d:resourcetype><d:collection/></d:resourcetype>'))
     }
     if(url.startsWith(notes+'?')) {
       const data=clone(f.note)
@@ -86,6 +92,12 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
     }
     if(url===notes && input.method==='POST') { f.note={...JSON.parse(input.body),id:9,etag:`note-${++noteSequence}`}; return Response.json(f.note) }
     if(url===notes+'/'+f.note.id) {
+      if(f.noteDeleted)return new Response(null,{status:404})
+      if(input.method==='DELETE'){
+        if(new Headers(input.headers).get('If-Match')!=='"'+f.note.etag+'"')return new Response(null,{status:412})
+        f.noteDeleted=true
+        return new Response(null,{status:204})
+      }
       if(input.method==='PUT') {
         if(f.denyNoteAuth)return new Response(null,{status:401})
         if(f.beforeNotePut)await f.beforeNotePut()
@@ -126,13 +138,23 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
       return Response.json(f.reorderReadback?[]:[{...f.card,id:99,title:'Another affected card'},f.card])
     }
     if(url===`${cards}/assignLabel`||url===`${cards}/removeLabel`){const {labelId}=JSON.parse(input.body);f.card={...f.card,labels:f.card.labels.filter(label=>label.id!==labelId)};if(url.endsWith('assignLabel'))f.card.labels.push(f.labels.find(label=>label.id===labelId));return Response.json(f.card)}
-    if(url===`${cards}/dependentCards/5`){f.card={...f.card,dependentCards:input.method==='DELETE'?[]:[5]};return Response.json(f.card)}
+    if(url.startsWith(`${cards}/dependentCards/`)){
+      const target=Number(url.split('/').at(-1))
+      if(!f.extraCards.some(card=>card.id===target))return new Response(null,{status:404})
+      const previous=f.card,dependencies=new Set(previous.dependentCards)
+      if(input.method==='DELETE')dependencies.delete(target)
+      else if(input.method==='POST')dependencies.add(target)
+      else return new Response(null,{status:405})
+      f.card={...previous,dependentCards:[...dependencies]}
+      return f.dependencyResponse?.(previous,f.card)??Response.json(f.card)
+    }
     if(url===cards.replace('/stacks/2/','/stacks/6/')){
       if(f.card.stackId!==6)return new Response(null,{status:404})
       if(input.method==='PUT')f.card={...f.card,...JSON.parse(input.body),lastModified:f.card.lastModified+1,ETag:`"card-${f.card.lastModified+1}"`}
       return Response.json(f.card,{headers:{ETag:f.card.ETag}})
     }
-    if(url===cards.slice(0,-1)+'5')return Response.json(f.extraCards.find(card=>card.id===5))
+    const extra=f.extraCards.find(card=>url===cards.slice(0,-1)+card.id)
+    if(extra)return Response.json(extra)
     if(url===`${base}/ocs/v2.php/apps/related_resources/related/deck/1?format=json`){
       if(f.beforeRelated)await f.beforeRelated()
       return Response.json({ocs:{meta:{statuscode:200},data:[{providerId:'files',itemId:'9',title:'Project brief',url:'/nextcloud/apps/files/?fileid=9'}]}})
@@ -143,7 +165,16 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
       return Response.json(f.createdCard,{status:201})
     }
     if(url===cards.slice(0,-1)+'4')return f.failCardReadback?new Response(null,{status:503}):Response.json(f.createdCard)
+    if(url===cards+'/archive'&&input.method==='PUT'){
+      f.card={...f.card,archived:true}
+      return Response.json(f.card)
+    }
     if(url===cards) {
+      if(input.method==='GET'&&f.staleCardRead){
+        const stale=f.staleCardRead
+        f.staleCardRead=null
+        return Response.json(stale,{headers:{ETag:stale.ETag}})
+      }
       if(input.method==='PUT')f.card={...f.card,...JSON.parse(input.body),lastModified:f.card.lastModified+1,ETag:`"card-${f.card.lastModified+1}"`}
       return Response.json(f.card,{headers:{ETag:f.card.ETag}})
     }
@@ -154,12 +185,18 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
   const native={getAccount:async()=>({...await host.command('getAccount'),capabilities}),request:args=>{if(f.transportFailure)throw Object.assign(new Error('Host authorization unavailable'),{code:f.transportFailure});return host.command('request',args)},disconnect:()=>host.command('disconnect')}
   if(durable){
     const entries=new Map()
+    let sequence=0
+    // Mirror SQLite's independent copy of the exact preceding receipt. No
+    // decision about whether it authorizes a write belongs in this fixture.
+    const receipt=row=>({id:row.entry.id,accountKey:row.entry.accountKey,targetKey:row.entry.targetKey,outcome:clone(row.outcome)})
     native.durableSync=async({operation,accountName,entry,id})=>{
       assert.equal(accountName,authorized.account.name)
       if(operation==='list')return {supported:true,entries: [...entries.values()].map(clone)}
       if(operation==='acknowledge')return {supported:true,changed:entries.delete(id)}
       if(operation==='enqueue'){
-        const row={entry:clone(entry),status:'pending',attempts:0,mayHaveSent:false,nextAttemptAt:0}
+        const row={sequence:++sequence,entry:clone(entry),status:'pending',attempts:0,mayHaveSent:false,nextAttemptAt:0}
+        const prior=entries.get(entry.input?.predecessorId)
+        if(prior?.status==='confirmed')row.predecessor=receipt(prior)
         entries.set(entry.id,row)
         return {supported:true,entry:clone(row)}
       }
@@ -170,13 +207,16 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
       for(const row of entries.values()){
         if(row.status!=='pending')continue
         row.status='sending'
-        const outcome=await runHeadlessNativeEdit({account:authorized.account,entry:clone(row.entry),mayHaveSent:row.mayHaveSent,now:Date.now()},async(kind,input)=>{
+        const outcome=await runHeadlessNativeEdit({account:authorized.account,entry:clone(row.entry),predecessor:clone(row.predecessor),mayHaveSent:row.mayHaveSent,now:Date.now()},async(kind,input)=>{
           if(kind==='intent-to-send'){row.mayHaveSent=true;return {sent:true}}
           assert.equal(kind,'request')
           const result=await native.request({accountName:authorized.account.name,...input})
           return {status:result.status,headers:result.headers,body:Buffer.from(result.bodyBase64,'base64').toString('utf8')}
         })
         row.status=outcome.status;row.outcome=outcome
+        if(outcome.status==='confirmed')for(const next of entries.values())
+          if(next.entry.input?.predecessorId===row.entry.id)next.predecessor=receipt(row)
+        if(f.afterUpload)await f.afterUpload(row)
       }
     }
   }
@@ -187,7 +227,7 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
     return {
       load:async()=>clone(saved),getState:()=>clone(saved),sync:async()=>{if(f.readMetadata)try{await client.readPlannerFile('manifest.json')}catch{/* Actual metadata service reports source failures as storage state. */}},
       saveWorkspace:async(workspace,revision)=>{if(f.failLinks)throw new Error('Link persistence failed');if(revision!==saved.revision)throw Object.assign(new Error('Revision'),{code:'REVISION_CONFLICT'});saved={...saved,workspace:clone(workspace),revision:revision+1};save()},
-      reconcileRecords:async records=>{f.reconciliations++;const result=reconcileIdentities(saved.workspace,records);if(JSON.stringify(result.workspace)!==JSON.stringify(saved.workspace)){saved={...saved,workspace:result.workspace,revision:saved.revision+1};save()}return {...clone(saved),records:result.records,remap:result.remap}},
+      reconcileRecords:async records=>{f.reconciliations++;const result=project(saved.workspace,records);if(JSON.stringify(result.workspace)!==JSON.stringify(saved.workspace)){saved={...saved,workspace:result.workspace,revision:saved.revision+1};save()}return {...clone(saved),records:result.records,remap:result.remap}},
     }
   }
   f.create=()=>createMobileController({native,cache,makeMetadataStore:metadata,isNative,hostAvailable:true,openExternal:async()=>{},exportPlanner:async document=>{f.exports.push(JSON.parse(document));return f.exportResult}})
@@ -198,6 +238,203 @@ async function fixture({isNative = false, metadataReady = true, durable = false,
   f.request=()=>({requestId:'11111111-1111-4111-8111-111111111111',recordId:f.record('task').id,collectionId:f.state.collections.find(c=>c.source==='calendar').id,title:'Focused work',start:'2030-06-11T09:00:00Z',end:'2030-06-11T10:00:00Z',expectedRevision:f.state.revision})
   return f
 }
+
+test('a second edit publishes locally during the first outbound PUT and survives both acknowledgements',{timeout:5000},async t=>{
+  const f=await fixture({isNative:true,durable:true}),inFlight=deferred(),resume=deferred()
+  t.after(()=>{resume.resolve();f.close()})
+  const task=f.record('task')
+  const submit=description=>f.api.updateDescription({id:task.id,etag:task.etag,description,requireRemote:false})
+  for(let tries=0;tries<100;tries++){
+    if((await f.api.getState()).queuedNativeOperations?.includes('updateDescription'))break
+    await tick()
+  }
+  f.beforeDavPut=async()=>{inFlight.resolve();await resume.promise}
+  const start=performance.now()
+  const first=await submit('Draft one')
+  const localMs=performance.now()-start
+  assert.ok(first.queuedNativeEditId)
+  assert.equal(first.records.find(row=>row.id===task.id).localEdit,true)
+  const worker=f.drainNative()
+  await inFlight.promise
+  const overlap=performance.now()
+  const second=await submit('Draft two')
+  const overlapMs=performance.now()-overlap
+  const visible=second.records.find(row=>row.id===task.id)
+  assert.equal(visible.body,'Draft two')
+  assert.equal(visible.localEdit,true)
+  assert.equal(second.pendingNativeEdits.length,2)
+  assert.equal(f.pendingNative.get(first.queuedNativeEditId).status,'sending')
+  assert.equal(f.pendingNative.get(second.queuedNativeEditId).entry.base.body,'Draft one')
+  resume.resolve()
+  await worker
+  assert.equal(f.pendingNative.get(second.queuedNativeEditId)?.status??'confirmed','confirmed')
+  assert.equal(f.writes().filter(call=>call.method==='PUT').length,2)
+  assert.match(f.sources.get(calendar+'task.ics').body,/DESCRIPTION:Draft two/)
+  for(let tries=0;f.pendingNative.size&&tries<100;tries++)await new Promise(resolve=>setTimeout(resolve,20))
+  assert.equal(f.pendingNative.size,0)
+  assert.equal((await f.api.getState()).records.find(item=>item.id===task.id).body,'Draft two')
+  t.diagnostic(JSON.stringify({fixture:'two-ordered-task-edits',localMs,overlapMs,physicalDevice:false}))
+})
+
+test('live event deletion waits for a queued retime and protects a later remote edit until reviewed',{timeout:5000},async t=>{
+  const f=await fixture({isNative:true,durable:true}),inFlight=deferred(),resume=deferred()
+  t.after(()=>{resume.resolve();f.close()})
+  const href=calendar+'review.ics',baseTime=Math.floor(Date.now()/3600000)*3600000
+  const time=hours=>new Date(baseTime+hours*3600000).toISOString()
+  const stamp=hours=>time(hours).replace(/[-:]|\.\d{3}/g,'')
+  f.sources.set(href,{etag:'"initial"',body:ics(['BEGIN:VEVENT','UID:review','SUMMARY:Review',
+    'DTSTART:'+stamp(1),'DTEND:'+stamp(2),'END:VEVENT'])})
+  const event=(await f.api.refresh()).records.find(row=>row.kind==='event')
+  const remove=etag=>f.api.deleteEvent({id:event.id,etag,expectedAccount:f.account})
+  const deletes=()=>f.writes().filter(call=>call.method==='DELETE')
+  f.beforeDavPut=async()=>{inFlight.resolve();await resume.promise}
+  const moved=await f.api.updateEvent({id:event.id,etag:event.etag,start:time(3),end:time(4),requireRemote:false})
+  assert.ok(moved.queuedNativeEditId)
+  assert.equal(moved.records.find(row=>row.id===event.id).start,time(3))
+  const worker=f.drainNative()
+  await inFlight.promise
+  // Live-only callers may not bypass a pending queued update.
+  await assert.rejects(remove(event.etag),{code:'CONFLICT'})
+  assert.equal(deletes().length,0)
+  assert.equal(f.pendingNative.get(moved.queuedNativeEditId).status,'sending')
+  resume.resolve()
+  await worker
+  for(let tries=0;f.pendingNative.size&&tries<100;tries++)await new Promise(resolve=>setTimeout(resolve,20))
+  assert.equal(f.pendingNative.size,0)
+  const confirmed=(await f.api.getState()).records.find(row=>row.id===event.id)
+  assert.equal(confirmed.start,time(3))
+  assert.notEqual(confirmed.etag,event.etag)
+  assert.equal(confirmed.etag,f.sources.get(href).etag)
+  await assert.rejects(remove(event.etag),{code:'CONFLICT'})
+
+  const remote={etag:'"changed-elsewhere"',body:f.sources.get(href).body.replace('END:VEVENT','DESCRIPTION:New details\r\nEND:VEVENT')}
+  f.sources.set(href,remote)
+  await assert.rejects(remove(confirmed.etag),{code:'CONFLICT'})
+  assert.equal(deletes().length,0)
+  assert.deepEqual(f.sources.get(href),remote)
+  const reviewed=(await f.api.refresh()).records.find(row=>row.id===event.id)
+  assert.equal(reviewed.body,'New details')
+  assert.equal(reviewed.etag,remote.etag)
+  const deleted=await remove(reviewed.etag)
+  assert.equal(deletes().length,1)
+  assert.equal(deletes()[0].url,href)
+  assert.equal(new Headers(deletes()[0].headers).get('If-Match'),reviewed.etag)
+  assert.equal(f.sources.has(href),false)
+  assert.equal(deleted.records.some(row=>row.id===event.id),false)
+})
+
+for(const conflict of [false,true])test('confirmed local deletion follows an in-flight retime across restart, external edit='+conflict,{timeout:6500},async t=>{
+  const f=await fixture({isNative:true,durable:true}),inFlight=deferred(),resume=deferred()
+  t.after(()=>{resume.resolve();f.close()})
+  const href=calendar+'ordered.ics',baseTime=Math.floor(Date.now()/3600000)*3600000
+  const time=hours=>new Date(baseTime+hours*3600000).toISOString()
+  const stamp=hours=>time(hours).replace(/[-:]|\.\d{3}/g,'')
+  f.sources.set(href,{etag:'"initial"',body:ics(['BEGIN:VEVENT','UID:ordered','SUMMARY:Review',
+    'DTSTART:'+stamp(1),'DTEND:'+stamp(2),'END:VEVENT'])})
+  const event=(await f.api.refresh()).records.find(row=>row.kind==='event')
+  const remove={id:event.id,etag:event.etag,expectedAccount:f.account,requireRemote:false}
+  const deletes=()=>f.writes().filter(call=>call.method==='DELETE')
+  f.beforeDavPut=async()=>{inFlight.resolve();await resume.promise}
+  const change={id:event.id,etag:event.etag,start:time(3),end:time(4),requireRemote:false}
+  const moved=await f.api.updateEvent(change)
+  const worker=f.drainNative()
+  await inFlight.promise
+  await assert.rejects(f.api.deleteEvent({...remove,etag:'"old"'}),{code:'CONFLICT'})
+  await assert.rejects(f.api.deleteEvent({...remove,expectedAccount:{...f.account,username:'other'}}),{code:'CANCELLED'})
+  const deleted=await f.api.deleteEvent(remove)
+  const intent=f.pendingNative.get(deleted.queuedNativeEditId)
+  assert.equal(intent.entry.input.predecessorId,moved.queuedNativeEditId)
+  assert.equal(intent.entry.record.start,time(3))
+  assert.equal(deleted.records.some(row=>row.id===event.id),false)
+  assert.equal(deleted.pendingNativeEdits.length,2)
+  await assert.rejects(f.api.updateEvent(change),{code:'CONFLICT'})
+  assert.equal(deletes().length,0)
+  f.api.dispose()
+  f.api=f.create()
+  const reopened=await f.api.getState()
+  assert.equal(reopened.records.some(row=>row.id===event.id),false)
+  assert.equal(reopened.pendingNativeEdits.length,2)
+  let written
+  f.afterUpload=row=>{
+    if(row.entry.id!==moved.queuedNativeEditId)return
+    written=f.sources.get(href).etag
+    if(conflict)f.sources.set(href,{etag:'"external"',body:f.sources.get(href).body.replace('END:VEVENT','DESCRIPTION:New details\r\nEND:VEVENT')})
+  }
+  resume.resolve()
+  await worker
+  const remaining=conflict?1:0
+  assert.equal(intent.status,conflict?'review':'confirmed',JSON.stringify({code:intent.outcome?.code,verified:intent.predecessor?.outcome?.verifiedWrite}))
+  for(let tries=0;f.pendingNative.size>remaining&&tries<100;tries++)await new Promise(resolve=>setTimeout(resolve,20))
+  assert.equal(f.pendingNative.size,remaining)
+  const final=await f.api.getState()
+  assert.equal(final.records.some(row=>row.id===event.id),conflict)
+  assert.equal(deletes().length,conflict?0:1)
+  if(conflict){
+    assert.equal(f.sources.get(href).etag,'"external"')
+    assert.equal(final.pendingNativeEdits[0].status,'review')
+  }else{
+    assert.notEqual(written,event.etag)
+    assert.equal(new Headers(deletes()[0].headers).get('If-Match'),written)
+    assert.equal(f.sources.has(href),false)
+  }
+})
+
+for(const variant of ['ordinary','external-rebase','unchanged-etag','missing-etag'])test('two local task edits followed by deletion need the entire exact PUT chain, '+variant,async t=>{
+  const f=await fixture({isNative:true,durable:true});t.after(f.close)
+  const task=f.record('task'), href=calendar+'task.ics'
+  for(let tries=0;tries<100;tries++){
+    if((await f.api.getState()).queuedNativeOperations?.includes('deleteTask'))break
+    await tick()
+  }
+  const submit=description=>f.api.updateDescription({id:task.id,etag:task.etag,description,requireRemote:false})
+  const first=await submit('Draft one')
+  const second=await submit('Draft two')
+  const local=await f.api.deleteTask({id:task.id,etag:task.etag,expectedAccount:f.account,requireRemote:false})
+  assert.equal(local.records.some(row=>row.id===task.id),false)
+  const intent=f.pendingNative.get(local.queuedNativeEditId)
+  assert.equal(intent.entry.input.predecessorId,second.queuedNativeEditId)
+  assert.equal(f.pendingNative.get(second.queuedNativeEditId).entry.input.predecessorId,first.queuedNativeEditId)
+  if(variant==='external-rebase')f.sources.set(href,{etag:'"external"',body:f.sources.get(href).body.replace('END:VTODO','X-OTHER-WORK:keep\r\nEND:VTODO')})
+  f.keepDavEtag=variant==='unchanged-etag'
+  f.omitDavEtag=variant==='missing-etag'
+  f.afterUpload=()=>{f.keepDavEtag=false;f.omitDavEtag=false}
+  await f.drainNative()
+  assert.equal(f.writes().filter(call=>call.method==='PUT').length,2)
+  const success=variant==='ordinary'
+  assert.equal(intent.status,success?'confirmed':'review',JSON.stringify({code:intent.outcome?.code,verified:intent.predecessor?.outcome?.verifiedWrite}))
+  assert.equal(f.writes().filter(call=>call.method==='DELETE').length,success?1:0)
+  assert.equal(f.sources.has(href),!success)
+})
+
+test('native Notes creates only inside the verified folder, lists children and deletes with a version fence',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const expectedAccount=f.account, category='Clients/Design', note=f.record('note')
+  const created=await f.api.createNoteFolder({category,expectedAccount})
+  assert.equal(f.noteFolder,dav+'files/tester/Team%20Notes/Clients/Design')
+  assert.ok(created.collections.some(item=>item.source==='notes' && item.title===category))
+  const folders=await f.api.listNoteFolders({category:'Clients'})
+  assert.deepEqual(folders.map(item=>item.remote.category),[category])
+  const input={id:note.id,etag:note.etag,expectedAccount}
+  await assert.rejects(f.api.deleteNote({...input,etag:'old'}),{code:'CONFLICT'})
+  await assert.rejects(f.api.deleteNote({...input,expectedAccount:{...f.account,username:'other'}}),{code:'CANCELLED'})
+  assert.equal(f.noteDeleted,undefined)
+  const after=await f.api.deleteNote(input)
+  assert.ok(f.noteDeleted && !after.records.some(row=>row.id===note.id))
+  assert.ok(f.cacheValues.get(sourceEditsKey(f.account)).entries.some(row=>row.record.id===note.id && row.deleted))
+})
+
+test('native Deck archives the reviewed card and stores a tombstone without deleting other items',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const card=f.record('card')
+  const input={id:card.id,etag:card.etag,updatedAt:card.updatedAt,stackId:String(card.stackId),expectedAccount:f.account}
+  await assert.rejects(f.api.archiveCard({...input,stackId:'777'}),{code:'CONFLICT'})
+  await assert.rejects(f.api.archiveCard({...input,expectedAccount:{...f.account,username:'other'}}),{code:'CANCELLED'})
+  assert.equal(f.card.archived,false)
+  const after=await f.api.archiveCard(input)
+  assert.equal(f.card.archived,true)
+  assert.deepEqual(after.records.map(row=>row.id),f.state.records.filter(row=>row.id!==card.id).map(row=>row.id))
+  assert.ok(f.cacheValues.get(sourceEditsKey(f.account)).entries.some(row=>row.record.id===card.id && row.deleted))
+})
 
 for (const [host,isNative,davReadMode] of [['direct',true,'report'],['Files',true,'propfind-get'],['preview',false,'report']]) {
   test(`Deck comments use a read-only card on demand through the ${host} transport`,async t=>{
@@ -1044,6 +1281,30 @@ for (const strongAcknowledgement of [true, false]) test(`linked event ${strongAc
   assert.equal(JSON.stringify(report).includes('Focused work'),false)
 })
 
+test('single-occurrence deletion re-versions siblings atomically before a full series delete',async t=>{
+  const f=await fixture({isNative:true});t.after(f.close)
+  const starts=new Date(Date.now()-86400_000),ends=new Date(starts.getTime()+3600_000)
+  const href=calendar+'delete-series.ics',asIcsDate=date=>date.toISOString().replace(/[-:]|\.\d{3}/g,'')
+  f.sources.set(href,{etag:'"series-1"',body:ics(['BEGIN:VEVENT','UID:remove-series','SUMMARY:Weekly briefing','DTSTART:'+asIcsDate(starts),'DTEND:'+asIcsDate(ends),'RRULE:FREQ=WEEKLY','END:VEVENT'])})
+  const current=await f.api.refresh(),occurrences=current.records.filter(row=>row.eventSeries?.repeat==='weekly')
+  assert.ok(occurrences.length>1)
+  const selected=occurrences[1],input={id:selected.id,etag:selected.etag,expectedAccount:f.account}
+  await assert.rejects(f.api.deleteEvent(input),{code:'VALIDATION'})
+  const after=await f.api.deleteEvent({...input,recurrenceScope:'occurrence'})
+  const kept=after.records.filter(row=>row.eventSeries?.repeat==='weekly')
+  assert.equal(kept.length,occurrences.length-1)
+  assert.ok(kept.every(row=>row.etag!==selected.etag && row.id!==selected.id))
+  assert.match(f.sources.get(href).body,/EXDATE/)
+  f.api.dispose();f.api=f.create()
+  await f.api.getState()
+  const restored=await f.api.getState()
+  assert.ok(!restored.records.some(row=>row.id===selected.id))
+  await f.api.refresh()
+  const all=await f.api.deleteEvent({id:kept[0].id,etag:kept[0].etag,expectedAccount:f.account,recurrenceScope:'series'})
+  assert.ok(!all.records.some(row=>row.eventSeries))
+  assert.ok(!f.sources.has(href))
+})
+
 test('editing a series from an occurrence durably replaces projected details without changing occurrence dates',async t=>{
   const f=await fixture({isNative:true});t.after(f.close)
   const starts=new Date(Date.now()-86400_000),ends=new Date(starts.getTime()+3600_000)
@@ -1223,6 +1484,101 @@ test('Deck acknowledged creation keeps its identity when optional readback fails
  assert.ok(state.createdRecordId);assert.match(state.creationWarning,/do not create it again/i)
  assert.equal(state.records.find(item=>item.id===state.createdRecordId).readonly,true)
  assert.equal(f.writes().filter(call=>call.method==='POST').length,1)
+})
+
+async function dependencyFixture(t,project=projectNativeIdentities){
+  const f=await fixture({isNative:true,durable:true,project})
+  t.after(f.close)
+  f.card.dependentCards=[]
+  f.extraCards=[5,6].map(id=>({...f.card,id,title:'Prerequisite '+id,dependentCards:[]}))
+  f.state=await f.api.refresh()
+  const fromId=f.record('card').id
+  const edge=id=>({fromId,toId:f.state.records.find(row=>row.title==='Prerequisite '+id).id})
+  const owner=state=>state.records.find(row=>row.id===fromId)
+  return {f,edge,owner}
+}
+
+for(const [mode,project] of [['registered',reconcileIdentities],['portable',projectNativeIdentities]])
+test(`targeted Deck review resolves ${mode} card dependencies after an earlier edit`,async t=>{
+  const {f,edge,owner}=await dependencyFixture(t,project)
+  const first=await f.api.setDeckDependency(edge(5))
+  assert.deepEqual(owner(first).nativeDependencies,[edge(5).toId])
+  f.card={...f.card,dependentCards:[5,6],lastModified:2,ETag:'"card-2"'}
+  const reviewed=await f.api.refreshRecordForEdit({id:edge(5).fromId})
+  assert.deepEqual(owner(reviewed).nativeDependencies,[edge(5).toId,edge(6).toId])
+  assert.deepEqual(reviewed.workspace,first.workspace)
+  assert.deepEqual(reviewed.records.map(row=>row.id),first.records.map(row=>row.id))
+  assert.equal(f.writes().length,1)
+})
+
+test('back-to-back Deck dependencies retain each acknowledgement, other changes and the last request',async t=>{
+  const {f,edge,owner}=await dependencyFixture(t)
+  f.card.description='Updated by another editor'
+  const [first,second,last]=await Promise.all([
+    f.api.setDeckDependency(edge(5)),
+    f.api.setDeckDependency(edge(6)),
+    f.api.setDeckDependency({...edge(5),remove:true}),
+  ])
+  assert.deepEqual(owner(first).nativeDependencies,[edge(5).toId])
+  assert.deepEqual(owner(second).nativeDependencies,[edge(5).toId,edge(6).toId])
+  assert.deepEqual(owner(last).nativeDependencies,[edge(6).toId])
+  assert.equal(owner(last).body,'Updated by another editor')
+  assert.deepEqual(owner(await f.api.getState()).nativeDependencies,[edge(6).toId])
+  assert.deepEqual(f.writes().map(call=>[call.method,call.url.split('/').at(-1)]),[['POST','5'],['POST','6'],['DELETE','5']])
+  assert.deepEqual(f.card.dependentCards,[6])
+  assert.equal(f.pendingNative.size,0)
+})
+
+test('a late Deck board refresh cannot replace a dependency saved while reading the board',{timeout:5000},async t=>{
+  const {f,edge,owner}=await dependencyFixture(t)
+  const started=deferred(),release=deferred(),request=f.native.request
+  t.after(release.resolve)
+  f.native.request=async input=>{
+    const result=await request(input)
+    if(input.url.endsWith('/boards/1/stacks')){
+      started.resolve()
+      await release.promise
+    }
+    return result
+  }
+  const refresh=f.api.refresh()
+  await started.promise
+  const saved=await f.api.setDeckDependency(edge(5))
+  assert.deepEqual(owner(saved).nativeDependencies,[edge(5).toId])
+  release.resolve()
+  await refresh
+  assert.deepEqual(owner(await f.api.getState()).nativeDependencies,[edge(5).toId])
+  assert.equal(f.writes().length,1)
+})
+
+test('a lost Deck dependency response and a retry recover the edge with one native write',async t=>{
+  const {f,edge,owner}=await dependencyFixture(t)
+  const request=f.native.request
+  f.native.request=async input=>{
+    const result=await request(input)
+    if(input.method==='POST'&&input.url.endsWith('/dependentCards/5'))
+      throw Object.assign(new Error('Lost response'),{code:'NETWORK'})
+    return result
+  }
+  const saved=await f.api.setDeckDependency(edge(5))
+  assert.deepEqual(owner(saved).nativeDependencies,[edge(5).toId])
+  const retried=await f.api.setDeckDependency(edge(5))
+  assert.deepEqual(owner(retried).nativeDependencies,[edge(5).toId])
+  assert.equal(f.writes().length,1)
+  assert.equal(f.pendingNative.size,0)
+})
+
+test('a partial Deck dependency acknowledgement followed by one stale card read keeps the confirmed pair',async t=>{
+  const {f,edge,owner}=await dependencyFixture(t)
+  f.dependencyResponse=(previous,{id,stackId,dependentCards})=>{
+    f.staleCardRead=previous
+    return Response.json({id,stackId,dependentCards})
+  }
+  const saved=await f.api.setDeckDependency(edge(5))
+  assert.deepEqual(f.card.dependentCards,[5])
+  assert.deepEqual(owner(saved).nativeDependencies,[edge(5).toId])
+  assert.equal(owner(saved).body,'Keep body')
+  assert.equal(f.writes().length,1)
 })
 
 test('native dependency add/remove preserves direction and durable state without changing other card fields',async t=>{

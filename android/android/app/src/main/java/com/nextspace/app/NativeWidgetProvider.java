@@ -527,6 +527,8 @@ public class NativeWidgetProvider extends AppWidgetProvider {
             case TIMELINE->R.layout.nextglance_widget_timeline;
         };
         RemoteViews views=new RemoteViews(c.getPackageName(),resource);
+        if(row.style()!=NativeWidgetPresentation.Style.SECTION && row.style()!=NativeWidgetPresentation.Style.BOOKING)
+            NativeWidgetPriorityGlyph.bind(c,views,NativeWidgetPriority.from(value),ink,dark);
         if(row.style()!=NativeWidgetPresentation.Style.CARD)views.setInt(R.id.widget_row,"setBackgroundResource",dark?R.drawable.widget_row_dark:R.drawable.widget_row_light);
         views.setTextViewText(R.id.widget_row_title,row.title());views.setTextColor(R.id.widget_row_title,row.style()==NativeWidgetPresentation.Style.SECTION?muted:ink);
         String dependencies=timeline==null?"":timeline.dependencies().description(position);
@@ -675,6 +677,7 @@ public class NativeWidgetProvider extends AppWidgetProvider {
         }
 
         int titleWidth=timeline.titleWidth();
+        NativeWidgetPriorityGlyph.bind(c,views,NativeWidgetPriority.from(value),ink,dark);
         if(Build.VERSION.SDK_INT>=31)views.setViewLayoutWidth(R.id.widget_timeline_split_label,titleWidth,android.util.TypedValue.COMPLEX_UNIT_DIP);
         views.setViewPadding(R.id.widget_timeline_split_label,dp(c,Math.min(indent,titleWidth/5)),0,dp(c,4),0);
         views.setInt(R.id.widget_row_title,"setPaintFlags",Paint.ANTI_ALIAS_FLAG|(row.completed()?Paint.STRIKE_THRU_TEXT_FLAG:0));

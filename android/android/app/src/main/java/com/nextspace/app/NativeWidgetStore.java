@@ -42,6 +42,7 @@ final class NativeWidgetStore {
     }}
     JsonObject state(String account)throws Exception{synchronized(LOCK){JsonObject out=projectionSettings(account);out.add("catalog",NativeWidgetPolicy.openProjection(readFile(catalogName(account),4*1024*1024),currentAccessProof()));return out;}}
     JsonObject config(int id){synchronized(LOCK){try{return NativeWidgetState.config(read(),id);}catch(Exception ignored){return new JsonObject();}}}
+    JsonObject rolloverSettings(){synchronized(LOCK){try{return read();}catch(Exception unreadable){return NativeWidgetState.empty();}}}
     private JsonObject readSnapshot(int id,JsonObject config,String account)throws Exception{
         JsonObject snapshot=NativeWidgetPolicy.openProjection(readFile(snapshotName(id),1_001_000),currentAccessProof());
         return NativeWidgetPolicy.snapshotMatches(snapshot,config,account) && NativeWidgetPolicy.verifiedSourceScope(snapshot,config)?snapshot:new JsonObject();
@@ -98,6 +99,11 @@ final class NativeWidgetStore {
         JsonObject saved;
         try{saved=NativeWidgetPolicy.openProjection(readFile(snapshotName(id),1_001_000),proof);}catch(IOException ignored){saved=new JsonObject();}
         JsonObject reused=NativeWidgetState.reusePresentation(saved,previous,updated,account);
+        if(reused.has("nextPriorityChangeAt")){
+            var boundaries=NativeWidgetPolicy.object(next,"priorityBoundaries");
+            boundaries.add(String.valueOf(id),reused.get("nextPriorityChangeAt"));
+            next.add("priorityBoundaries",boundaries);
+        }
         write(next);
         if(!reused.isEmpty())writeFile(snapshotName(id),NativeWidgetPolicy.sealProjection(reused,proof),1_001_000);
         // Generation and access proof hide incompatible snapshots even after an interrupted write.
@@ -112,9 +118,16 @@ final class NativeWidgetStore {
         JsonObject state=read();
         NativeWidgetState.requirePublication(state,account,revision,catalog,snapshots);
         writeFile(catalogName(account),NativeWidgetPolicy.sealProjection(catalog,proof),4*1024*1024);
+        // Keep only small timestamps with the instance settings. Scheduling does not need to open the saved item rows.
+        JsonObject boundaries=NativeWidgetPolicy.object(state,"priorityBoundaries").deepCopy();
         for(JsonElement value:snapshots){
             JsonObject snapshot=value.getAsJsonObject();
             int id=NativeWidgetPolicy.number(snapshot,"widgetId",0);
+            String widgetKey=String.valueOf(id);
+            boundaries.remove(widgetKey);
+            if(snapshot.has("nextPriorityChangeAt") && snapshot.get("nextPriorityChangeAt").isJsonPrimitive()){
+                boundaries.add(widgetKey,snapshot.get("nextPriorityChangeAt"));
+            }
             JsonObject old;
             try{old=NativeWidgetPolicy.openProjection(readFile(snapshotName(id),1_001_000),proof);}catch(Exception unreadable){old=new JsonObject();}
             JsonArray folds="list".equals(NativeWidgetPolicy.text(snapshot,"page",""))?NativeWidgetState.folds(state,id):new JsonArray();
@@ -124,6 +137,17 @@ final class NativeWidgetStore {
                 writeFile(snapshotName(id),NativeWidgetPolicy.sealProjection(snapshot,proof),1_001_000);
             }
         }
+        if(!boundaries.equals(NativeWidgetPolicy.object(state,"priorityBoundaries"))){
+            state.add("priorityBoundaries",boundaries);
+            write(state);
+        }
     }}
-    void invalidateAccount(String account)throws Exception{synchronized(LOCK){JsonObject s=read();for(var e:NativeWidgetPolicy.object(s,"configs").entrySet())if(e.getValue().isJsonObject()&&account.equals(NativeWidgetPolicy.text(e.getValue().getAsJsonObject(),"accountKey",""))){file(snapshotName(NativeWidgetPolicy.number(e.getValue().getAsJsonObject(),"widgetId",0))).delete();NativeWidgetPolicy.object(s,"monthSelections").remove(e.getKey());NativeWidgetPolicy.object(s,"folds").remove(e.getKey());}file(catalogName(account)).delete();s.addProperty("revision",Math.addExact(NativeWidgetPolicy.number(s,"revision",0),1));write(s);}}
+    void invalidateAccount(String account)throws Exception{synchronized(LOCK){
+        JsonObject s=read();
+        for(var e:NativeWidgetPolicy.object(s,"configs").entrySet())if(e.getValue().isJsonObject()&&account.equals(NativeWidgetPolicy.text(e.getValue().getAsJsonObject(),"accountKey",""))){
+            file(snapshotName(NativeWidgetPolicy.number(e.getValue().getAsJsonObject(),"widgetId",0))).delete();
+            for(String section:List.of("priorityBoundaries","monthSelections","folds"))NativeWidgetPolicy.object(s,section).remove(e.getKey());
+        }
+        file(catalogName(account)).delete();s.addProperty("revision",Math.addExact(NativeWidgetPolicy.number(s,"revision",0),1));write(s);
+    }}
 }

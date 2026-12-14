@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createDateCanvas,panDateCanvas,dateCanvasAnchor,touchCoastStep} from '../packages/core/src/date-canvas.mjs'
+import {createDateCanvas,panDateCanvas,dateCanvasAnchor,resizeDateCanvas,touchCoastStep} from '../packages/core/src/date-canvas.mjs'
 import {timelineOffset} from '../packages/core/src/timeline.mjs'
 
 test('fractional panning preserves the same date through forward and backward rebases',()=>{
@@ -13,6 +13,13 @@ test('fractional panning preserves the same date through forward and backward re
     assert.ok(Math.abs(dateDistance*85+state.scrollLeft-initial.scrollLeft-total)<.00001)
     assert.ok(state.scrollLeft>=0)
   }
+})
+test('resizing the work list preserves a partially visible day after a date canvas rebase',()=>{
+  const canvas=panDateCanvas(createDateCanvas({anchor:'2026-11-12',visibleDays:7,dayWidth:80}),1250)
+  const resized=resizeDateCanvas(canvas,56)
+  assert.equal(resized.anchor,canvas.anchor)
+  assert.equal(resized.scrollLeft/56,canvas.scrollLeft/80)
+  assert.equal(dateCanvasAnchor(resized),dateCanvasAnchor(canvas))
 })
 test('buffer is bounded at every scale; settling does not snap to a week',()=>{
   for(const days of [1,2,7,14,90,999]){

@@ -14,7 +14,7 @@ final class NativeWidgetChartLayout {
         boolean intersects(Rect other) { return x < other.x + other.width && other.x < x + width && y < other.y + other.height && other.y < y + height; }
         boolean actionable() { return width >= 44 && height >= 44; }
     }
-    record Mark(String recordId, String title, String color, String kind, Rect rect, boolean point) {}
+    record Mark(String recordId, String title, String color, String kind, Rect rect, boolean point, NativeWidgetPriority priority) {}
     record Day(String date, String label, boolean today, Rect rect) {}
     record Rule(double y, String label) {}
     record OverviewLine(JsonObject row, int y, int height, boolean heading) {}
@@ -37,7 +37,10 @@ final class NativeWidgetChartLayout {
         if (grid.hiddenAllDay()>0 && workHeight==0) return false;
         Set<String> visible=new HashSet<>();
         for (var mark:grid.marks()) {
-            if ((requireTap && !mark.rect().actionable()) || !calendarLabelFits.test(mark.title(),mark.rect())) return false;
+            Rect rect=mark.rect();
+            float inset=NativeWidgetPriority.labelInset(mark.priority(),fontScale);
+            var titleRect=new Rect(rect.x()+inset,rect.y(),rect.width()-inset,rect.height());
+            if ((requireTap && !rect.actionable()) || !calendarLabelFits.test(mark.title(),titleRect)) return false;
             visible.add(mark.recordId());
         }
         if (workHeight>0) {
@@ -55,6 +58,7 @@ final class NativeWidgetChartLayout {
                     if (plan.columns()) width=width*.57f-8;
                     if (!plan.details() && !dependencies.fallback(index).isEmpty()) width*=.38f;
                 }
+                width-=NativeWidgetPriority.labelInset(NativeWidgetPriority.from(row),fontScale);
                 if (!workLabelFits.test(NativeWidgetPolicy.text(row,"title",""),width)) return false;
                 visible.add(NativeWidgetPolicy.text(row,"recordId",""));
             }
@@ -337,10 +341,10 @@ final class NativeWidgetChartLayout {
         return actionable(grid,fit,density,0);
     }
     static List<Mark> actionable(Grid grid, Fit fit, double density, int verticalOffset) {
-        return actionable(grid).stream().map(mark -> new Mark(mark.recordId, mark.title, mark.color, mark.kind, target(new Rect(mark.rect.x,mark.rect.y+verticalOffset,mark.rect.width,mark.rect.height), fit, density), mark.point)).filter(mark -> mark.rect.actionable()).toList();
+        return actionable(grid).stream().map(mark -> new Mark(mark.recordId, mark.title, mark.color, mark.kind, target(new Rect(mark.rect.x,mark.rect.y+verticalOffset,mark.rect.width,mark.rect.height), fit, density), mark.point, mark.priority)).filter(mark -> mark.rect.actionable()).toList();
     }
     private static Mark mark(JsonObject value, Rect rect, boolean point) {
-        return new Mark(NativeWidgetPolicy.text(value, "recordId", ""), NativeWidgetPolicy.text(value, "title", ""), NativeWidgetPolicy.text(value, "color", "#70bfce"), NativeWidgetPolicy.text(value, "kind", "event"), rect, point);
+        return new Mark(NativeWidgetPolicy.text(value, "recordId", ""), NativeWidgetPolicy.text(value, "title", ""), NativeWidgetPolicy.text(value, "color", "#70bfce"), NativeWidgetPolicy.text(value, "kind", "event"), rect, point, NativeWidgetPriority.from(value));
     }
     private static double number(JsonObject value, String name, double fallback) { try { double result = value.get(name).getAsDouble(); return Double.isFinite(result) ? result : fallback; } catch (Exception ignored) { return fallback; } }
     private static double clamp(double value, double min, double max) { return Math.max(min, Math.min(max, value)); }

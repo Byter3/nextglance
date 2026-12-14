@@ -11,13 +11,44 @@ const collection={id:'calendar-work',source:'calendar',title:'Work',remote:{href
 const alarm=(minutes,extra='')=>`BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT${minutes}M\r\nDESCRIPTION:Original reminder\r\n${extra}END:VALARM\r\n`;
 const document=(alarms='',extra='')=>`BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:event-1\r\nSUMMARY:Original\r\nDESCRIPTION:Keep description\r\nLOCATION:Room A\r\nDTSTART;TZID=Europe/Budapest:20261120T100000\r\nDURATION:PT1H\r\nX-CUSTOM:keep\r\n${extra}${alarms}END:VEVENT\r\nEND:VCALENDAR\r\n`;
 const event=raw=>new ICAL.Component(ICAL.parse(raw)).getFirstSubcomponent('vevent');
+test('delete a moved occurrence by its original slot without touching other exclusions or the series',async()=>{
+  const {client,state,record}=fixture(document('','RRULE:FREQ=WEEKLY\r\nEXDATE;TZID=Europe/Budapest:20261127T100000\r\n'));
+  const moved=await client.savedRecord(record,collection,await client.updateEvent({id:record.id,etag:record.etag,recurrenceScope:'occurrence',start:'2026-11-21T11:00:00Z',end:'2026-11-21T12:00:00Z',allDay:false},record,collection));
+  state.calls=[];
+  const result=await client.deleteEvent({id:moved.id,etag:moved.etag,recurrenceScope:'occurrence'},moved,collection);
+  assert.equal(result.occurrence,true);
+  assert.match(result.raw,/EXDATE;TZID=Europe\/Budapest:20261120T100000/);
+  assert.match(result.raw,/EXDATE;TZID=Europe\/Budapest:20261127T100000/);
+  assert.doesNotMatch(result.raw,/RECURRENCE-ID/);
+  assert.deepEqual(state.calls.map(c=>c.method||'GET'),['PROPFIND','PUT','GET']);
+  assert.equal(client.calendarRecords(result.raw,href,result.etag,collection,new Date('2026-11-01'),new Date('2026-12-05')).length,1);
+});
+
+test('one all-day occurrence needs explicit scope and a reviewed version, and remains a DATE',async()=>{
+  const {client,state,record}=fixture(document('','RRULE:FREQ=WEEKLY\r\n').replace('DTSTART;TZID=Europe/Budapest:20261120T100000\r\nDURATION:PT1H','DTSTART;VALUE=DATE:20261120\r\nDTEND;VALUE=DATE:20261121'));
+  for(const input of [{},{recurrenceScope:'occurrence',etag:'"old"'},{recurrenceScope:'series'}]) await assert.rejects(client.deleteEvent({id:record.id,...input},record,collection));
+  assert.equal(state.calls.length,0);
+  const saved=await client.deleteEvent({id:record.id,etag:record.etag,recurrenceScope:'occurrence'},record,collection);
+  assert.match(saved.raw,/EXDATE;VALUE=DATE:20261120/);
+});
+
+test('only the exact PUT and readback pair proves our revision to the delete queue',async()=>{
+  for(const hideWriteTag of [true,false]){
+    const {client,state,record}=fixture()
+    state.hideWriteTag=hideWriteTag
+    const receipt=await client.updateEvent({title:'Booked',etag:record.etag},record)
+    assert.equal(receipt.etag,'"updated"')
+    assert.equal(receipt.writeEtag,hideWriteTag?undefined:'"updated"')
+    assert.equal(Object.keys(receipt).includes('writeEtag'),false)
+  }
+})
 function fixture(raw=document()) {
   const state={raw,calls:[],readStatus:200,readRaw:undefined};
   const client=new NextcloudClient({serverUrl:server,username:'alex',appPassword:'fixture'},{now:()=>new Date('2026-11-13T12:00:00Z'),fetch:async(url,options)=>{
     state.calls.push({url,...options});
     const authority=nativePermissionResponse(url,options);if(authority)return authority;
     if(options.method==='PROPFIND' && options.body.includes('<d:getetag/>'))return new Response(`<d:multistatus xmlns:d="DAV:"><d:response><d:href>${url}</d:href><d:propstat><d:prop><d:getetag>"updated"</d:getetag></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`,{status:207});
-    const headers=state.hideEtags?{}:{ETag:'"updated"'};
+    const headers=state.hideEtags||(state.hideWriteTag&&options.method==='PUT')?{}:{ETag:'"updated"'};
     if(options.method==='PUT'){state.raw=options.body;return new Response(null,{status:204,headers})}
     return new Response(state.readRaw??state.raw,{status:state.readStatus,headers});
   }});
@@ -119,7 +150,7 @@ test('a repeating free event uses native fields and returns the first occurrence
   assert.equal(record.eventSeries.repeat,'weekly');
   assert.equal(record.start,'2026-11-20T10:00:00.000Z');
   assert.equal(record.eventAccess.editDetails,true);
-  assert.equal(record.eventAccess.delete,false);
+  assert.equal(record.eventAccess.delete,true);
   assert.deepEqual(state.calls.map(value=>value.method),['PROPFIND','PUT']);
   assert.equal((await client.readCreatedEvent({...saved,requestId,repeat:'weekly'},collection)).id,record.id);
   await assert.rejects(client.readCreatedEvent({...saved,requestId,repeat:'daily'},collection),{code:'CONFLICT'});

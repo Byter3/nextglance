@@ -1,8 +1,10 @@
 import {validateNoteTagSelection,validateNoteFolder} from '@nextspace/nextcloud-client'
 import {taskCreationOptions} from '@nextspace/core/card-tasks.mjs'
 import {normalizeCalDavTags} from '@nextspace/core/caldav-tags.mjs'
+import {HIGH_PRIORITY} from '@nextspace/core/native-importance.mjs'
 import {normalizeEventDetails} from '@nextspace/core/event-details.mjs'
 import {recoverLocalEdit} from '@nextspace/core/record-edits.mjs'
+import {davDeleteCandidate,matchesReviewedDavDelete} from '@nextspace/core/ordered-edits.mjs'
 import {nativeStatus, TASK_STATUSES, taskStatusProgress} from '@nextspace/core/status-mapping.mjs'
 import {sha256} from '@nextspace/nextcloud-client/runtime.mjs'
 import {validResourceLocator} from '@nextspace/nextcloud-client/resource-cache-policy.mjs'
@@ -14,7 +16,9 @@ const editableSources = {
   setTaskCompleted:['tasks'], updateTaskStatus:['tasks'], setCardCompleted:['deck'], moveCard:['deck'],
   updateDescription:['tasks','deck'], updateRecordDates:['tasks','deck','calendar'], updateEvent:['calendar'], updateNote:['notes'],
 }
-export const DURABLE_OPERATIONS = Object.freeze([...Object.keys(creations), ...Object.keys(editableSources)])
+const deletions = {deleteTask:'tasks',deleteEvent:'calendar'}
+export const isDurableDeletion=operation=>Object.hasOwn(deletions,operation)
+export const DURABLE_OPERATIONS = Object.freeze([...Object.keys(creations), ...Object.keys(editableSources), ...Object.keys(deletions)])
 const pendingStatuses = ['pending','sending','waiting','review']
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 const nativeNumber = value => /^\d+$/.test(String(value)) && +value > 0 && Number.isSafeInteger(+value)
@@ -47,7 +51,11 @@ export function durableRecord(record, collection, serverUrl) {
 
 /** Existing safeguards still own operations with multi-step, remote-only effects. */
 export function canQueueDurableOperation(operation, input, record, collection) {
-  if (!input || input.requireRemote || input.expectedAccount && operation !== 'createTask') return false
+  if (!input || input.requireRemote) return false
+  if (isDurableDeletion(operation)) return input.requireRemote===false && Boolean(input.expectedAccount) &&
+    input.recurrenceScope===undefined && input.id===record?.id && deletions[operation]===record?.source &&
+    durableRecord(record,collection) && verifiedDeletionRecord(record)
+  if (input.expectedAccount && operation !== 'createTask') return false
   const noAttendees=input.attendees===undefined || Array.isArray(input.attendees)&&!input.attendees.length
   const source = durableCreationSource(operation)
   if (source) return durableCollection(collection) && collection.source === source &&
@@ -55,6 +63,15 @@ export function canQueueDurableOperation(operation, input, record, collection) {
     (source !== 'tasks' || !input.requestId)
   return Object.hasOwn(editableSources,operation) && editableSources[operation].includes(record?.source) && durableRecord(record,collection) &&
     (operation !== 'updateEvent' || noAttendees && input.repeat === undefined && input.recurrenceScope === undefined)
+}
+
+// A public display row can never be the recovery copy of a deletion.
+function verifiedDeletionRecord(record) {
+  const raw=record?.remote?.raw
+  const document=typeof raw==='string'?raw.replace(/BEGIN:VTIMEZONE[\s\S]*?END:VTIMEZONE/gi,''):''
+  return davDeleteCandidate(record) && record.identity?.source===record.source && Boolean(record.identity.key) &&
+    document.startsWith('BEGIN:VCALENDAR') && document.match(/(?:^|[\r\n])BEGIN:V(?:TODO|EVENT)\b/gi)?.length===1 &&
+    !/(?:^|[\r\n])(?:ORGANIZER|ATTENDEE|METHOD|RRULE|RDATE|EXRULE|EXDATE|RECURRENCE-ID)[:;]/i.test(document)
 }
 
 function dateValue(value, label) {
@@ -113,6 +130,7 @@ function createInput(operation, input, id, collection) {
   const dates = interval(input,'start','due')
   if (source === 'tasks') return {title,description,...dates,...taskCreationOptions({completed:input.completed,tags:input.tags}),requestId:id}
   const stackId = boundedString(input.stackId,'Deck stack',2048)
+  if(input.highPriority!==undefined && typeof input.highPriority!=='boolean')throw problem('Choose a valid card priority.','VALIDATION')
   if (!nativeNumber(stackId) || !collection.stacks?.some(stack=>String(stack.id)===stackId) ||
       input.assignToMe!==undefined && typeof input.assignToMe!=='boolean')
     throw problem('Choose a valid Deck stack and assignment.','VALIDATION')
@@ -122,7 +140,7 @@ function createInput(operation, input, id, collection) {
     const [year,month,day]=value.split('-').map(Number)
     dates[field]=new Date(year,month-1,day,field==='due'?23:0,field==='due'?59:0).toISOString()
   }
-  return {title,description,...dates,stackId,assignToMe:input.assignToMe===true}
+  return {title,description,...dates,stackId,assignToMe:input.assignToMe===true,...(input.highPriority?{highPriority:true}:{})}
 }
 
 function touchedFields(operation, input, record, collection) {
@@ -171,7 +189,7 @@ function touchedFields(operation, input, record, collection) {
   return {...details,...dates}
 }
 
-export function prepareDurableEdit({id,operation,input,record,collection,serverUrl,accountKey}) {
+export function prepareDurableEdit({id,operation,input,record,collection,serverUrl,accountKey,predecessorId}) {
   inputObject(input)
   if (!uuid.test(id) || !/^[a-f0-9]{64}$/.test(accountKey) || !canQueueDurableOperation(operation,input,record,collection))
     throw problem('This change needs a verified Nextcloud destination.','VALIDATION')
@@ -194,10 +212,17 @@ export function prepareDurableEdit({id,operation,input,record,collection,serverU
     }
     if (source==='tasks') optimistic.status=change.completed?'COMPLETED':'NEEDS-ACTION'
     if (source==='deck') optimistic.status=collection.stacks.find(stack=>String(stack.id)===change.stackId)?.title
+    if (source==='deck'&&change.highPriority) optimistic.tags=[HIGH_PRIORITY]
     return {version:1,id,accountKey,operation,targetKey,input:change,collection,optimistic,...(href?{href}:{})}
   }
   if (['tasks','calendar'].includes(record.source) && !validResourceLocator({kind:'dav',collection:collection.remote.href,href:record.remote.href},serverUrl))
     throw problem('Invalid Nextcloud calendar item.','SECURITY')
+  if(isDurableDeletion(operation)){
+    if(input.etag!==record.etag || predecessorId!==undefined&&!uuid.test(predecessorId))
+      throw problem('Review the current version before deleting this item.','CONFLICT')
+    return {version:1,id,accountKey,operation,targetKey,record,collection,optimistic:{},
+      input:{id:record.id,etag:record.etag,...(predecessorId?{predecessorId}:{})}}
+  }
   const desired = touchedFields(operation,input,record,collection)
   if (!Object.keys(desired).length) throw problem('Choose at least one field to save.','VALIDATION')
   const base = valuesOf(record,Object.keys(desired))
@@ -213,7 +238,9 @@ export function prepareDurableEdit({id,operation,input,record,collection,serverU
   if (record.source==='tasks'&&desired.status) optimistic.completed=desired.status==='COMPLETED'
   if (operation==='moveCard') optimistic.status=collection.stacks.find(stack=>String(stack.id)===desired.stackId)?.title
   delete optimistic.category
-  return {version:1,id,accountKey,operation,targetKey,input:desired,record:{...locator,remote},collection,base,desired,optimistic}
+  const ordered=predecessorId && ['tasks','calendar'].includes(record.source)
+  return {version:1,id,accountKey,operation,targetKey,input:ordered?{...desired,predecessorId}:desired,
+    record:{...locator,remote},collection,base,desired,optimistic}
 }
 
 export const durablePendingRow = row => Boolean(row?.entry?.id && pendingStatuses.includes(row.status))
@@ -253,12 +280,38 @@ export function sameNativeRecord(before,after) {
 const review = (code, current, fields) => ({status:'review',code,...(current&&fields?.length?{current,fields}:{})})
 const confirmed = (record, collection) => ({status:'confirmed',record,collection})
 
-export async function runDurableEdit({entry, accountKey, mayHaveSent, client, createdNote, wasSent=()=>false}) {
+function priorReceipt(entry,predecessor) {
+  const id=entry.input?.predecessorId, prior=predecessor?.outcome
+  if (!uuid.test(id||'') || predecessor?.id!==id || predecessor.accountKey!==entry.accountKey ||
+      predecessor.targetKey!==entry.targetKey || prior?.status!=='confirmed' || prior.verifiedWrite!==true ||
+      prior.deleted || !sameNativeRecord(entry.record,prior.record) ||
+      prior.collection?.remote?.href!==entry.collection.remote.href || !durableRecord(prior.record,prior.collection) ||
+      !verifiedDeletionRecord(prior.record))return undefined
+  return prior.record
+}
+
+export async function runDurableEdit({entry, accountKey, mayHaveSent, client, createdNote, predecessor, wasSent=()=>false, putEtag=()=>undefined}) {
   let knownNote=createdNote
   try {
     if (entry?.version!==1 || !uuid.test(entry.id||'') || entry.accountKey!==accountKey || !DURABLE_OPERATIONS.includes(entry.operation) || !durableCollection(entry.collection))
       return review('VALIDATION')
     const {operation,input,record,collection}=entry
+    if(isDurableDeletion(operation)){
+      if(!durableRecord(record,collection) || !verifiedDeletionRecord(record) || deletions[operation]!==record.source ||
+         input?.id!==record.id || input.etag!==record.etag || entry.targetKey!==sha256(nativeKey(record)))return review('VALIDATION')
+      let approved=record
+      if(input.predecessorId!==undefined){
+        // SQLite carries this receipt across process exit and foreground
+        // adoption. A later GET alone cannot authorize a different version.
+        const prior=priorReceipt(entry,predecessor)
+        if(!prior || !matchesReviewedDavDelete(record,prior))return review('CONFLICT')
+        approved=prior
+      }
+      // The shared adapter verifies write authority, exact UID, the previous
+      // document and strong ETag before DELETE, including after a lost reply.
+      const result=await client[operation]({id:approved.id,etag:approved.etag},approved,collection)
+      return result?.deleted===true?{...confirmed(approved,collection),deleted:true}:review('CONFLICT')
+    }
     const source = durableCreationSource(operation)
     if (source) {
       if (source!==collection.source) return review('VALIDATION')
@@ -314,7 +367,15 @@ export async function runDurableEdit({entry, accountKey, mayHaveSent, client, cr
     const latestValues=valuesOf(latest,Object.keys(desired))
     const verified=recoverLocalEdit({base:entry.base,desired,current:latestValues})
     if (verified.decision!=='confirmed') return review('CONFLICT',latestValues,verified.fields)
-    return confirmed(latest,saved?.verifiedCollection??currentCollection)
+    // A GET after a successful update can already be another person's edit.
+    // Only the validator on our PUT can advance a following delete intent.
+    const written=putEtag()??saved?.writeEtag
+    // Field-level rebases remain safe for edits. They do not prove that the
+    // user reviewed every part of the revision a later DELETE would erase.
+    const baseline=input?.predecessorId===undefined?record:priorReceipt(entry,predecessor)
+    return {...confirmed(latest,saved?.verifiedCollection??currentCollection),
+      ...(written && written!==etag && written===latest.etag && baseline?.etag===etag &&
+          davDeleteCandidate(baseline) && verifiedDeletionRecord(latest)?{verifiedWrite:true}:{})}
   } catch (error) {
     const code = typeof error?.code==='string'&&/^[A-Z_]{1,64}$/.test(error.code)?error.code:'UNKNOWN'
     if (!knownNote && ['createCard','createNote'].includes(entry?.operation) && (mayHaveSent || wasSent()) && !['PERMISSION','VALIDATION'].includes(code))

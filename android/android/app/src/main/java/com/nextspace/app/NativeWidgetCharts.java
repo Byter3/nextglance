@@ -109,8 +109,11 @@ final class NativeWidgetCharts {
             canvas.drawRoundRect((float) rect.x(), (float) rect.y(), (float) (rect.x() + rect.width()), (float) (rect.y() + rect.height()), 4, 4, paint);
             paint.setColor(accent); canvas.drawRect((float) rect.x(), (float) rect.y(), (float) rect.x() + 2, (float) (rect.y() + rect.height()), paint);
             if (rect.width() >= 32) {
-                paint.setColor(ink); paint.setTypeface(MEDIUM); paint.setTextSize((rect.width() > 120 ? 12 : 11) * fontScale);
-                textBlock(canvas, paint, mark.title(), (float) rect.x() + 5, (float) rect.y() + 1, (float) rect.width() - 8, (float) rect.height() - 2, 3);
+                paint.setColor(ink); paint.setTypeface(MEDIUM);
+                float left = (float) rect.x()+5, top = (float) rect.y()+1;
+                float inset = drawPriority(canvas, mark.priority(), left, top, fontScale, ink, ink);
+                paint.setTextSize((rect.width()-inset > 120 ? 12 : 11) * fontScale);
+                textBlock(canvas, paint, mark.title(), left + inset, top, (float) rect.width() - 8 - inset, (float) rect.height() - 2, 3);
             }
             canvas.restore();
         }
@@ -186,7 +189,8 @@ final class NativeWidgetCharts {
             }
             paint.setStyle(Paint.Style.FILL);paint.setTextSize(11*fontScale);paint.setColor(ink);paint.setTypeface("card".equals(kind)?MEDIUM:Typeface.DEFAULT);paint.setStrikeThruText(NativeWidgetPolicy.flag(row,"completed",false));
             float titleHeight=Math.min(plan.details()?16*fontScale:rowHeight-9,height-top-2);
-            textBlock(canvas,paint,NativeWidgetPolicy.text(row,"title",""),titleLeft,top+1,titleWidth-fallbackWidth,titleHeight,1);paint.setStrikeThruText(false);
+            float inset=drawPriority(canvas,NativeWidgetPriority.from(row),titleLeft,top+1,fontScale,ink,NativeWidgetPriority.pennantInk(dark));
+            textBlock(canvas,paint,NativeWidgetPolicy.text(row,"title",""),titleLeft+inset,top+1,titleWidth-fallbackWidth-inset,titleHeight,1);paint.setStrikeThruText(false);
             if(plan.details()){
                 var detail=NativeWidgetChartLayout.overviewDetail(row);
                 paint.setTypeface(Typeface.DEFAULT);paint.setTextSize(9.5f*fontScale);paint.setColor(muted);
@@ -331,7 +335,8 @@ final class NativeWidgetCharts {
         paint.setStyle(Paint.Style.FILL);
         paint.setTypeface(MEDIUM); paint.setTextSize(11 * fontScale); paint.setColor(ink);
         paint.setStrikeThruText(NativeWidgetPolicy.flag(item, "completed", false));
-        text(canvas, paint, NativeWidgetPolicy.text(item, "title", ""), labelLeft, iconY + 4 * fontScale, labelWidth);
+        float inset=drawPriority(canvas,NativeWidgetPriority.from(item),labelLeft,iconY-5*fontScale,fontScale,ink,NativeWidgetPriority.pennantInk(dark));
+        text(canvas, paint, NativeWidgetPolicy.text(item, "title", ""), labelLeft+inset, iconY + 4 * fontScale, labelWidth-inset);
         paint.setStrikeThruText(false);
         String due = NativeWidgetPolicy.text(item, "trailingLabel", "");
         if (details) {
@@ -434,6 +439,13 @@ final class NativeWidgetCharts {
         StaticLayout label = StaticLayout.Builder.obtain(value, 0, value.length(), paint, Math.max(1, (int) width)).setIncludePad(false).setMaxLines(lines).setEllipsize(TextUtils.TruncateAt.END).build();
         canvas.save(); canvas.clipRect(left, top, left + width, top + height); canvas.translate(left, top); label.draw(canvas); canvas.restore();
     }
+    private static float drawPriority(Canvas canvas, NativeWidgetPriority marker, float left, float top, float fontScale,
+                                      int gridInk, int pennantInk) {
+        if (marker == null) return 0;
+        NativeWidgetPriorityGlyph.draw(canvas,marker,left,top,10*fontScale,marker.cell() < 0 ? pennantInk : gridInk);
+        return NativeWidgetPriority.labelInset(marker,fontScale);
+    }
+
     private static int color(String value) { try { return Color.parseColor(value); } catch (Exception ignored) { return Color.rgb(112, 191, 206); } }
     private static String key(String mode, JsonObject data, int width, int height, NativeWidgetChartLayout.Raster size, boolean dark, float fontScale) {
         try { return mode + ':' + width + ':' + height + ':' + size + ':' + dark + ':' + fontScale + ':' + NativeLoginFlow.digest(data.toString()); }

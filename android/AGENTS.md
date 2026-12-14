@@ -4,6 +4,14 @@ Read `/AGENTS.md`, `/specs/BEHAVIOR_SPEC.md` and `/specs/FEATURE_PARITY.md` FIRS
 
 The visible product name is **NextGlance**. Preserve the existing Android application ID, native credential/account-selection keys, package imports and cloud metadata path. Renaming the label must not create a separate installed identity or reset SSO/cache data.
 
+RELEASE-72 targets Android **0.7.2/versionCode 70**. Check ordered Calendar and task edits, locally confirmed deletion, interruption and review, widget visibility, and foreground and closed-app sync. Verify the frontend and both workers in the signed APK and compare its signer with 0.7.1. Retain earlier APKs.
+
+RELEASE-71 packages Android **0.7.1/versionCode 69**. Check the dependency picker, ordered Deck changes, stale acknowledgements and targeted card refresh. Verify the frontend and both workers in the signed APK and compare its signer with 0.7.0. Retain earlier APKs.
+
+RELEASE-70 packages Android **0.7.0/versionCode 68**. Check Board navigation, dependency directions and compact quadrant markers. Verify the frontend and both workers in the signed APK and compare its signer with 0.6.65. Retain earlier APKs.
+
+RELEASE-65 packages Android **0.6.65/versionCode 67**. Check Overview priorities, the Timeline column controls and native widget markers. Verify the frontend and both workers in the signed APK and compare its signer with 0.6.64. Retain earlier APKs.
+
 RELEASE-64 packages Android **0.6.64/versionCode 66**. Check assigned-user avatars, Deck discussion retry and recurring event edits. Verify the packaged frontend and headless worker and match the signer to the 0.6.63 APK.
 
 RELEASE-63 targets **0.6.63/build65**. Verify closed-UI Calendar/Tasks publication independently of network completion. Match the APK and installed signing identity, preserve earlier APKs, and identify whether each device observation used a scheduled or manually dispatched job.

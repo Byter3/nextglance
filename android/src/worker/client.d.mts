@@ -3,6 +3,7 @@ export function createWorkerApi(options: {
   createWorker: () => Worker
   effects: Record<string, (...args: any[]) => any>
   isNative: boolean
+  readonlyResults?: boolean
   hostAvailable?: boolean
   appVersion?: string
   timeZone?: string

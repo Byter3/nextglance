@@ -6,6 +6,7 @@ import android.content.ComponentName;
 import android.content.Context;
 import android.os.PersistableBundle;
 import android.os.SystemClock;
+import com.google.gson.JsonObject;
 import java.time.Instant;
 import java.time.ZoneId;
 
@@ -29,15 +30,19 @@ final class NativeWidgetRollover {
             JobScheduler jobs = context.getSystemService(JobScheduler.class);
             if (jobs == null) return;
             JobInfo existing = jobs.getPendingJob(JOB_ID);
-            if (!hasEligibleWidget(context)) {
-                if (existing != null || running) jobs.cancel(JOB_ID);
-                return;
-            }
             if (running) return;
             Instant now = Instant.now();
-            var target = NativeWidgetRolloverPolicy.nextMidnight(now, ZoneId.systemDefault(), SystemClock.elapsedRealtime());
-            if (existing != null && NativeWidgetRolloverPolicy.preservePending(target, existing.getExtras().getLong(WALL_TARGET),
+            String account=NativeWidgetStore.accountKey(context);
+            var settings=new NativeWidgetStore(context).rolloverSettings();
+            int[] ids=NativeWidgetProvider.ids(context);
+            boolean eligible=NativeHeadlessProjector.supported() && hasEligibleWidget(settings,ids,account);
+            var target=eligible?NativeWidgetRolloverPolicy.next(settings,ids,account,now,ZoneId.systemDefault(),SystemClock.elapsedRealtime()):null;
+            if (eligible && existing != null && NativeWidgetRolloverPolicy.preservePending(target, existing.getExtras().getLong(WALL_TARGET),
                 existing.getExtras().getLong(ELAPSED_TARGET), now, retainDueJob)) return;
+            if (target==null) {
+                if (existing!=null) jobs.cancel(JOB_ID);
+                return;
+            }
 
             PersistableBundle extras = new PersistableBundle();
             extras.putLong(WALL_TARGET, target.wallMillis());
@@ -51,7 +56,8 @@ final class NativeWidgetRollover {
 
     static synchronized boolean start(Context context) {
         try {
-            running = hasEligibleWidget(context);
+            running = NativeHeadlessProjector.supported() && hasEligibleWidget(new NativeWidgetStore(context).rolloverSettings(),
+                NativeWidgetProvider.ids(context), NativeWidgetStore.accountKey(context));
             return running;
         } catch (RuntimeException unavailable) {
             running = false;
@@ -66,12 +72,10 @@ final class NativeWidgetRollover {
         reconcile(context, false);
     }
 
-    private static boolean hasEligibleWidget(Context context) {
-        String account = NativeWidgetStore.accountKey(context);
+    private static boolean hasEligibleWidget(JsonObject settings,int[] ids,String account) {
         if (account.isEmpty()) return false;
-        NativeWidgetStore store = new NativeWidgetStore(context);
-        for (int id : NativeWidgetProvider.ids(context)) {
-            if (NativeWidgetRolloverPolicy.eligible(store.config(id), account)) return NativeHeadlessProjector.supported();
+        for (int id : ids) {
+            if (NativeWidgetRolloverPolicy.eligible(NativeWidgetState.config(settings,id), account)) return true;
         }
         return false;
     }

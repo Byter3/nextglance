@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import PriorityMarker from './PriorityMarker.vue'
+import {usePriorityMarker} from './usePriorityMarker'
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {Clock3,PanelRightClose,PanelRightOpen} from 'lucide-vue-next'
 import type {RecordTag,WorkspaceRecord} from '@nextspace/contracts'
 import {restoreUnscheduledPresentation,savedUnscheduledPresentation,changeUnscheduledPresentation,unscheduledTrayVisible,type InlinePreferenceKey} from '@nextspace/core/unscheduled-presentation.mjs'
 import RecordTagMarkers from './RecordTagMarkers.vue'
+const priorityFor=usePriorityMarker()
 const props=withDefaults(defineProps<{records:WorkspaceRecord[];selectedId?:string|null;hoveredId?:string|null;relatedIds?:ReadonlySet<string>;highlightedIds?:ReadonlySet<string>;preferenceKey?:string;persistPresentation?:boolean;disabled?:boolean;allowInline?:boolean;defaultInline?:boolean;inlinePreferenceKey?:InlinePreferenceKey;colorFor?:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[]}>(),{persistPresentation:true,disabled:false,allowInline:false,defaultInline:false})
 const emit=defineEmits<{open:[record:WorkspaceRecord];placement:[inline:boolean];hover:[id:string|null,event:PointerEvent|FocusEvent]}>()
 const root=ref<HTMLElement>(),list=ref<HTMLElement>(),containerWidth=ref(1000),first=ref(0),active=ref(false)
@@ -49,7 +52,7 @@ onBeforeUnmount(()=>{observer?.disconnect();finish()})
       <header><Clock3 :size="16"/><strong>Not scheduled</strong><small>{{records.length}}</small><button class="icon-button" aria-label="Hide unscheduled sidebar" @click="hide"><PanelRightClose :size="17"/></button></header>
       <label v-if="allowInline" class="check-label timeline-unscheduled-filter"><input type="checkbox" :checked="!inlineItems" @change="setInline(!($event.target as HTMLInputElement).checked)"/>Hide unscheduled items in timeline</label>
       <div ref="list" class="unscheduled-items">
-        <button v-for="record in visibleRecords" :key="record.id" class="unscheduled-item" :data-record-id="record.id" :class="{selected:record.id===selectedId,hovered:record.id===hoveredId,related:record.id!==selectedId&&relatedIds?.has(record.id),'hover-linked':record.id!==hoveredId&&highlightedIds?.has(record.id)}" :style="{'--record-color':colorFor?.(record)||'var(--primary)'}" @pointerenter="emit('hover',record.id,$event)" @pointerleave="emit('hover',null,$event)" @focusin="emit('hover',record.id,$event)" @focusout="emit('hover',null,$event)" @click="emit('open',record)"><strong>{{record.title}}</strong><small><i class="source-dot" :style="{background:sourceColorFor?.(record)||colorFor?.(record)||'var(--primary)'}"/>{{record.collectionTitle}}</small><RecordTagMarkers v-if="tagsFor" :tags="tagsFor(record)" :compact="false" :limit="3"/></button>
+        <button v-for="record in visibleRecords" :key="record.id" class="unscheduled-item" :data-record-id="record.id" :class="{selected:record.id===selectedId,hovered:record.id===hoveredId,related:record.id!==selectedId&&relatedIds?.has(record.id),'hover-linked':record.id!==hoveredId&&highlightedIds?.has(record.id)}" :style="{'--record-color':colorFor?.(record)||'var(--primary)'}" @pointerenter="emit('hover',record.id,$event)" @pointerleave="emit('hover',null,$event)" @focusin="emit('hover',record.id,$event)" @focusout="emit('hover',null,$event)" @click="emit('open',record)"><strong><PriorityMarker :marker="priorityFor(record)"/>{{record.title}}</strong><small><i class="source-dot" :style="{background:sourceColorFor?.(record)||colorFor?.(record)||'var(--primary)'}"/>{{record.collectionTitle}}</small><RecordTagMarkers v-if="tagsFor" :tags="tagsFor(record)" :compact="false" :limit="3"/></button>
         <p v-if="!records.length" class="field-hint">No unscheduled work in this view.</p>
       </div>
       <nav v-if="records.length>pageSize" class="unscheduled-pages" aria-label="Unscheduled item pages"><button class="text-button" :disabled="first===0" @click="changePage(-1)">Previous</button><small>{{first+1}}–{{Math.min(records.length,first+pageSize)}} / {{records.length}}</small><button class="text-button" :disabled="first+pageSize>=records.length" @click="changePage(1)">Next</button></nav>

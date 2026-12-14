@@ -100,14 +100,16 @@ export function floatingTimeline(view:WidgetSnapshot,today:string,focus:boolean,
     const start=endpoint(geometry[from]?.last,from),end=endpoint(geometry[to]?.first,to)
     return [{...edge,path:timelineLinkPath(start.x,start.y,end.x,end.y,rowHeight)}]
   })
-  const counts=new Map(view.dependencies?.counts.map(item=>[item.recordId,item]))
+  const counts=new Map(view.dependencies?.counts.map(item=>[item.recordId,dependencyBadges(item)]))
   const eventRows=view.rows.filter(row=>row.kind==='event' && (!overview||overview.has(row.recordId!)))
   const events=timelineEvents(eventRows.map(sourceRecord),anchor,days,plotWidth)
   const colors=new Map(eventRows.map(row=>[row.recordId,row.color]))
   return {rows,geometry,links,rowAnchors:[...rowAnchors.values()],counts,childCounts,events,colors,days,ticks,label:focused?ticks[0]!.label:axis.label,todayIndex:current?todayIndex-index:-1}
 }
 
-export function dependencyCountLabel(count:{prerequisites:number;dependents:number}) {
-  return [count.prerequisites && (count.prerequisites===1?'1 prerequisite':count.prerequisites+' prerequisites'),
-    count.dependents && (count.dependents===1?'1 dependent':count.dependents+' dependents')].filter(Boolean).join(' · ')
+function dependencyBadges({prerequisites,dependents}:{prerequisites:number;dependents:number}) {
+  const badges:{direction:'incoming'|'outgoing';count:number;label:string}[]=[]
+  if(prerequisites)badges.push({direction:'incoming',count:prerequisites,label:prerequisites===1?'Incoming · 1 prerequisite':'Incoming · '+prerequisites+' prerequisites'})
+  if(dependents)badges.push({direction:'outgoing',count:dependents,label:dependents===1?'Outgoing · 1 dependent':'Outgoing · '+dependents+' dependents'})
+  return badges
 }

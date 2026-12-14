@@ -29,10 +29,29 @@ export function completionOperation(record,collections=[]) {
   return operation
 }
 
-/** Public eligibility is preliminary. Complex events are projected readonly;
- * the host must revalidate the private resource immediately before deleting. */
+/** Remove only the reviewed occurrence or the exact verified series resource. */
+export function afterEventDeletion(records,record,result){
+  if(!result?.deleted)throw new Error('The calendar did not confirm deletion.')
+  if(!record.eventSeries)return records.filter(item=>item.id!==record.id)
+  const {href,uid}=record.remote||{}
+  if(!href||!uid||result.occurrence&&(!result.raw||!result.etag))throw new Error('Refresh the series to verify this deletion.')
+  const kept=[]
+  for(const item of records){
+    if(item.source!=='calendar'||item.collectionId!==record.collectionId||item.remote?.href!==href||item.remote.uid!==uid||
+       item.etag&&item.etag!==record.etag&&item.etag!==result.etag){kept.push(item);continue}
+    if(item.id===record.id)continue
+    if(result.occurrence)kept.push({...item,etag:result.etag,remote:{...item.remote,raw:result.raw}})
+  }
+  return kept
+}
+
 export function eventDeleteOperation(record,collections=[]) {
-  if(!record||record.kind!=='event'||record.source!=='calendar'||(record.eventAccess ? !record.eventAccess.delete : record.readonly))return null
+  if(!record||record.kind!=='event'||record.source!=='calendar')return null
+  // Older caches predate occurrence deletion. The host still validates the
+  // original slot, version and calendar access immediately before mutation.
+  if(record.eventSeries){
+    if(!record.eventSeries.occurrenceId||!record.eventAccess?.editDetails||record.eventScheduling?.role!=='none'||!record.etag)return null
+  }else if(record.eventAccess?!record.eventAccess.delete:record.readonly)return null
   const collection=collections.find(item=>item.id===record.collectionId&&item.source==='calendar')
   return collection&&!collection.readonly?'deleteEvent':null
 }

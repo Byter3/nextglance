@@ -22,6 +22,7 @@ import {eventMailbox, normalizeEventAttendees, normalizeEventParticipation} from
 import {eventSchedulingDetails, eventStructureReason, applyEventAuthority, replaceEventAttendees, simpleEventRepeat} from './event-scheduling.mjs';
 import {mergeDavDelta,davMemberHref,davSyncCollectionBody,davMultigetBody} from './dav-delta-policy.mjs';
 import {normalizeTimelineScope,TIMELINE_SOURCES} from '@nextspace/core/timeline-refresh.mjs';
+import {HIGH_PRIORITY, HIGH_PRIORITY_COLOR, taskImportanceFields} from '@nextspace/core/native-importance.mjs';
 
 const DAY = 86_400_000;
 const MAX_BODY = 24 * 1024 * 1024;
@@ -113,6 +114,10 @@ function noteRetryPatch(desired, base, latest) {
   return patch;
 }
 
+// A partial native card may require hydration before projection. Keep the
+// exact relation check local to this response and out of stored snapshots.
+const partialDependencyChecks = new WeakMap();
+
 function reusableDeckCard(card, record) {
   return card && String(card.id) === String(record.remote.nativeId) &&
     ['title', 'description', 'type', 'order', 'stackId', 'lastModified', 'done'].every(key => Object.hasOwn(card, key));
@@ -137,6 +142,12 @@ function validAttachmentRow(item, cardId, requireCard = false) {
 }
 const plannerReadHeaders = { Accept: 'application/json', 'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache' };
 const calendarReadHeaders = { Accept: 'text/calendar', 'Accept-Encoding': 'identity', 'Cache-Control': 'no-cache' };
+// Only a confirmed PUT validator proves that a following queued delete
+// targets our own write. Never promote a later GET or a recovered match.
+function withWriteProof(saved, validator) {
+  if (validator && validator === saved.etag) Object.defineProperty(saved,'writeEtag',{value: validator});
+  return saved;
+}
 function identityCalendarEtag(response) {
   const encoding = response.headers.get('Content-Encoding');
   return !encoding || encoding.toLowerCase() === 'identity' ? strongEtag(httpEtag(response.headers.get('ETag'))) : null;
@@ -534,6 +545,13 @@ function deckLabels(labels) {
   return list(labels).filter(label => nativeNumber(label?.id) && typeof label.title === 'string' && label.title).map(label => ({id: String(label.id), title: label.title, ...(normalizeColor(label.color) ? {color: normalizeColor(label.color)} : {})}));
 }
 
+function cardPriorityLabels(card) {
+  if (!Object.hasOwn(card, 'labels') || card.labels !== null && !Array.isArray(card.labels)) {
+    throw fail('Deck did not confirm the card labels. Refresh before editing.', 'FORMAT');
+  }
+  return deckLabels(card.labels).filter(label => label.title === HIGH_PRIORITY);
+}
+
 function sameValues(a, b) { return JSON.stringify([...new Set(a)].sort()) === JSON.stringify([...new Set(b)].sort()); }
 
 function isComplexTask(calendar, todo) {
@@ -643,6 +661,7 @@ export class NextcloudClient {
   #fetch;
   #authorization;
   #now;
+  #settle;
   #elapsedNow;
   #runtime;
   #davReadMode;
@@ -657,6 +676,7 @@ export class NextcloudClient {
   #plannerJsonBytes = 0;
   #plannerJsonEpoch = 0;
   #deckAttachments = new Map();
+  #priorityLabelReads = new Map();
   #noteTags = new Map();
   #noteBodies = new NoteContentCache();
   #noteDetailReads = new Map();
@@ -710,6 +730,7 @@ export class NextcloudClient {
     this.#authorization = authentication === 'password' ? `Basic ${base64(utf8(`${username}:${appPassword}`))}` : undefined;
     this.#fetch = fetcher ?? globalThis.fetch;
     this.#now = now;
+    this.#settle = options.settle ?? (ms=>new Promise(resolve=>setTimeout(resolve,ms)));
     this.#elapsedNow = options.elapsedNow ?? (() => performance.now());
     this.#includeTheme = options.includeTheme !== false;
     this.#incrementalNotes = options.incrementalNotes !== false;
@@ -2083,6 +2104,44 @@ export class NextcloudClient {
     return { records, collections: collections.filter(c => !revokedCollectionIds.includes(c.id)), revokedCollectionIds, ...(failures ? { warning: `${failures} calendar collection(s) or item(s) could not be read. Other data is available; open Nextcloud for the affected items.` } : { message: source === 'calendar' && !context?.projectionWindow ? 'Agenda includes the previous 14 days and next 90 days.' : undefined }) };
   }
 
+  /** Resolve known planner bookings outside a date window without listing history.
+   * Planner locators are hints: require both current collection membership and
+   * an exact native identity match before returning any event. */
+  async readLinkedCalendarRecords(identities, collections, isActive) {
+    const context = mobileDavContext(isActive);
+    const byId = new Map(collections.filter(item => item.source === 'calendar').map(item => [item.id,item]));
+    const prefix = this.id('calendar',''), files = new Map();
+    for (const identity of identities) {
+      if (identity?.source !== 'calendar' || !identity.key?.startsWith(prefix)) continue;
+      let parts;
+      try { parts = JSON.parse(identity.key.slice(prefix.length)); } catch { continue; }
+      if (!Array.isArray(parts) || parts.length !== 3 || !parts.every(part => typeof part === 'string')) continue;
+      const [collectionId,uid,slot] = parts, collection = byId.get(collectionId), href = identity.locator;
+      if (!uid || !validResourceLocator({kind:'dav', collection:collection?.remote?.href, href},this.serverUrl)) continue;
+      if (!files.has(href)) files.set(href,{href,collection,targets:[]});
+      files.get(href).targets.push({uid,slot,key:identity.key});
+    }
+    const batches = await readCollectionGroups([...files.values()],this.#davConcurrentReads,context,async ({href,collection,targets}) => {
+      const response = await this.sourceRequest(context,href,{headers:calendarReadHeaders,maxBytes:2*1024*1024});
+      if ([403,404,410].includes(response.status)) return [];
+      assertStatus(response);
+      const calendar = parseCalendar(response.body), wanted = new Set(targets.map(target => target.key));
+      const events = calendar.getAllSubcomponents('vevent'), dates = [];
+      for (const {uid,slot} of targets) {
+        const event = events.find(component => component.getFirstPropertyValue('uid') === uid &&
+          String(component.getFirstPropertyValue('recurrence-id') || '') === slot);
+        const at = event?.getFirstPropertyValue('dtstart')?.toJSDate()?.getTime() ?? Date.parse(slot);
+        if (Number.isFinite(at)) dates.push(at);
+      }
+      if (!dates.length) return [];
+      // Include zones on either side of UTC when a recurrence ID is a local time.
+      const from = new Date(Math.min(...dates)-2*DAY), to = new Date(Math.max(...dates)+2*DAY);
+      const records = await this.calendarRecordsCooperative(response.body,href,strongEtag(response.headers.get('ETag'))||undefined,collection,from,to,context,calendar);
+      return records.filter(record => wanted.has(record.identity.key));
+    });
+    return batches.flat();
+  }
+
   calendarRecords(raw, href, etag, collection, from, to) {
     const walk = this.#calendarRecordWalk(raw, href, etag, collection, from, to);
     let step = walk.next();
@@ -2378,6 +2437,57 @@ export class NextcloudClient {
     const matches = this.cloudFiles(multistatus(await this.request(this.url('remote.php/dav/'), {...requestOptions(), method: 'SEARCH', headers: {'Content-Type': 'application/xml'}, body}))).filter(file => file.id === String(fileId));
     if (matches.length !== 1 || matches[0].directory) throw fail('The note file could not be found in your Nextcloud Files. Refresh Notes and try again.', 'UNAVAILABLE');
     return matches[0];
+  }
+
+  async #notesDirectory(category) {
+    if (typeof category !== 'string' || (category && (cloudFilePath(category) !== '/' + category || category.split('/').some(s=>!s.trim())))) {
+      throw fail('Choose a folder inside Notes.', 'VALIDATION');
+    }
+    const settings = jsonBody(assertStatus(await this.request(this.url('index.php/apps/notes/api/v1/settings'), {headers:{'Cache-Control':'no-cache'}})));
+    const root = typeof settings?.notesPath === 'string' && settings.notesPath.trim() && cloudFilePath(settings.notesPath);
+    if (!root || root === '/') throw fail('Choose a dedicated Notes folder in Nextcloud first.', 'VALIDATION');
+    const path = category ? cloudFilePath(root + '/' + category) : root;
+    if (/^\/workspace\/nextspace(?:\/|$)/i.test(path)) throw fail('Use a Notes folder outside planner storage.', 'VALIDATION');
+    return path;
+  }
+
+  #noteFolder(category) {
+    return {id:this.id('notes','category:'+category),source:'notes',title:category,remote:{category}};
+  }
+
+  async listNoteFolders({category = ''} = {}) {
+    const path = await this.#notesDirectory(category);
+    const {files} = await this.listFiles({path});
+    return files.filter(file=>file.directory && file.path === path+'/'+file.name && !file.name.includes('/'))
+      .map(file=>this.#noteFolder(category ? category+'/'+file.name : file.name));
+  }
+
+  async createNoteFolder({category}) {
+    if (!category) throw fail('Enter a folder name.', 'VALIDATION');
+    const path = await this.#notesDirectory(category);
+    const url = this.filesUrl(path);
+    assertStatus(await this.request(url,{method:'MKCOL',headers:{'If-None-Match':'*'}}));
+    const rows = multistatus(await this.request(url,{method:'PROPFIND',headers:{Depth:'0','Content-Type':'application/xml'},body:filesPropfind(fileProperties)}));
+    if (!this.cloudFiles(rows).some(file=>file.directory && file.path === path)) throw fail('Refresh Notes to check whether the folder was created.', 'UNAVAILABLE');
+    return this.#noteFolder(category);
+  }
+
+  async deleteNote({id,etag}, record) {
+    const nativeId = record?.remote?.nativeId;
+    if (record?.source!=='notes' || record.kind!=='note' || id!==record.id || record.readonly || !nativeNumber(nativeId)) throw fail('Choose a writable note.', 'PERMISSION');
+    const revision = noteEtag(etag);
+    if (!revision || revision !== noteEtag(record.etag)) throw fail('Refresh the note before deleting it.', 'CONFLICT');
+    const url = this.url('index.php/apps/notes/api/v1/notes/'+encode(nativeId));
+    const read = () => this.request(url,{headers:{'Cache-Control':'no-cache'}});
+    const note = checkedNoteSnapshot(jsonBody(assertStatus(await read())), nativeId);
+    if (note.readonly || noteEtag(note.etag)!==revision) throw fail('This note changed. Review it before deleting.', 'CONFLICT');
+    assertStatus(await this.request(url,{method:'DELETE',headers:{'If-Match':revision}}));
+    if ((await read()).status!==404) throw fail('Refresh Notes to verify the deletion.', 'UNAVAILABLE');
+    this.#forgetNotes();
+    this.#noteBodies.delete(String(nativeId));
+    this.#noteTags.delete(String(nativeId));
+    this.#noteTagReads.delete(String(nativeId));
+    return {deleted:true};
   }
 
   async findNoteFileById(fileId, requestOptions = () => ({})) {
@@ -2979,9 +3089,17 @@ export class NextcloudClient {
       let card = saved;
       if (!reusableDeckCard(card, record)) {
         const locator = { ...record, remote: { ...record.remote, stackId: card?.stackId ?? record.remote.stackId } };
-        const response = assertStatus(await this.request(this.deckCardUrl(locator), {headers: {'Cache-Control': 'no-cache'}}));
-        card = jsonBody(response);
-        if (card && response.headers.get('ETag')) card = {...card, ETag: response.headers.get('ETag')};
+        const verify = partialDependencyChecks.get(saved);
+        const load = async () => {
+          const response = assertStatus(await this.request(this.deckCardUrl(locator), {headers: {'Cache-Control': 'no-cache'}}));
+          const current = jsonBody(response);
+          return current && response.headers.get('ETag') ? {...current, ETag: response.headers.get('ETag')} : current;
+        };
+        card = await load();
+        if (verify && verify.sameOwner(card) && !verify.matches(card)) card = await load();
+        if (verify && (!verify.matches(card) || !Object.hasOwn(card,'title') || !Object.hasOwn(card,'description'))) {
+          throw fail('Deck could not verify the saved dependency. Retry to check the card again.', 'UNAVAILABLE');
+        }
       }
       if (!card || String(card.id) !== String(record.remote.nativeId) || !nativeNumber(card.stackId) || card.deletedAt || card.archived) throw fail('The saved Deck card moved or is no longer available. Refresh the board.', 'UNAVAILABLE');
       const stack = collection.stacks?.find(value => String(value.id) === String(card.stackId));
@@ -2993,29 +3111,85 @@ export class NextcloudClient {
     throw fail('This source cannot be edited here.', 'VALIDATION');
   }
 
-  async createDeckLabel({title, color}, collection) {
+  async createDeckLabel({title, color}, collection, {exactTitle = false} = {}) {
     if (collection?.source !== 'deck' || collection.readonly || !nativeNumber(collection.remote?.nativeId)) throw fail('Choose a writable Deck board.', 'VALIDATION');
     if (typeof title !== 'string' || !title.trim() || title.trim().length > 100 || /[\u0000-\u001f]/.test(title)) throw fail('Enter a Deck tag name of up to 100 characters.', 'VALIDATION');
     if (color !== undefined && (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) throw fail('Choose a six-digit tag color.', 'VALIDATION');
     const boardId = String(collection.remote.nativeId);
     const url = this.url(`index.php/apps/deck/api/v1.0/boards/${encode(boardId)}`);
     const board = await this.freshDeckBoard(boardId, collection.id);
-    const existing = deckLabels(board.labels).find(label => label.title.toLocaleLowerCase() === title.trim().toLocaleLowerCase());
+    const findLabel = board => {
+      if (exactTitle && !Array.isArray(board.labels)) throw fail('Deck did not return this board’s labels. Refresh before creating a label.', 'FORMAT');
+      return deckLabels(board.labels).find(label => exactTitle ? label.title === title : label.title.toLocaleLowerCase() === title.trim().toLocaleLowerCase());
+    };
+    const existing = findLabel(board);
     if (existing) return existing;
-    const nativeColor = (color || normalizeColor(collection.color) || '#0082c9').slice(1);
-    const saved = jsonBody(assertStatus(await this.request(`${url}/labels`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title: title.trim(), color: nativeColor})})));
-    const label = deckLabels([saved])[0];
-    if (!label || saved.boardId != null && String(saved.boardId) !== boardId) throw fail('Deck did not return the new tag. Refresh the board before adding it again.', 'FORMAT');
-    return label;
+    const labelColor = title.trim() === HIGH_PRIORITY ? HIGH_PRIORITY_COLOR : color || normalizeColor(collection.color) || '#0082c9';
+    const nativeColor = labelColor.slice(1);
+    try {
+      const saved = jsonBody(assertStatus(await this.request(`${url}/labels`, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({title: title.trim(), color: nativeColor})})));
+      const label = deckLabels([saved])[0];
+      if (!label || saved.boardId != null && String(saved.boardId) !== boardId || exactTitle && label.title !== title) throw fail('Deck did not return the new tag. Refresh the board before adding it again.', 'FORMAT');
+      return label;
+    } catch (error) {
+      if (exactTitle && ['NETWORK','TIMEOUT','FILES_TRANSPORT','FORMAT','NEXTCLOUD','CONFLICT'].includes(error?.code)) {
+        // A successful POST may have lost its response. Reconcile from this board without reposting.
+        const found = findLabel(await this.freshDeckBoard(boardId, collection.id));
+        if (found) return found;
+      }
+      throw error;
+    }
   }
 
-  async updateRecordAppearance({color, tags, tagIds, etag}, record, collection) {
+  async #updateDeckImportance(marked, record, collection) {
+    const boardId = String(record.remote?.boardId);
+    if (boardId !== String(collection.remote?.nativeId)) throw fail('This card has changed boards. Refresh before editing.', 'CONFLICT');
+    const readCard = async () => {
+      const current = await this.freshDeckCard(record, {checkImportance:true});
+      const markedNow = cardPriorityLabels(current.card).length > 0;
+      if (markedNow !== marked && markedNow !== (cardPriorityLabels(record.remote.snapshot).length > 0)) {
+        throw fail('This card’s High Priority label changed. Refresh before editing.', 'CONFLICT');
+      }
+      return current;
+    };
+    let {card, url, etag} = await readCard();
+    let assigned = cardPriorityLabels(card);
+    if (Boolean(assigned.length) === marked) return card;
+    if (marked) {
+      let pending = this.#priorityLabelReads.get(boardId);
+      if (!pending) {
+        pending = this.createDeckLabel({title:HIGH_PRIORITY}, collection, {exactTitle:true})
+          .finally(() => this.#priorityLabelReads.delete(boardId));
+        this.#priorityLabelReads.set(boardId, pending);
+      }
+      const label = await pending;
+      // Creation and assignment are independent Deck operations. Recheck card access and identity.
+      ({card,etag} = await readCard());
+      if (cardPriorityLabels(card).length) return card;
+      assigned = [label];
+    }
+    const endpoint = marked ? 'assignLabel' : 'removeLabel';
+    for (const [index,label] of assigned.entries()) {
+      if (index) {
+        ({card,etag}=await readCard());
+        if (!cardPriorityLabels(card).some(item=>item.id===label.id)) continue;
+      }
+      assertStatus(await this.request(`${url}/${endpoint}`, {method:'PUT', headers:{'Content-Type':'application/json',...(etag?{'If-Match':etag}:{})}, body:JSON.stringify({labelId:Number(label.id)})}));
+    }
+    const saved = (await this.freshDeckCard(record, {checkImportance:true})).card;
+    if (Boolean(cardPriorityLabels(saved).length) !== marked) throw fail('Deck did not confirm the High Priority change. Refresh the card before retrying.', 'UNAVAILABLE');
+    return saved;
+  }
+
+  async updateRecordAppearance({color, tags, tagIds, etag, highPriority}, record, collection) {
     if (!['tasks', 'calendar', 'deck'].includes(record?.source) || record.readonly || collection?.readonly || collection?.id !== record.collectionId) throw fail('This item is read-only or its source is unavailable. Refresh before editing.', 'PERMISSION');
     if (color !== undefined && (typeof color !== 'string' || color !== '' && !/^#[a-f\d]{6}$/i.test(color))) throw fail('Choose a six-digit item color, or use the source color.', 'VALIDATION');
-    if (color === undefined && tags === undefined && tagIds === undefined) throw fail('Choose a color or tags to save.', 'VALIDATION');
+    if (highPriority !== undefined && (typeof highPriority !== 'boolean' || !['tasks','deck'].includes(record.source) || tags !== undefined || tagIds !== undefined || color !== undefined)) throw fail('Set High Priority separately on an editable task or Deck card.', 'VALIDATION');
+    if (color === undefined && tags === undefined && tagIds === undefined && highPriority === undefined) throw fail('Choose a color or tags to save.', 'VALIDATION');
     if (etag !== undefined && (typeof etag !== 'string' || !etag || etag === '*' || /[\r\n\0]/.test(etag) || etag !== record.etag)) throw fail('This item changed while its appearance was being edited. Refresh before saving.', 'CONFLICT');
     const desiredColor = color ? normalizeColor(color) : undefined;
     if (record.source === 'deck') {
+      if (highPriority !== undefined) return this.#updateDeckImportance(highPriority, record, collection);
       if (tags !== undefined) throw fail('Choose native Deck labels for this board.', 'VALIDATION');
       if (tagIds !== undefined && (!Array.isArray(tagIds) || tagIds.length > 100 || tagIds.some(id => !nativeNumber(id) || !collection.labels?.some(label => String(label.id) === String(id))))) throw fail('Choose labels from this Deck board. Refresh if a label is missing.', 'VALIDATION');
       const {card, url, etag: revision} = await this.freshDeckCard(record);
@@ -3041,7 +3215,7 @@ export class NextcloudClient {
       return saved;
     }
     if (tagIds !== undefined) throw fail('Calendar items use tag names, not Deck label IDs.', 'VALIDATION');
-    const desiredTags = normalizeCalDavTags(tags);
+    let desiredTags = normalizeCalDavTags(tags);
     if (!record.remote?.raw || !record.remote?.href || record.remote.recurrenceId) throw fail('Recurring items and invitations must be edited in Nextcloud.', 'VALIDATION');
     const revision = strongEtag(httpEtag(etag || record.etag));
     if (!revision) throw fail('Refresh before editing; a version identifier is required.', 'CONFLICT');
@@ -3053,17 +3227,52 @@ export class NextcloudClient {
       item.removeAllProperties('color');
       if (desiredColor) item.addPropertyWithValue('color', desiredColor);
     }
-    replaceCalendarTags(item, desiredTags);
+    let desiredPriority;
+    if (highPriority !== undefined) {
+      const previous = item.getFirstPropertyValue('priority') ?? 0;
+      const desired = taskImportanceFields(tagsOf(item), previous, highPriority);
+      desiredTags = desired.tags;
+      desiredPriority = desired.priority;
+      // Preserve unrelated native category lines and their parameters.
+      if (highPriority && !tagsOf(item).includes(HIGH_PRIORITY)) item.addPropertyWithValue('categories', HIGH_PRIORITY);
+      if (!highPriority) {
+        for (const prop of item.getAllProperties('categories')) {
+          const values = prop.getValues();
+          if (!values.includes(HIGH_PRIORITY)) continue;
+          const retained = values.filter(value => value !== HIGH_PRIORITY);
+          if (retained.length) prop.setValues(retained);
+          else item.removeProperty(prop);
+        }
+      }
+      if (desiredPriority !== previous) {
+        item.removeAllProperties('priority');
+        if (desiredPriority) item.addPropertyWithValue('priority', desiredPriority);
+      }
+    } else replaceCalendarTags(item, desiredTags);
     touchCalendarItem(item, this.#now());
     const raw = calendar.toString();
-    const written = assertStatus(await this.request(record.remote.href, {method: 'PUT', headers: {'Content-Type': 'text/calendar; charset=utf-8', 'Accept-Encoding': 'identity', 'If-Match': revision}, body: raw}));
+    let written, writeProblem;
+    try {
+      written = assertStatus(await this.request(record.remote.href, {method: 'PUT', headers: {'Content-Type': 'text/calendar; charset=utf-8', 'Accept-Encoding': 'identity', 'If-Match': revision}, body: raw}));
+    } catch (error) {
+      if (highPriority === undefined || !['CONFLICT','NETWORK','TIMEOUT','FILES_TRANSPORT'].includes(error?.code)) throw error;
+      writeProblem=error;
+    }
     // RFC 4791 §5.3.4 permits a strong PUT validator only for octet-identical data.
-    const nextRevision = identityCalendarEtag(written);
-    if ([200, 204].includes(written.status) && nextRevision && nextRevision !== revision && (!written.body || written.body === raw)) return {raw, etag: nextRevision};
-    const response = assertStatus(await this.request(record.remote.href, {headers: calendarReadHeaders, maxBytes: 2 * 1024 * 1024}));
+    const nextRevision = written && identityCalendarEtag(written);
+    if (nextRevision && [200, 204].includes(written.status) && nextRevision !== revision && (!written.body || written.body === raw)) return withWriteProof({raw, etag: nextRevision}, nextRevision);
+    let response;
+    try { response=assertStatus(await this.request(record.remote.href, {headers: calendarReadHeaders, maxBytes: 2 * 1024 * 1024})); }
+    catch(error) { throw ['AUTH','PERMISSION'].includes(error?.code)?error:writeProblem||error; }
     const checked = parseCalendar(response.body), saved = checked.getFirstSubcomponent(kind), savedRevision = identityCalendarEtag(response);
+    if (writeProblem) {
+      if (savedRevision && saved && !isComplexTask(checked,saved) && saved.getFirstPropertyValue('uid')===record.remote.uid &&
+          (saved.getFirstPropertyValue('priority')??0)===desiredPriority && tagsOf(saved).includes(HIGH_PRIORITY)===highPriority) return {raw:response.body,etag:savedRevision};
+      throw writeProblem;
+    }
+    if (highPriority !== undefined && (saved?.getFirstPropertyValue('priority') ?? 0) !== desiredPriority) throw fail('Nextcloud did not confirm the task priority. Refresh before retrying.', 'UNAVAILABLE');
     if (!savedRevision || !saved || (kind === 'vtodo' ? isComplexTask(checked, saved) : isComplexEvent(checked, saved)) || saved.getFirstPropertyValue('uid') !== record.remote.uid || color !== undefined && normalizeColor(saved.getFirstPropertyValue('color')) !== desiredColor || desiredTags !== undefined && !sameValues(tagsOf(saved), desiredTags)) throw fail('Nextcloud did not confirm all color and tag changes. Refresh before retrying; some changes may already be saved.', 'UNAVAILABLE');
-    return {raw: response.body, etag: savedRevision};
+    return withWriteProof({raw: response.body, etag: savedRevision}, nextRevision !== revision && nextRevision);
   }
 
   async updateDescription({ description, etag, baseDescription }, record) {
@@ -3203,6 +3412,7 @@ export class NextcloudClient {
     todo.addPropertyWithValue('summary', title.trim());
     if (description) todo.addPropertyWithValue('description', description);
     replaceCalendarTags(todo, tags);
+    if (tags?.includes(HIGH_PRIORITY)) todo.addPropertyWithValue('priority',1);
     todo.addPropertyWithValue('status', completed?'COMPLETED':'NEEDS-ACTION');
     if(completed){todo.addPropertyWithValue('percent-complete',100);todo.addPropertyWithValue('completed',ICAL.Time.fromJSDate(this.#now(),true));}
     if(requestId)todo.addPropertyWithValue('x-nextspace-request',requestId);
@@ -3402,7 +3612,8 @@ export class NextcloudClient {
       if (record.eventSeries) {
         if (!strongEtag(savedEtag) || !actualSeries || !sameSeriesContent(expectedCalendar,latest)) throw new Error('The saved series contents changed');
       } else if(eventStructureReason(latest,event))throw new Error('Unexpected saved resource');
-      return {etag:savedEtag||undefined,raw:readback.body,...(verifiedCollection?{verifiedCollection}:{})};
+      const proof=identityCalendarEtag(response);
+      return withWriteProof({etag:savedEtag||undefined,raw:readback.body,...(verifiedCollection?{verifiedCollection}:{})},proof!==record.etag&&proof===identityCalendarEtag(readback)&&proof);
     }catch{throw fail('Event was saved but could not be verified. Refresh before retrying.','UNAVAILABLE');}
   }
 
@@ -3433,7 +3644,8 @@ export class NextcloudClient {
     throw fail('This source does not support item creation here.', 'VALIDATION');
   }
 
-  async createCard({title, stackId, description = '', start, due, assignToMe = false}, collection) {
+  async createCard({title, stackId, description = '', start, due, assignToMe = false, highPriority = false}, collection) {
+    if (typeof highPriority !== 'boolean') throw fail('Choose a valid priority.', 'VALIDATION');
     if (collection?.source !== 'deck' || collection.readonly || !nativeNumber(collection.remote?.nativeId) || !nativeNumber(stackId) || !collection.stacks?.some(stack => String(stack.id) === String(stackId))) throw fail('Choose a writable Deck board and stack.', 'VALIDATION');
     if (typeof title !== 'string' || !title.trim() || title.trim().length > 255 || typeof description !== 'string' || typeof assignToMe !== 'boolean') throw fail('Enter a card title of up to 255 characters, description and assignment.', 'VALIDATION');
     const deckDate = (value, finish) => {
@@ -3476,6 +3688,13 @@ export class NextcloudClient {
     if (due && Date.parse(record.due) !== Date.parse(due)) ignored.push('due date');
     if (assignToMe && !record.assigneeIds?.includes(this.username)) ignored.push('assignment');
     if (!warning && ignored.length) warning = `The card was created, but this Deck server did not confirm its ${ignored.join(' and ')}. Open the existing card in Nextcloud or refresh Deck; do not create it again.`;
+    if (highPriority) {
+      try {
+        record = await this.savedRecord(record, collection, await this.#updateDeckImportance(true,record,collection));
+      } catch {
+        warning = [warning,'Card created. Check High priority in Details before retrying the label.'].filter(Boolean).join(' ');
+      }
+    }
     return {record, ...(warning ? {warning} : {})};
   }
 
@@ -3549,7 +3768,8 @@ export class NextcloudClient {
     }else touchCalendarItem(event, this.#now());
     const response = assertStatus(await this.request(record.remote.href, { method: 'PUT', headers: { 'Content-Type': 'text/calendar; charset=utf-8', 'If-Match': record.etag }, body: calendar.toString() }));
     if (Object.keys(details).length||attendees!==undefined||invited||recurrenceScope) return this.eventWriteReadback(record,response,verifiedCollection,calendar);
-    return { etag: response.headers.get('ETag'), raw: calendar.toString() };
+    const proof=identityCalendarEtag(response);
+    return withWriteProof({ etag: response.headers.get('ETag'), raw: calendar.toString() },proof!==record.etag&&proof);
   }
 
   async respondToEvent(input,record,collection) {
@@ -3577,11 +3797,40 @@ export class NextcloudClient {
     return strongEtag(row.properties.getetag);
   }
 
-  async deleteEvent({id}, record, collection) {
+  async deleteEvent({id, etag:reviewed, recurrenceScope}, record, collection) {
     const href = record?.remote?.href, collectionHref = collection?.remote?.href;
     if (id !== record?.id || record?.source !== 'calendar' || record.kind !== 'event' || collection?.source !== 'calendar' || collection.readonly || collection.id !== record.collectionId) throw fail('Choose an editable calendar event from a verified source.', 'PERMISSION');
     if (!validResourceLocator({kind: 'dav', collection: collectionHref, href}, this.serverUrl)) throw fail('The event has no safe calendar resource identity.', 'SECURITY');
     const etag = strongEtag(record.etag);
+    if (record.eventSeries || recurrenceScope !== undefined) {
+      if (!record.eventSeries || !['occurrence','series'].includes(recurrenceScope) || !etag || reviewed!==etag || etag.length>1000) throw fail('Review this series and choose what to delete.', 'CONFLICT');
+      // Verify the original slot without generating a new exception.
+      const {calendar,access,collection:verified} = await this.eventWriteContext(record,collection,etag,false,'series');
+      if (!access.delete || !access.editDetails) throw fail('This series is read-only.', 'PERMISSION');
+      if (recurrenceScope==='series') {
+        return this.#deleteDavResource({href,collectionHref,etag,raw:record.remote.raw,label:'event series',checkDocument:raw=>{
+          const series = editableEventSeries(parseCalendar(raw));
+          if (!series || series.master.uid!==record.remote.uid || !occurrenceForEdit(series,record.remote.recurrenceId)) throw fail('Refresh this series before deleting it.', 'CONFLICT');
+        }});
+      }
+      const series = editableEventSeries(calendar);
+      const slot = occurrenceForEdit(series,record.remote.recurrenceId);
+      const override = series.overrides.get(record.remote.recurrenceId);
+      if (override) calendar.removeSubcomponent(override);
+      const master = series.master.component;
+      const exdate = master.addPropertyWithValue('exdate',slot);
+      const zone = master.getFirstProperty('dtstart').getParameter('tzid');
+      if (zone && !slot.isDate) exdate.setParameter('tzid',zone);
+      touchCalendarItem(master,this.#now());
+      const response = assertStatus(await this.request(href,{method:'PUT',headers:{'Content-Type':'text/calendar; charset=utf-8','If-Match':etag},body:calendar.toString()}));
+      this.#davSnapshots.delete(collectionHref);
+      this.#davStaleSnapshots.delete(collectionHref);
+      this.#davEpoch++;
+      this.#davResources.remove(collectionHref,href);
+      await this.resourceOperation('remove',{kind:'dav',collection:collectionHref,href});
+      const saved = await this.eventWriteReadback(record,response,verified,calendar);
+      return {deleted:true,occurrence:true,raw:saved.raw,etag:saved.etag};
+    }
     if (!etag || etag.length > 1000 || typeof record.remote.raw !== 'string' || !record.remote.raw || !record.remote.uid || record.remote.recurrenceId) throw fail('Refresh this event before deleting it, or open it in Nextcloud.', 'VALIDATION');
     const checkDocument = raw => {
       let calendar;
@@ -3680,7 +3929,7 @@ export class NextcloudClient {
     return board;
   }
 
-  async freshDeckCard(record, {baseDescription, checkDates = false} = {}) {
+  async freshDeckCard(record, {baseDescription, checkDates = false, checkImportance = false} = {}) {
     if (record?.readonly) throw fail('This Deck card is read-only.', 'PERMISSION');
     const url = this.deckCardUrl(record);
     const response = assertStatus(await this.request(url, {headers: {'Cache-Control': 'no-cache'}}));
@@ -3688,7 +3937,7 @@ export class NextcloudClient {
     if (!card || String(card.id) !== String(record.remote.nativeId) || String(card.stackId) !== String(record.remote.stackId) || card.deletedAt || card.archived) throw fail('This Deck card moved or changed. Refresh before editing.', 'CONFLICT');
     const board = card.relatedBoard;
     const boardMatches = String(board?.id) === String(record.remote.boardId);
-    const fieldEdit = baseDescription !== undefined || checkDates;
+    const fieldEdit = baseDescription !== undefined || checkDates || checkImportance;
     if (fieldEdit && board?.id != null && !boardMatches) throw fail('This Deck card moved to another board. Refresh before editing.', 'CONFLICT');
     if (boardMatches && (board?.permissions?.PERMISSION_EDIT === false || fieldEdit && (board?.archived || board?.deletedAt))) throw deniedNativeCollection('This Deck board is read-only.', 'deck', record.collectionId);
     if (card.permissions?.PERMISSION_EDIT === false || board?.permissions?.PERMISSION_EDIT === false) throw fail('This Deck card is read-only.', 'PERMISSION');
@@ -3697,14 +3946,14 @@ export class NextcloudClient {
     // This prevents edits based on known stale data, not every concurrent race.
     if (baseDescription !== undefined) {
       if (!deckDescriptionMatches(baseDescription, card.description)) throw fail('This Deck description changed on Nextcloud. Review the latest text before saving; your draft is kept.', 'CONFLICT');
-    } else if (checkDates) {
+    } else if (checkDates || checkImportance) {
       const snapshot = record.remote.snapshot;
       if (typeof snapshot?.title !== 'string' || String(snapshot.id) !== String(card.id) ||
           (snapshot.stackId != null && String(snapshot.stackId) !== String(card.stackId)) ||
           (snapshot.relatedBoard?.id != null && String(snapshot.relatedBoard.id) !== String(record.remote.boardId))) {
-        throw fail('Refresh this Deck card before editing its dates.', 'CONFLICT');
+        throw fail('Refresh this Deck card before editing.', 'CONFLICT');
       }
-      if (!deckDateRangeMatches(deckDates(snapshot), deckDates(card))) throw fail('This Deck card’s dates changed. Review the current dates before saving.', 'CONFLICT');
+      if (checkDates && !deckDateRangeMatches(deckDates(snapshot), deckDates(card))) throw fail('This Deck card’s dates changed. Review the current dates before saving.', 'CONFLICT');
     } else {
       const snapshot = record.remote.snapshot;
       if (!snapshot) throw fail('Refresh this Deck card before editing.', 'CONFLICT');
@@ -3714,6 +3963,28 @@ export class NextcloudClient {
     if (card.permissions?.PERMISSION_EDIT !== true && !(boardMatches && board?.permissions?.PERMISSION_EDIT === true)) await this.freshDeckBoard(record.remote.boardId, record.collectionId);
     const etag = fieldEdit ? freshDeckEtag(response, card) : response.headers.get('ETag') || card.ETag || record.etag;
     return { card, url, etag };
+  }
+
+  async archiveCard(input, record, collection) {
+    if (record?.kind!=='card' || record.source!=='deck' || record.id!==input.id || collection?.source!=='deck' || collection.readonly ||
+        collection.id!==record.collectionId || String(record.remote?.boardId)!==String(collection.remote?.nativeId)) throw fail('Choose a writable Deck card.', 'PERMISSION');
+    if ((!record.etag && !record.updatedAt) || input.etag!==record.etag || input.updatedAt!==record.updatedAt ||
+        String(input.stackId)!==String(record.remote.stackId)) throw fail('Refresh this card before archiving.', 'CONFLICT');
+    const {url, card, etag} = await this.freshDeckCard(record);
+    const sameBoard = value => value?.relatedBoard?.id==null || String(value.relatedBoard.id)===String(record.remote.boardId);
+    if (!sameBoard(card) || card.relatedBoard?.archived || card.relatedBoard?.deletedAt) throw fail('Refresh this board before archiving.', 'CONFLICT');
+    const verified = value => String(value?.id)===String(card.id) && String(value.stackId)===String(card.stackId) && sameBoard(value) &&
+      !value.deletedAt && (value.archived===true || value.archived===1);
+    let response;
+    try {
+      response = jsonBody(assertStatus(await this.request(url+'/archive',{method:'PUT',headers:etag?{'If-Match':etag}:{}})));
+    } catch (error) {
+      if (!['FORMAT','NETWORK','TIMEOUT'].includes(error.code) && !(error.status>=500)) throw error;
+    }
+    if (!verified(response) && !verified(jsonBody(assertStatus(await this.request(url,{headers:{'Cache-Control':'no-cache'}}))))) {
+      throw fail('Deck did not confirm the archive. Refresh the board to check.', 'UNAVAILABLE');
+    }
+    return {archived:true};
   }
 
   async setCardCompleted({ completed }, record) {
@@ -3761,17 +4032,43 @@ export class NextcloudClient {
     if (card.permissions?.PERMISSION_EDIT === false || card.relatedBoard?.permissions?.PERMISSION_EDIT === false) throw fail('The dependent Deck card is read-only.', 'PERMISSION');
     if (!Array.isArray(card.dependentCards)) throw fail('This Deck version does not expose native dependencies.', 'UNAVAILABLE');
     if (card.permissions?.PERMISSION_EDIT !== true && !(String(card.relatedBoard?.id) === String(fromRecord.remote.boardId) && card.relatedBoard?.permissions?.PERMISSION_EDIT === true)) await this.freshDeckBoard(fromRecord.remote.boardId, fromRecord.collectionId);
-    const matches = value => value && String(value.id) === String(card.id) && String(value.stackId) === String(fromRecord.remote.stackId) && !value.archived && !value.deletedAt && Array.isArray(value.dependentCards) && value.dependentCards.some(id => String(id) === targetId) !== remove;
+    const sameOwner = value => value && String(value.id) === String(card.id) && String(value.stackId) === String(fromRecord.remote.stackId) &&
+      !value.archived && !value.deletedAt && (value.relatedBoard?.id == null || String(value.relatedBoard.id) === String(fromRecord.remote.boardId));
+    const matches = value => sameOwner(value) && Array.isArray(value.dependentCards) && value.dependentCards.every(nativeNumber) &&
+      value.dependentCards.some(id => String(id) === targetId) !== remove;
+    if (!sameOwner(card) || !card.dependentCards.every(nativeNumber)) throw fail('Deck returned an invalid dependency list. Refresh the board.', 'UNAVAILABLE');
     // Reading first makes retries after a lost response safe, without comparing
     // stale descriptions or rewriting any unrelated native card fields.
-    if (matches(card)) return card;
+    const confirmed = value => {
+      if (!reusableDeckCard(value,fromRecord)) partialDependencyChecks.set(value,{sameOwner,matches});
+      return value;
+    };
+    if (matches(card)) return confirmed(card);
     const etag = response.headers.get('ETag') || card.ETag;
-    const written = assertStatus(await this.request(`${url}/dependentCards/${encode(toRecord.remote.nativeId)}`, { method: remove ? 'DELETE' : 'POST', headers: { 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) } }));
-    let saved;
-    try { saved = jsonBody(written); } catch (error) { if (error.code !== 'FORMAT') throw error; }
-    if (!matches(saved)) saved = jsonBody(assertStatus(await this.request(url, freshRead)));
-    if (!matches(saved)) throw fail('Deck did not confirm this dependency change. Retry to check the native card before continuing.', 'UNAVAILABLE');
-    return saved;
+    let saved, uncertain;
+    try {
+      const written = assertStatus(await this.request(`${url}/dependentCards/${encode(toRecord.remote.nativeId)}`, { method: remove ? 'DELETE' : 'POST', headers: { 'Content-Type': 'application/json', ...(etag ? { 'If-Match': etag } : {}) } }));
+      saved = jsonBody(written);
+    } catch (error) {
+      if (error.code !== 'FORMAT') {
+        if (!['NETWORK','TIMEOUT','CONFLICT'].includes(error.code) && !(error.status >= 500 && error.status !== 501)) throw error;
+        uncertain = error;
+      }
+    }
+    // Keep hydration and confirmation together. Otherwise savedRecord can
+    // replace a verified partial acknowledgement with an older card.
+    if (matches(saved) && reusableDeckCard(saved,fromRecord)) return saved;
+    for (let attempt=0;attempt<2;attempt++) {
+      // Give a lagging Deck read model time to expose the new edge. No
+      // optimistic local row or duplicate POST is evidence of confirmation.
+      if (attempt) await this.#settle(300);
+      const check=assertStatus(await this.request(url,freshRead));
+      const current=jsonBody(check);
+      if (!sameOwner(current)) break;
+      if (matches(current)) return confirmed(check.headers.get('ETag') ? {...current,ETag:check.headers.get('ETag')} : current);
+      if (uncertain?.code==='CONFLICT') break;
+    }
+    throw uncertain || fail('Deck did not confirm this dependency change. Retry to check the native card before continuing.', 'UNAVAILABLE');
   }
 
   workspaceUrl() { return this.url(`remote.php/dav/files/${encode(this.username)}/Workspace/planner.json`); }

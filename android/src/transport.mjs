@@ -62,10 +62,30 @@ export function checkMetadataWrite(account, url, method, headers, body) {
   if (!document || typeof document !== 'object' || Array.isArray(document)) throw fail('Invalid planner JSON document.', 'VALIDATION')
 }
 
+export function checkedNotesRoot(status,bytes) {
+  if(status===200 && bytes.length<=65536)try{
+    const path=JSON.parse(new TextDecoder().decode(bytes))?.notesPath
+    if(typeof path==='string' && path.length<=4096 && !/[\\\u0000-\u001f\u007f]/.test(path)){
+      const root=path.replace(/^\//,'').replace(/\/$/,'')
+      if(root.split('/').every(part=>part.trim()&&part!=='.'&&part!=='..'))return root
+    }
+  }catch{ /* The shared adapter also checks the actual response. */ }
+}
+
+export function checkNoteFolder(account,url,headers,body,root) {
+  const prefix=decodeURIComponent(new URL(account.serverUrl).pathname).replace(/\/$/,'')+'/remote.php/dav/files/'+account.username+'/'
+  const decoded=decodeURIComponent(new URL(url).pathname)
+  const relative=decoded.startsWith(prefix)?decoded.slice(prefix.length):''
+  if(!root || !relative.startsWith(root+'/') || relative==='Workspace/Nextspace' || relative.startsWith('Workspace/Nextspace/') ||
+      relative.split('/').some(part=>!part.trim()) || new URL(url).search || headers['if-none-match']!=='*' ||
+      headers['if-match']!==undefined || body!=null && body!=='')throw fail('Choose a folder inside the configured Notes directory.','SECURITY')
+}
+
 /** The host attaches credentials; source mutation capability is explicit. */
 export function createSsoFetch(native, account, capabilities) {
   const supportsReport = transportCapabilities(capabilities).davReadMode === 'report'
   const supportsEdits = transportCapabilities(capabilities).nativeEdits === 'notes-dates-scheduling'
+  let notesRoot
   return async (target, options = {}) => {
     const priority = options.priority ?? 'high'
     if (!['high', 'low'].includes(priority)) throw fail('Invalid request priority.', 'VALIDATION')
@@ -88,7 +108,11 @@ export function createSsoFetch(native, account, capabilities) {
     }
     else if (!READ_METHODS.has(method)) {
       const path = new URL(url).pathname
-      if (method === 'MKCOL' || path.includes('/remote.php/dav/files/')) checkMetadataWrite(account, url, method, headers, options.body)
+      if (method === 'MKCOL' && headers['if-none-match']!==undefined) {
+        const root=notesRoot
+        notesRoot=undefined
+        checkNoteFolder(account,url,headers,options.body,supportsEdits && root)
+      } else if (method === 'MKCOL' || path.includes('/remote.php/dav/files/')) checkMetadataWrite(account, url, method, headers, options.body)
       else {
         if (!supportsEdits) throw fail('Native editing is not available through this connection.', 'SECURITY')
         checkNativeWrite(account, url, method, headers, options.body)
@@ -118,6 +142,9 @@ export function createSsoFetch(native, account, capabilities) {
       const binary = atob(result.bodyBase64)
       if (binary.length > maxBytes) throw fail('Response exceeds the mobile size limit.', 'LIMIT')
       const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+      if (supportsEdits && method==='GET' && url===account.serverUrl.replace(/\/$/,'')+'/index.php/apps/notes/api/v1/settings') {
+        notesRoot=checkedNotesRoot(result.status,bytes)
+      }
       return new Response([204, 205, 304].includes(result.status) || method === 'HEAD' ? null : bytes, {status: result.status, headers: result.headers})
     } finally { options.signal?.removeEventListener('abort', abort) }
   }

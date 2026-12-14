@@ -1,5 +1,11 @@
 const {contextBridge,ipcRenderer}=require('electron')
-const call=(action,value)=>ipcRenderer.invoke('nextspace:capture:'+action,value)
+
+async function invoke(channel,...args) {
+  const result=await ipcRenderer.invoke(channel,...args).catch(()=>{throw Error('The window lost its connection. Reopen it and check the item before retrying.')})
+  if(typeof result?.nextglanceActionFailure==='string')throw Error(result.nextglanceActionFailure)
+  return result
+}
+const call=(action,value)=>invoke('nextspace:capture:'+action,value)
 
 contextBridge.exposeInMainWorld('captureWindow',Object.freeze({
   read:()=>call('read'),

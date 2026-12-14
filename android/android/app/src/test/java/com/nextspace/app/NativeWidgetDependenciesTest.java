@@ -9,6 +9,15 @@ import static org.junit.Assert.*;
 public class NativeWidgetDependenciesTest {
     private static JsonObject json(String source) { return JsonParser.parseString(source).getAsJsonObject(); }
 
+    @Test public void mixedHiddenCountsShowBothDirectionsAndKeepSpokenLabels() {
+        JsonObject snapshot = json("""
+            {"dependencies":{"counts":[{"recordId":"delivery","prerequisites":2,"dependents":3}]}}
+            """);
+        var plan = NativeWidgetDependencies.plan(snapshot, List.of("delivery"), (from,to) -> false);
+        assertEquals("→| 2 · |→ 3", plan.fallback(0));
+        assertEquals("2 prerequisites · 3 items waiting for this item", plan.description(0));
+    }
+
     @Test public void projectedEdgesKeepDirectionAcrossHeadingsAndBackwardLinks() {
         JsonObject snapshot = json("""
             {"dependencies":{"edges":[{"prerequisiteId":"proof","dependentId":"release"},{"prerequisiteId":"release","dependentId":"share"}],
@@ -30,8 +39,8 @@ public class NativeWidgetDependenciesTest {
             """);
         var plan = NativeWidgetDependencies.plan(snapshot, List.of("a", "b", "c", "d", "ship"), (from,to) -> true);
         assertEquals(List.of(0, 1, 2), plan.routes().stream().map(NativeWidgetDependencies.Route::lane).toList());
-        assertEquals("1 waiting", plan.fallback(0));
-        assertEquals("1 prerequisite", plan.fallback(4));
+        assertEquals("|→ 1", plan.fallback(0));
+        assertEquals("→| 1", plan.fallback(4));
         assertEquals("4 prerequisites", plan.description(4));
         snapshot.addProperty("page","timeline");
         var timeline=NativeWidgetDependencies.plan(snapshot,List.of("a","b","c","d","ship"),(from,to)->true);
@@ -48,13 +57,13 @@ public class NativeWidgetDependenciesTest {
         List<String> pair = List.of("proof", "release");
         var compact = NativeWidgetDependencies.plan(snapshot, pair, (from,to) -> false);
         assertTrue(compact.routes().isEmpty());
-        assertEquals("2 waiting", compact.fallback(0));
-        assertEquals("1 prerequisite", compact.fallback(1));
+        assertEquals("|→ 2", compact.fallback(0));
+        assertEquals("→| 1", compact.fallback(1));
         var limited = NativeWidgetDependencies.plan(snapshot, List.of("release"), (from,to) -> true);
         assertTrue(limited.routes().isEmpty());
-        assertEquals("1 prerequisite", limited.fallback(0));
+        assertEquals("→| 1", limited.fallback(0));
         var visible = NativeWidgetDependencies.plan(snapshot, pair, (from,to) -> true);
-        assertEquals("1 waiting", visible.fallback(0));
+        assertEquals("|→ 1", visible.fallback(0));
         assertEquals("", visible.fallback(1));
         var previous = NativeWidgetDependencies.plan(new JsonObject(), pair, (from,to) -> true);
         assertTrue(previous.routes().isEmpty());
@@ -94,6 +103,6 @@ public class NativeWidgetDependenciesTest {
         var heightLimited = NativeWidgetChartLayout.overviewPlan(snapshot, 360, 29, 1);
         var limited = NativeWidgetChartLayout.overviewDependencies(snapshot, heightLimited, 360, 1);
         assertTrue(limited.routes().isEmpty());
-        assertEquals("1 waiting", limited.fallback(0));
+        assertEquals("|→ 1", limited.fallback(0));
     }
 }

@@ -1,7 +1,8 @@
 const { readFile, stat } = require('node:fs/promises')
 const path = require('node:path')
 
-const QUEUED_OPERATIONS = Object.freeze(['createTask', 'updateDescription','createNote'])
+const {loadDavRules,davOperations,validDavEntry,deleting,applyDavEdit,advanceDavEdit}=require('./dav-edits.cjs')
+const QUEUED_OPERATIONS = Object.freeze(['createTask','createNote',...davOperations])
 const VERSION = 1
 const MAX_ENTRIES = 100
 const MAX_FILE_BYTES = 8 * 1024 * 1024
@@ -18,11 +19,13 @@ function hasExactly(value, keys) {
 }
 
 function validEntry(item) {
-  if (!hasExactly(item, ['id','operation','source','collectionId','destination','title','recordId','nativeId','baseDescription','description','task','note','postStarted','status','attempts','nextAttemptAt','code','remoteDescription']) ||
+  if (!hasExactly(item, ['id','operation','source','collectionId','destination','title','recordId','nativeId','baseDescription','description','task','note','dav','postStarted','status','attempts','nextAttemptAt','code','remoteDescription']) ||
       !UUID.test(item.id || '') || !QUEUED_OPERATIONS.includes(item.operation) || !STATUS.includes(item.status) ||
       !bounded(item.collectionId, 2048) || !bounded(item.title, 500) || !Number.isSafeInteger(item.attempts) || item.attempts < 0 ||
       !Number.isSafeInteger(item.nextAttemptAt) || item.nextAttemptAt < 0 || item.code !== undefined && !escapedCode.test(item.code) ||
       item.remoteDescription !== undefined && !bounded(item.remoteDescription, 16000, true)) return false
+  if(item.dav!==undefined)return validDavEntry(item) &&
+    ['note','task','postStarted','description','baseDescription','nativeId','remoteDescription'].every(key=>item[key]===undefined)
   if (item.operation === 'createNote') {
     const note=item.note
     return item.source==='notes' && hasExactly(note,['content','category','tagIds','newTags']) && bounded(note.content,500000,true) &&
@@ -40,19 +43,47 @@ function validEntry(item) {
       hasExactly(task, ['description','start','due','completed','tags']) && bounded(task.description, 500000, true) && validDate(task.start) && validDate(task.due) &&
       (task.completed === undefined || typeof task.completed === 'boolean') && (task.tags === undefined || Array.isArray(task.tags) && task.tags.length <= 100 && task.tags.every(tag => bounded(tag, 200)))
   }
-  return item.source === 'deck' && nativeId(item.destination) && nativeId(item.nativeId) && bounded(item.recordId, 2048) &&
+  return item.operation==='updateDescription' && item.source === 'deck' && nativeId(item.destination) && nativeId(item.nativeId) && bounded(item.recordId, 2048) &&
     item.task === undefined && bounded(item.baseDescription, 500000, true) && bounded(item.description, 500000, true)
 }
 
 function checkedJournal(value, scope) {
   if (!hasExactly(value, ['schemaVersion','scope','entries']) || value.schemaVersion !== VERSION || value.scope !== scope ||
       !Array.isArray(value.entries) || value.entries.length > MAX_ENTRIES || value.entries.some(item => !validEntry(item)) ||
-      new Set(value.entries.map(item => item.id)).size !== value.entries.length || new Set(value.entries.filter(item=>item.operation==='updateDescription').map(item=>`${item.destination}:${item.nativeId}`)).size !== value.entries.filter(item=>item.operation==='updateDescription').length) {
+      new Set(value.entries.map(item => item.id)).size !== value.entries.length) {
     throw new Error('Saved native edits need review. The existing queue was preserved.')
+  }
+  const removed=new Set()
+  for(const entry of value.entries){
+    if(removed.has(lane(entry)))throw Error('A saved change follows a pending deletion.')
+    if(deleting(entry.operation))removed.add(lane(entry))
   }
   return value.entries
 }
 
+// A waiting or conflicted predecessor blocks only this native resource.
+function lane(entry){
+  if(entry.dav)return 'dav:'+entry.dav.reviewed.remote.href
+  if(entry.source==='deck')return 'deck:'+entry.destination+':'+entry.nativeId
+  return 'create:'+entry.id
+}
+function heads(entries) {
+  const seen=new Set()
+  return entries.filter(entry=>{
+    const key=lane(entry)
+    if(seen.has(key))return false
+    seen.add(key)
+    return entry.status!=='review'
+  })
+}
+function confirmedEntries(entries,attempt,result) {
+  const rest=entries.filter(entry=>entry.id!==attempt.id)
+  if(attempt.dav){
+    const next=rest.findIndex(entry=>lane(entry)===lane(attempt))
+    if(next>=0)rest[next]=advanceDavEdit(rest[next],result.verifiedRecord)
+  }
+  return rest
+}
 const defaultClock = { now: Date.now, setTimeout, clearTimeout }
 const storageError = 'Local changes could not be saved. Check available disk space and folder permissions.'
 const queueWarning = 'The pending Nextcloud edits could not be read. Existing files were preserved.'
@@ -64,7 +95,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
   let active, running = false, timer, disk = Promise.resolve()
   function serialize(work) {
     const next = disk.then(work)
-    disk = next.catch(() => {})
+    disk = next.then(() => {},() => {})
     return next
   }
   function current(session) { return session && active === session }
@@ -72,7 +103,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
     clock.clearTimeout(timer)
     timer = undefined
     if (running || !active?.ready || !active.enabled) return
-    const due = Math.min(...active.entries.filter(entry => entry.status !== 'review').map(entry => entry.nextAttemptAt))
+    const due = Math.min(...heads(active.entries).map(entry => entry.nextAttemptAt))
     if (!Number.isFinite(due)) return
     timer = clock.setTimeout(() => { timer = undefined; void drain() }, Math.max(0, due - clock.now()))
     timer?.unref?.()
@@ -92,6 +123,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
     schedule()
     if (!session) return
     await serialize(async () => {
+      await loadDavRules()
       if (!current(session)) return
       try {
         const saved = await read(session.file)
@@ -108,7 +140,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
     try {
       const attempt = await serialize(async () => {
         if (!current(session)) return
-        const target = session.entries.find(entry => entry.status !== 'review' && entry.nextAttemptAt <= clock.now())
+        const target = heads(session.entries).find(entry => entry.nextAttemptAt <= clock.now())
         if (!target) return
         const sending = {...target,status:'sending', attempts:Math.min(Number.MAX_SAFE_INTEGER, target.attempts + 1)}
         await persist(session, session.entries.map(entry => entry.id === target.id ? sending : entry))
@@ -122,7 +154,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
       const checkpoint=patch=>serialize(async()=>{
         if (!current(session)) throw Error('The active account changed.')
         const index=session.entries.findIndex(entry=>entry.id===attempt.id && entry.status==='sending')
-        if (index<0 || attempt.operation!=='createNote') throw Error('The pending note changed.')
+        if (index<0 || attempt.operation!=='createNote' && !attempt.dav) throw Error('The pending change is unavailable.')
         const entries=[...session.entries]
         entries[index]={...entries[index],...patch}
         await persist(session,entries)
@@ -134,7 +166,7 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
       }
       await serialize(async () => {
         if (!current(session)) return
-        const entries = result.status === 'confirmed' ? session.entries.filter(entry => entry.id !== attempt.id) : session.entries.map(entry => {
+        const entries = result.status === 'confirmed' ? confirmedEntries(session.entries,attempt,result) : session.entries.map(entry => {
           if (entry.id !== attempt.id) return entry
           const {status,code,remoteDescription} = result
           return {...entry,status,code,remoteDescription, nextAttemptAt: status === 'waiting' ? clock.now() + retryDelay(attempt.attempts) : 0}
@@ -157,7 +189,11 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
     const session = active
     return serialize(async () => {
       if (!current(session) || session.store !== store || !session.ready || !session.enabled) throw new Error('Local saving is unavailable for this account. Your draft was kept.')
-      if (session.entries.some(entry => entry.id === input.id || input.operation === 'updateDescription' && entry.source === 'deck' && entry.destination === input.destination && entry.nativeId === input.nativeId)) throw new Error('Review the pending edit for this item before saving another change.')
+      if(typeof input==='function')input=input(session.entries)
+      const previous=session.entries.filter(entry=>lane(entry)===lane(input))
+      if(session.entries.some(entry=>entry.id===input.id) || previous.some(entry=>entry.status==='review'||deleting(entry.operation)) ||
+         input.source==='deck' && previous.length && input.baseDescription!==previous.at(-1).description)
+        throw new Error('Review the pending edit for this item before saving another change.')
       await persist(session, [...session.entries, {...input,status:'pending',attempts:0,nextAttemptAt:0}])
       if (!current(session)) throw new Error('The active account changed. The edit was kept with its original account.')
       // The local IPC response comes from saved state. Sending starts in its own task.
@@ -172,6 +208,10 @@ function createNativeEditQueue({writeJson, send, changed = () => {}, clock = def
       if (typeof id !== 'string' || !UUID.test(id)) throw new Error('Choose an available saved edit.')
       const target = session.entries.find(entry => entry.id === id)
       if (!target || target.status === 'sending') throw new Error('The edit is unavailable or already syncing.')
+      const related=session.entries.filter(entry=>lane(entry)===lane(target))
+      if(discard && related.at(-1)!==target)throw Error('Discard later changes to this item first.')
+      if(!discard && (related[0]!==target||target.dav?.unverified&&deleting(target.operation)))
+        throw Error('Review the earlier change or discard this deletion and review the current item.')
       const entries = discard ? session.entries.filter(entry=>entry!==target) : session.entries.map(entry => entry===target ? {...entry, status:'pending', code:undefined, nextAttemptAt:0, remoteDescription:undefined} : entry)
       await persist(session, entries)
       schedule()
@@ -199,19 +239,38 @@ const messages = {
   VALIDATION:'This saved change needs review before it can be sent.',
 }
 
-function publicNativeEditStatus(entries, resolveRecordId) {
-  return entries.map(entry=>({id:entry.id,operation:entry.operation,recordId:entry.recordId?resolveRecordId(entry.recordId):`pending:${entry.id}`,title:entry.title,status:entry.status,
-    ...(messages[entry.code]?{message:messages[entry.code]}:{}),
-    ...(entry.remoteDescription!==undefined?{conflicts:[{field:'body',local:entry.description.slice(0,16000),remote:entry.remoteDescription}]}:{})}))
+function publicNativeEditStatus(entries, resolveRecordId, readable=()=>true) {
+  return entries.map(entry=>{
+    const show=entry.code!=='PERMISSION'&&readable(entry)
+    return {id:entry.id,operation:entry.operation,recordId:entry.recordId?resolveRecordId(entry.recordId):`pending:${entry.id}`,
+      title:show?entry.title:'Unavailable item',status:entry.status,
+      ...(messages[entry.code]?{message:messages[entry.code]}:{}),
+      ...(show&&entry.remoteDescription!==undefined?{conflicts:[{field:'body',local:entry.description.slice(0,16000),remote:entry.remoteDescription}]}:{})}
+  })
 }
 
-function projectNativeEdits(entries, records, collections, {canEdit, collectionAllowed, recordAllowed, resolveRecordId,noteAllowed=()=>false}) {
-  const pending = new Map(entries.filter(entry=>entry.operation==='updateDescription').map(entry=>[resolveRecordId(entry.recordId),entry]))
-  const visibleRecords = records.map(record => {
-    const edit = pending.get(record.id)
-    if (edit && recordAllowed(record) && edit.status !== 'review') return {...record,body:edit.description,...(canEdit ? {localEdit:true} : {})}
-    return canEdit && recordAllowed(record) ? {...record,localEdit:true} : record
-  })
+function projectNativeEdits(entries, records, collections, {canEdit, collectionAllowed, recordAllowed, resolveRecordId,noteAllowed=()=>false,
+    readable, matches=()=>true,baseRecord=record=>({...record,localEdit:true})}) {
+  const pending = new Map()
+  for(const entry of entries)if(entry.dav||entry.source==='deck'){
+    const id=resolveRecordId(entry.recordId)
+    if(!pending.has(id))pending.set(id,[])
+    pending.get(id).push(entry)
+  }
+  const visibleRecords=[]
+  for(let index=0;index<records.length;index++){
+    const original=records[index]
+    const edits=pending.get(original.id)
+    let record=original
+    if(recordAllowed(record,index)){
+      if(canEdit)record=baseRecord(record,index)
+      if(edits && !edits.some(entry=>entry.status==='review' || entry.source!==record.source || entry.collectionId!==record.collectionId || !matches(entry,index))){
+        if(deleting(edits.at(-1).operation))continue
+        for(const edit of edits)record=edit.dav?applyDavEdit(record,edit):{...record,body:edit.description}
+      }
+    }
+    visibleRecords.push(record)
+  }
   const destinations = new Map(collections.map(collection=>[collection.id,collection]))
   for (const entry of entries) {
     if (entry.operation==='createNote' && !entry.recordId && noteAllowed(entry.collectionId)) {
@@ -229,7 +288,7 @@ function projectNativeEdits(entries, records, collections, {canEdit, collectionA
       readonly:true,completed:Boolean(completed),status:completed?'COMPLETED':'NEEDS-ACTION',start,due,tags})
   }
   return {records:visibleRecords, collections:[...destinations.values()].map(collection=>canEdit&&['tasks','notes'].includes(collection.source)&&collectionAllowed(collection.id)?{...collection,localEdit:true}:collection),
-    queuedNativeOperations:canEdit ? [...QUEUED_OPERATIONS] : [],pendingNativeEdits:publicNativeEditStatus(entries,resolveRecordId)}
+    queuedNativeOperations:canEdit ? [...QUEUED_OPERATIONS] : [],pendingNativeEdits:publicNativeEditStatus(entries,resolveRecordId,readable)}
 }
 
 module.exports = {createNativeEditQueue, projectNativeEdits, publicNativeEditStatus, QUEUED_OPERATIONS}

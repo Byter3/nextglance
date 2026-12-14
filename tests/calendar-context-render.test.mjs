@@ -13,11 +13,14 @@ test('actual Calendar/Month and Overview render pinned labels and the collapsed 
     const {default:Calendar}=await server.ssrLoadModule('/src/PlannerCalendar.vue'),{default:Month}=await server.ssrLoadModule('/src/CalendarMonth.vue'),{default:Overview}=await server.ssrLoadModule('/src/OverviewSplit.vue')
     const props={records:[{id:'booking',kind:'event',source:'calendar',collectionId:'calendar',title:'Production window',start:'2026-11-09',end:'2026-11-15',allDay:true},{id:'work',kind:'task',source:'tasks',collectionId:'tasks',title:'Prepare draft',due:'2026-11-12'}],plans:[],relations:[],spaces:[],categories:[],projects:[],collections:[],anchor:new Date(2026,10,12),days:[new Date(2026,10,12),new Date(2026,10,13)],daysCount:2,scopeId:'all',colorFor:()=>'#123456',sourceColorFor:()=>'#abcdef',canCreate:false}
     const render=(component,extra={})=>renderToString(createSSRApp({render:()=>h(component,{...props,...extra})}))
+    props.records[1].priority=1
     const calendar=await render(Calendar,{embedded:true,contextCollapsed:true,axis:{labelWidth:40,dayWidth:100,scrollLeft:0}})
+    assert.match(calendar,/<span class="priority-marker"[^>]*aria-label="High Priority"/)
     assert.match(calendar,/--calendar-label-width:40px/);assert.doesNotMatch(calendar,/class="calendar-context"|class="overview-agenda/)
     assert.match(calendar,/all-day-pinned-label/);assert.match(calendar,/calendar-source-edge/)
     assert.equal((calendar.match(/class="all-day-title"[^>]*>Production window/g)||[]).length,1)
     const month=await render(Month)
+    assert.match(month,/<span class="priority-marker"[^>]*aria-label="High Priority"/)
     assert.match(month,/month-pinned-label/);assert.match(month,/month-source-edge/)
     const overview=await render(Overview,{listCollapsed:true})
     assert.match(overview,/--list-width:40px/);assert.match(overview,/--calendar-label-width:40px/)

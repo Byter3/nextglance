@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import {tagAccent} from '@nextspace/core/record-presentation.mjs'
 import {computed, onBeforeUnmount, onMounted, ref, shallowRef, watch} from 'vue'
 import {AppWindow, Check, ExternalLink, Pencil, Plus, Trash2} from 'lucide-vue-next'
 import {floatingWindowPages,floatingWindowConfig,normalizeFloatingWindowDraft} from '@nextspace/core/floating-windows.mjs'
@@ -32,7 +33,7 @@ watch([page,tab],async([view,section],_,cleanup)=>{
   if(view!=='notes'||section!=='Filters'||!props.api.listNoteTags)return
   try{
     const tags=await props.api.listNoteTags()
-    if(active)noteTags.value=tags.map(({title,color})=>({title,color}))
+    if(active)noteTags.value=tags.map(({title,color})=>({title,color:tagAccent(title,color)}))
   }catch{/* Saved selection stays available offline. */}
 },{immediate:true})
 const choices=computed(()=>{
@@ -169,6 +170,7 @@ function savedAction(id:string,remove=false){
         <div v-if="choices.savedGroups.length" class="inline-choices">Saved group filter · {{choices.savedGroups.join(', ')}} <button class="text-button" type="button" @click="setOption('projectIds',[])">Clear group filter</button></div>
       </section>
       <section v-else-if="tab==='Layout'" class="window-options" aria-label="Display settings">
+        <label v-if="page!=='notes'" class="option"><input type="checkbox" :checked="config.showPriorityQuadrant" @change="setOption('showPriorityQuadrant',checked($event))"/>Show priority quadrant</label>
         <label v-if="page==='calendar'||page==='overview'">Calendar layout<select :value="page==='overview'&&config.calendarLayout!=='day'?'week':config.calendarLayout" @change="setOption('calendarLayout',selectValue($event) as typeof config.calendarLayout)"><option v-if="page==='calendar'" value="agenda">Agenda</option><option value="day">Today</option><option value="week">Week</option><option v-if="page==='calendar'" value="month">Month</option></select></label>
         <div v-if="page!=='notes'" class="form-two"><label>Group by<select :value="config.groupBy" @change="setOption('groupBy',selectValue($event) as typeof config.groupBy)"><option value="planner">App hierarchy</option><option value="date">Date</option><option value="source">Source</option><option value="status">Status</option><option value="none">None</option><option v-if="config.groupBy==='project'" value="project">Saved grouping</option></select></label>
           <label>Sort<select :value="config.sort" @change="setOption('sort',selectValue($event) as typeof config.sort)"><option value="date">Date</option><option value="title">Title</option></select></label></div>

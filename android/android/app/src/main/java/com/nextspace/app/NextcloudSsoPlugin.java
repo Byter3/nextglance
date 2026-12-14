@@ -767,14 +767,33 @@ public class NextcloudSsoPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void beginSourceReads(PluginCall call) {
+        localWork(call,controls,"Remembering pending source checks",timed->{
+            var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));
+            var sources=stringSet(call,"sources");
+            timed.check();
+            String ticket=NativeSyncRuntime.beginSourceReads(session,sources);
+            if(!NativeSyncRuntime.isForeground())NativeSyncRuntime.resumeReadsWhenClosed(getContext());
+            JSObject result=new JSObject();
+            if(ticket!=null)result.put("readTicket",ticket);
+            return result;
+        });
+    }
+
+    @PluginMethod
     public void confirmSourceReads(PluginCall call) {
         localWork(call,controls,"Source access verification",timed->{
             var session=NativeSyncRuntime.session(getContext(),call.getString("accountName"));
             var sources=stringSet(call,"sources");
             timed.check();
+            if(Boolean.TRUE.equals(call.getBoolean("ticketOnly",false))){
+                NativeSyncRuntime.completeSourceReads(session,call.getString("readTicket"),NativeReadPlan.verified(sources));
+                return new JSObject();
+            }
             boolean eligible=call.getData().has("davReceipt") && sources.containsAll(java.util.Set.of("tasks","calendar"))
                     && NativeSyncRuntime.isDirect(getContext()) && NativeSyncRuntime.readDenials(getContext(),session.account()).isEmpty();
             NativeSyncRuntime.verifiedReads(session,sources);
+            NativeSyncRuntime.completeSourceReads(session,call.getString("readTicket"),NativeReadPlan.verified(sources));
             JSObject result=new JSObject();
             if(eligible) {
                 var store=NativeDavForegroundReceipt.store(session);
@@ -943,6 +962,7 @@ public class NextcloudSsoPlugin extends Plugin {
         for (TimedCall read : reads) read.cancel();
         NativeSyncRuntime.foreground(false);
         NativeDeadline.cleanup(()->NativePlannerUploads.rearm(getContext(),true));
+        NativeDeadline.cleanup(()->NativeSyncRuntime.resumeReadsWhenClosed(getContext()));
     }
 
     @Override
@@ -950,6 +970,7 @@ public class NextcloudSsoPlugin extends Plugin {
         login().invalidate();
         synchronized (this) { active = false; generation++; accountGeneration++; authorizationGeneration++; attachment=null; closeApi(); }
         NativeSyncRuntime.foreground(false);
+        NativeDeadline.cleanup(()->NativeSyncRuntime.resumeReadsWhenClosed(getContext()));
         for (TimedCall pending : pendingCalls) pending.cancel();
         requests.shutdownNow();
         directBulkReads.shutdownNow();

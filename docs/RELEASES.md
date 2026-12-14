@@ -1,6 +1,57 @@
 # NextGlance releases and package checksums
 
-Versioned builds are kept locally in `win/release/`, `android/release/` and `web/release/`. Each entry records the package checksums and evidence for that version. See the [0.6.64 source update](RELEASE-NOTES-0.6.64.md) for changes since 0.6.61, the [documentation index](README.md) for current instructions and [GitHub releases](https://github.com/Byter3/nextglance/releases) for published downloads.
+Versioned builds are kept locally in `win/release/`, `android/release/` and `web/release/`. Each entry records the package checksums and evidence for that version. See the [0.7.2 source update](RELEASE-NOTES-0.7.2.md) for changes since 0.6.64, the [documentation index](README.md) for current instructions and [GitHub releases](https://github.com/Byter3/nextglance/releases) for published downloads.
+
+## 0.7.2 — Ordered edits and background refresh
+
+14 December 2026. Windows and Android now preserve the order of ordinary task and event changes while uploads continue. **Pending deletion** marks a locally accepted removal. Delivery verifies the exact reviewed version and stops for review if the server changed independently. [Release notes](RELEASE-NOTES-0.7.2.md) · [Device measurements](RESPONSIVENESS-AND-UX.md#tablet-and-windows-follow-up)
+
+| Local package | Version | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows portable and Latest | 0.7.2.70 | 101,444,377 | `134dff1490ef570fa54fa06b20ae8b7a2f646a37008be26d6384670f3c399e62` |
+| Android debug APK | 0.7.2 (70) | 13,685,420 | `6167a71c26ee212dc0925b1dc83fc872fe3685cacb6aa5ea8d1988288633bbc1` |
+
+The Windows portable is unsigned. Its extracted application and renderer files matched the inspected package. The APK signature matched 0.7.1. The frontend and workers matched the build outputs, and 319 JVM tests passed. Both earlier 0.7.1 packages retained their recorded checksums. The Nextcloud package stays at 0.7.1. GitHub receives the reviewed source and documentation. These packages remain local.
+
+## 0.7.1 — Linking tasks and Deck cards
+
+Open a task or card and choose **Dependencies → Link existing**. Search tasks and Deck cards together, or choose **Tasks** or **Deck cards** to narrow the results. **Create new** opens the full form with the current item selected. Switch between a task and card without losing the chosen direction. Use the separate **Subtasks** section to group work under a card.
+
+The app queues changes to the same waiting card and checks the exact dependency when Deck returns a partial or outdated response. If the change is already present, retrying skips the duplicate write. When the change still cannot be confirmed, the app keeps the draft for review. A failed addition no longer puts a retry warning on another prerequisite.
+
+The Android signing certificate matches 0.7.0. All three earlier 0.7.0 packages retain their original checksums. [Verification ledger](../specs/FEATURE_PARITY.md#inspector-dependency-actions-and-deck-confirmation)
+
+| Local package | Version | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows portable and Latest | 0.7.1.69 | 101,423,495 | `e2350c6692d989040a263e14855444f2f55009ce72507cede02579518965e3f4` |
+| Android debug APK | 0.7.1 (69) | 13,646,560 | `966910fab96aebba4a1938f09eea76df44270e4726ef919c8333fe1b088cf7ba` |
+| Installable Nextcloud app | 0.7.1 | 2,433,635 | `d55fdf451b8f6aff9fa31a22ce26cd6e40e74784e13c5eeb655f9fb9865e2895` |
+
+## 0.7.0 — Priorities and Board navigation
+
+**Overview → Priorities** shows open tasks and Deck cards in four quadrants. Each dependency now shows its clickable title beside the direction icon. An arrow arriving at the bar identifies a prerequisite. An arrow leaving the bar identifies work that depends on the selected item. Hover for the full relationship. The smaller quadrant markers use a thin shared outline.
+
+Open **Details → Jump to Board** on a task or Deck card to reveal it in the current Space, including tasks grouped under a card. If a filter hides the item, the app explains why and keeps the current page. Details omits a path that repeats the source name. On phones the header page menu stays usable while the Board finishes scrolling.
+
+Android’s version code advances from 67 to 68. The signing key is unchanged. Earlier 0.6.65 packages retain their original checksums. [Verification ledger](../specs/FEATURE_PARITY.md#inspector-and-dependency-navigation)
+
+| Local package | Version | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows portable and Latest | 0.7.0.68 | 101,420,621 | `cd96735c7ab1c186ccff2dd6b922f4573333cb59295669a298d9f09a4c35d462` |
+| Android debug APK | 0.7.0 (68) | 13,644,620 | `e12daa658d0a1c522ea41d79d262531311d96a670bba39a581cb06f2b22b56d6` |
+| Installable Nextcloud app | 0.7.0 | 2,423,304 | `4311a02d43bdd0c64ce36e6f69bc77dbf3dc22a39d11aa120210ae7be5fded5b` |
+
+## 0.6.65 — Overview priorities and resizable Timeline columns
+
+Open **Overview → Priorities** to sort open tasks and Deck cards into four quadrants. The quadrants use the Board’s translucent background and keep the cards opaque. Each arrow opens a dependency and shows the direction and item name on hover. The inspector shows the full quadrant name and lets you change **High priority** in Details.
+
+The main menu sets the urgency window, initially 48 hours. Each Space remembers its Overview mode on this device. Board, Timeline, Calendar and List can show either red flags for important work or the quadrant grid. Timeline’s **Tasks & cards**, **Status** and **Due** columns can be resized. [Guide](GETTING-STARTED.md) · [Verification ledger](../specs/FEATURE_PARITY.md#overview-priorities)
+
+| Local package | Version | Bytes | SHA-256 |
+| --- | --- | ---: | --- |
+| Windows portable and Latest | 0.6.65.67 | 101,418,676 | `f6c99049c0c9d54578291d509bfbe1fa0e34049ada31def6ed7087bc5f50bf1c` |
+| Android debug APK | 0.6.65 (67) | 13,642,300 | `58e6307eb375fb92c027a264ba38f91b0c1e274b664b5908fdc4acba2c0b4548` |
+| Installable Nextcloud app | 0.6.65 | 2,417,565 | `70f90f47a59401069775943fe30d3c88bb3a6e7eaf70daff3ed581de8785588b` |
 
 ## 0.6.64 — Connection reporting and assigned avatars on all three clients
 

@@ -11,7 +11,7 @@ const missing=error=>error?.code==='ENOENT'
 export function createResourceCache({directory,serverUrl,writeJson}) {
   const root=path.resolve(directory),indexes=new Map(),dirty=new Set()
   let queue=Promise.resolve(),sizes,closed=false
-  const run=operation=>{const next=queue.then(()=>{if(closed)throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'});return operation()});queue=next.catch(()=>{});return next}
+  const run=operation=>{const next=queue.then(()=>{if(closed)throw Object.assign(new Error('The source session changed.'),{code:'CANCELLED'});return operation()});queue=next.then(()=>{},()=>{});return next}
   const folder=(kind,collection)=>{
     const href=kind==='deck'?collection+'/stacks':collection+(collection.endsWith('/')?'':'/')+'cache-validation'
     if(!validResourceLocator({kind,collection,href},serverUrl))throw invalid()

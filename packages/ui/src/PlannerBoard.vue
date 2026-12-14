@@ -1,11 +1,13 @@
 <script setup lang="ts">
+import PriorityMarker from './PriorityMarker.vue'
+import {usePriorityMarker} from './usePriorityMarker'
 import {useIsWeekend} from './useWeekendDays'
 import {usePortalTarget} from "./portal-target"
 const portalTarget=usePortalTarget()
 import { computed, nextTick, ref, watch } from 'vue'
 import { CalendarDays, Check, CheckCircle2, Circle, CircleX, X, ChevronDown, FolderKanban, Link2, UserRound, SlidersHorizontal, Info, RotateCcw, Layers, Plus } from 'lucide-vue-next'
 import { boardColumns, isClosed } from '@nextspace/core/planner.mjs'
-import {defaultStatusMapping,mappedColumnForRecord,statusMoveTargets,UNMAPPED_COLUMN,unifiedStatus,boardModeAfterMappingChange} from '@nextspace/core/status-mapping.mjs'
+import {defaultStatusMapping,mappedColumnForRecord,createStatusMoveTargetLookup,UNMAPPED_COLUMN,unifiedStatus,boardModeAfterMappingChange} from '@nextspace/core/status-mapping.mjs'
 import type {StatusMoveIntent,StatusMoveTarget} from '@nextspace/core/status-mapping.mjs'
 import type { Collection, Relation, StatusMapping, WorkspaceRecord } from '@nextspace/contracts'
 import { dayKey, isOverdue, shortDate, sourceLabels } from './planner-ui'
@@ -19,12 +21,13 @@ import {useBoardWindow} from './useBoardWindow'
 import type {ScopeArrangement} from '@nextspace/contracts'
 
 const isWeekend=useIsWeekend()
+const priorityFor=usePriorityMarker()
 const props=withDefaults(defineProps<{pendingCardTasks?:Map<string,PendingCardTaskPreview[]>;records:WorkspaceRecord[];collections:Collection[];relations:Relation[];workflow:Record<string,string>;scopeId:string;selectedId?:string|null;username?:string;canCreateCard?:boolean;createCardReason?:string;canMoveNative?:boolean;canCompleteNative?:boolean;canMoveTasks?:boolean;canMoveSavedRecord?:(record:WorkspaceRecord, mode:'native'|'unified')=>boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;locked?:boolean;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>{id:string;title:string;color?:string}[];statusMapping?:StatusMapping;hasCustomMapping?:boolean;toolbarTarget?:string;arrangement?:ScopeArrangement;groupTasks?:boolean}>(),{hasCustomMapping:undefined,canCompleteNative:undefined})
 const emit=defineEmits<{open:[record:WorkspaceRecord];createCard:[boardId?:string];workflow:[id:string,column:'inbox'|'planned'|'doing'|'done'];move:[id:string,stackId:string];checklistEdit:[edit:{id:string;body:string}];configureStatuses:[];statusMove:[intent:StatusMoveIntent];reorder:[intent:{key:string;ids:string[]}];resetOrder:[];'update:groupTasks':[value:boolean]}>()
 const configuredMapping=computed(()=>props.hasCustomMapping??Boolean(props.statusMapping))
 const boardId=ref(configuredMapping.value?'__unified__':'')
 const dragged=ref<string|null>(null),over=ref('')
-const moveNotice=ref(''),pendingMove=ref<{id:string;columnId:string;title:string;targets:StatusMoveTarget[]}|null>(null),chosenTarget=ref('')
+const moveNotice=ref(''),pendingMove=ref<{id:string;columnId:string;title:string;targets:readonly StatusMoveTarget[]}|null>(null),chosenTarget=ref('')
 let returnFocus:HTMLElement|null=null
 const boards=computed(()=>props.collections.filter(c=>c.source==='deck'))
 const board=computed(()=>boards.value.find(b=>b.id===boardId.value))
@@ -56,6 +59,28 @@ const children=(id:string)=>stacks.value.byCard[id]||emptyChildren
 const childCount=(id:string)=>children(id).incoming.length+children(id).outgoing.length+(children(id).subtasks?.length||0)
 const expandedStackIds=computed(()=>{const ids=new Set(expanded.value);for(const id of [hovered.value,focused.value,props.selectedId])if(id)ids.add(stacks.value.parentByTask[id]||id);return ids})
 const stackExpanded=(id:string)=>expandedStackIds.value.has(id)
+// Retaining focus renders off-screen stacks, including the parent of a nested task.
+async function revealRecord(id:string){
+  const stackId=stacks.value.parentByTask[id]||id
+  const column=columns.value.find(column=>column.records.some(record=>record.id===stackId))
+  if(!column)return false
+  focused.value=id
+  await nextTick()
+  await windowed.reveal(column.id,stackId,false)
+  // A newly mounted Board initially uses estimated heights. Wait for the
+  // measured rows and their anchor adjustment before positioning the focus.
+  await new Promise<void>(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))
+  await nextTick()
+  if(!boardRoot.value||focused.value!==id)return false
+  const key=CSS.escape(id)
+  const target=boardRoot.value?.querySelector<HTMLElement>(
+    `.board-task-layer[data-task-id="${key}"],.board-card[data-record-id="${key}"] .board-card-main`)
+  if(!target)return false
+  target.scrollIntoView({block:'center',inline:'nearest',behavior:'instant'})
+  target.focus({preventScroll:true})
+  return true
+}
+defineExpose({revealRecord})
 function toggleStack(id:string){const value=new Set(expanded.value);value.has(id)?value.delete(id):value.add(id);expanded.value=value}
 function leaveFocus(event:FocusEvent){if(!(event.relatedTarget instanceof Node)||!boardRoot.value?.contains(event.relatedTarget))focused.value=null}
 const dragPreview=ref<HTMLElement>()
@@ -126,10 +151,12 @@ watch(()=>boardId.value,()=>{reorder.cancel();expanded.value=new Set()})
 watch(()=>props.scopeId,()=>{boardId.value=configuredMapping.value?'__unified__':'';dragged.value=null;over.value='';closeStatusChoice()})
 watch(configuredMapping,(value,previous)=>{boardId.value=boardModeAfterMappingChange(boardId.value,previous,value)})
 watch(()=>boards.value.map(b=>b.id).join(','),()=>{if(boardId.value&&!planning.value&&!unified.value&&!boards.value.some(b=>b.id===boardId.value))boardId.value=configuredMapping.value?'__unified__':''})
-function moveTargets(record:WorkspaceRecord,columnId:string){
-  if(!props.canMoveSavedRecord?.(record,'unified'))return statusMoveTargets(record,columnId,mapping.value,props.collections)
-  const collections=props.collections.map(collection=>collection.id===record.collectionId&&collection.source===record.source?{...collection,readonly:false}:collection)
-  return statusMoveTargets({...record,readonly:false},columnId,mapping.value,collections)
+// Reuse the index for rendering and hit testing. Recheck against the current
+// stacks and assignments at the actual drop and on ambiguous-choice confirmation.
+const currentTargets=()=>createStatusMoveTargetLookup(mapping.value,props.collections)
+const targetLookup=computed(currentTargets)
+function moveTargets(record:WorkspaceRecord,columnId:string,lookup=targetLookup.value){
+  return lookup(record,columnId,props.canMoveSavedRecord?.(record,'unified'))
 }
 function canMove(record:WorkspaceRecord){
   if(planning.value)return !props.locked&&!isClosed(record)
@@ -147,7 +174,7 @@ function move(id:string,column:string){
   else if(planning.value)emit('workflow',id,column as 'inbox'|'planned'|'doing'|'done')
   else if(unified.value){
     if(mappedColumnForRecord(record,mapping.value)===column)return
-    const targets=moveTargets(record,column)
+    const targets=moveTargets(record,column,currentTargets())
     if(!targets.length){moveNotice.value=`No writable status from ${record.collectionTitle||'this source'} maps to ${columns.value.find(item=>item.id===column)?.title||'this column'}. Map a status from this source first.`;return}
     if(targets.length===1){emitStatusMove(record.id,targets[0]!);return}
     returnFocus=document.activeElement instanceof HTMLElement?document.activeElement:null
@@ -158,7 +185,7 @@ function move(id:string,column:string){
 function emitStatusMove(id:string,target:StatusMoveTarget){const {key,title,...intent}=target;emit('statusMove',{id,...intent})}
 function moveSelect(event:Event,id:string,currentColumn:string){const select=event.target as HTMLSelectElement,target=select.value;select.value=currentColumn;move(id,target)}
 function closeStatusChoice(){pendingMove.value=null;chosenTarget.value='';void nextTick(()=>returnFocus?.isConnected&&returnFocus.focus())}
-function chooseStatus(){const pending=pendingMove.value,record=actions.value.find(item=>item.id===pending?.id);if(!pending||!record||!canMove(record))return;const target=moveTargets(record,pending.columnId).find(item=>item.key===chosenTarget.value);if(!target)return;emitStatusMove(record.id,target);closeStatusChoice()}
+function chooseStatus(){const pending=pendingMove.value,record=actions.value.find(item=>item.id===pending?.id);if(!pending||!record||!canMove(record))return;const target=moveTargets(record,pending.columnId,currentTargets()).find(item=>item.key===chosenTarget.value);if(!target)return;emitStatusMove(record.id,target);closeStatusChoice()}
 function choiceKeyboard(event:KeyboardEvent){if(event.key==='Escape'){event.preventDefault();event.stopPropagation();closeStatusChoice()}if(event.key==='Tab'){const items=Array.from(document.querySelectorAll<HTMLElement>('.board-status-choice button:not(:disabled),.board-status-choice input:not(:disabled)'));const first=items[0],last=items.at(-1);if(event.shiftKey&&document.activeElement===first){event.preventDefault();last?.focus()}else if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first?.focus()}}}
 function nativeLabel(record:WorkspaceRecord){if(props.statusMapping)return unifiedStatus(record,props.statusMapping)?.title||'';if(record.completed)return 'Completed';if(record.kind==='task')return record.status==='CANCELLED'?'Cancelled':record.status==='IN-PROCESS'?'In progress':'To do';return props.collections.find(collection=>collection.id===record.collectionId)?.stacks?.find(stack=>stack.id===record.stackId)?.title||record.status||'Unknown stack'}
 function canEditChecklist(record:WorkspaceRecord){return Boolean(record.kind==='card'&&props.canEditRecord?.(record)&&(record.localEdit||!record.readonly&&!props.locked))}
@@ -189,6 +216,7 @@ function assigneeLabel(record:WorkspaceRecord){if(!record.assignmentKnown)return
                 <FolderKanban v-else class="board-item-icon" :size="16" aria-hidden="true"/>
                 <Check v-if="record.kind==='card'&&record.completed" :size="14" class="complete-label" aria-hidden="true"/>
                 <X v-else-if="record.kind==='card'&&isClosed(record)" :size="13" class="muted" aria-hidden="true"/>
+                <PriorityMarker :marker="priorityFor(record)"/>
                 <span class="board-card-title" :title="record.kind==='task'?record.title:undefined">{{record.title}}</span>
               </strong>
               <span class="board-card-source" :class="{'board-task-summary':record.kind==='task'}">

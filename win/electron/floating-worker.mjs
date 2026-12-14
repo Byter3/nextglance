@@ -11,28 +11,32 @@ export class FloatingWorker {
       if(!request)return
       this.requests.delete(id)
       if(!this.requests.size)this.worker.unref()
-      if(error)request.reject(Error('The saved view could not be prepared.'))
+      if(error){this.snapshotVersion=undefined;request.reject(Error('The saved view could not be prepared.'))}
       else request.resolve(result)
     })
     this.worker.on('error',()=>this.fail())
     this.worker.on('exit',()=>this.fail())
     this.worker.unref()
   }
-  run(snapshot,configs,options,intent,operation='project',snapshotVersion) {
+  run(snapshot,configs,options,intent,operation='project',snapshotVersion,delta) {
     if(this.closed)return Promise.reject(Error('The floating window was closed.'))
     const id=++this.sequence
     // Theme images, native bodies, edit queues and planner storage stay in the host.
-    const reuse=snapshotVersion!==undefined && snapshotVersion===this.snapshotVersion
-    const state=reuse ? undefined : {records:snapshot.records,recordIdAliases:snapshot.recordIdAliases,collections:snapshot.collections,statuses:snapshot.statuses,workspace:snapshot.workspace,
-      theme:{color:snapshot.theme?.color},queuedNativeOperations:snapshot.queuedNativeOperations,
+    const reuse=snapshotVersion!==undefined && snapshotVersion===this.snapshotVersion && this.accountKey===options.accountKey
+    const patch=!reuse && snapshotVersion!==undefined && delta?.baseVersion!==undefined && delta.baseVersion===this.snapshotVersion &&
+      delta.length===snapshot.records.length && options.accountKey===this.accountKey ? delta : undefined
+    const state=reuse ? undefined : {records:patch?undefined:snapshot.records,statuses:snapshot.statuses,
+      ...(patch?.reuseMetadata ? {updatedAt:snapshot.workspace.updatedAt} :
+        {recordIdAliases:snapshot.recordIdAliases,collections:snapshot.collections,workspace:snapshot.workspace}),
+      theme:{color:snapshot.theme?.color},priorityUrgencyHours:snapshot.priorityUrgencyHours,queuedNativeOperations:snapshot.queuedNativeOperations,
       pendingNativeEdits:snapshot.pendingNativeEdits?.filter(row=>row.checklistCardId).map(({checklistCardId,checklistKey,title,status})=>({checklistCardId,checklistKey,title,status})),
       connection:{username:snapshot.connection?.username,connected:snapshot.connection?.connected},storage:{lastSyncedAt:snapshot.storage?.lastSyncedAt}}
     return new Promise((resolve,reject)=>{
       this.requests.set(id,{resolve,reject})
       this.worker.ref()
       try{
-        this.worker.postMessage({id,snapshot:state,snapshotVersion,configs,options,intent,operation})
-        if (snapshotVersion!==undefined) this.snapshotVersion=snapshotVersion
+        this.worker.postMessage({id,snapshot:state,snapshotVersion,patch,configs,options,intent,operation})
+        if (snapshotVersion!==undefined) {this.snapshotVersion=snapshotVersion;this.accountKey=options.accountKey}
       }
       catch(error){this.requests.delete(id);if(!this.requests.size)this.worker.unref();reject(error)}
     })

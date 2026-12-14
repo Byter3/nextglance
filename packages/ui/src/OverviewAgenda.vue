@@ -2,6 +2,10 @@
 import { computed, ref } from 'vue'
 import { ArrowUpRight, CalendarDays } from 'lucide-vue-next'
 import type { PlanSession, Relation, WorkspaceRecord } from '@nextspace/contracts'
+import DependencyIcon from './DependencyIcon.vue'
+import {dependencySummaries,type DependencySummaryEdge} from '@nextspace/core/priorities.mjs'
+import PriorityMarker from './PriorityMarker.vue'
+import {usePriorityMarker} from './usePriorityMarker'
 import { clockTime, dateValue, dayKey, shortDate } from './planner-ui'
 import { agendaPreview, isClosed } from '@nextspace/core/planner.mjs'
 
@@ -11,6 +15,7 @@ const props=withDefaults(defineProps<{
   colorFor:(record:WorkspaceRecord)=>string
 }>(),{relations:()=>[],compact:false})
 const emit=defineEmits<{open:[record:WorkspaceRecord]}>()
+const markerFor=usePriorityMarker()
 const viewport=ref<HTMLElement>()
 const recordsById=computed(()=>new Map(props.records.map(record=>[record.id,record])))
 const activeId=computed(()=>props.hoveredId||props.selectedId)
@@ -70,7 +75,8 @@ const links=computed(()=>{
   }
   return [...linked.values()].sort((a,b)=>moment(a.record.start||a.record.due)-moment(b.record.start||b.record.due)||a.record.title.localeCompare(b.record.title))
 })
-type Entry={key:string;record:WorkspaceRecord;detail:string;kind:'booking'|'needs-time'|'linked-work'|'session'}
+const dependencies=computed(()=>dependencySummaries(props.records,props.relations))
+type Entry={dependency?:DependencySummaryEdge;key:string;record:WorkspaceRecord;detail:string;kind:'booking'|'needs-time'|'linked-work'|'session'}
 type AgendaSection={title:string;empty:string;entries:Entry[];count:number}
 const sections=computed<AgendaSection[]>(()=>{
   const limit=props.compact?3:4
@@ -81,7 +87,8 @@ const sections=computed<AgendaSection[]>(()=>{
   const result:AgendaSection[]=[],events=links.value.filter(link=>link.record.kind==='event'),tasks=links.value.filter(link=>work(link.record))
   const knownEventLink=props.relations.some(link=>link.type==='scheduled_during'&&(link.fromId===activeId.value||link.toId===activeId.value))
   if(work(context.value)||events.length)result.push({title:'Linked events',empty:knownEventLink?'Linked booking unavailable in this view.':'No linked calendar event.',entries:events.slice(0,limit).map(({record,type})=>({key:record.id,record,detail:`${type==='scheduled_during'?'Reserved · ':''}${when(record)}`,kind:'booking'})),count:events.length})
-  if(context.value.kind==='event'||tasks.length)result.push({title:'Linked work',empty:'No tasks or Deck cards linked.',entries:tasks.slice(0,3).map(({record})=>({key:record.id,record,detail:when(record),kind:'linked-work'})),count:tasks.length})
+  const related=tasks.length?dependencies.value.get(context.value.id)?.edges:undefined
+  if(context.value.kind==='event'||tasks.length)result.push({title:'Linked work',empty:'No tasks or Deck cards linked.',entries:tasks.slice(0,3).map(({record})=>({key:record.id,record,detail:when(record),kind:'linked-work',dependency:related?.find(edge=>edge.id===record.id)})),count:tasks.length})
   const sessions=props.plans.filter(plan=>plan.recordId===activeId.value&&validPlan(plan)).sort((a,b)=>moment(a.start)-moment(b.start))
   if(sessions.length)result.push({title:'Work sessions',empty:'',entries:sessions.slice(0,3).map(plan=>({key:plan.id,record:context.value!,detail:`${shortDate(plan.start)} · ${clockTime(plan.start)}–${dayKey(plan.end)===dayKey(plan.start)?'':`${shortDate(plan.end)} `}${clockTime(plan.end)}`,kind:'session'})),count:sessions.length})
   return result
@@ -96,14 +103,15 @@ function scrollAgenda(event:WheelEvent){
 <template>
   <aside ref="viewport" class="overview-agenda" :class="{compact}" aria-label="Calendar agenda" tabindex="0" @wheel="scrollAgenda">
     <header class="agenda-heading"><CalendarDays :size="14"/><h2>Calendar</h2><small v-if="context">{{hoveredId?'Preview':'Selected'}}</small></header>
-    <button v-if="context" class="agenda-context" :data-record-id="context.id" :style="{'--agenda-color':colorFor(context)}" :title="context.title" @click="emit('open',context)"><strong>{{context.title}}</strong><small>{{when(context)}}</small></button>
+    <button v-if="context" class="agenda-context" :data-record-id="context.id" :style="{'--agenda-color':colorFor(context)}" :title="context.title" @click="emit('open',context)"><strong>{{context.title}}<PriorityMarker :marker="markerFor(context)"/></strong><small>{{when(context)}}</small></button>
     <p v-else-if="activeId" class="agenda-empty">This item is unavailable in the current view.</p>
     <section v-for="section in sections" :key="section.title" class="agenda-section">
       <h3>{{section.title}}<small>{{section.count}}</small></h3>
-      <button v-for="entry in section.entries" :key="entry.key" class="overview-agenda-item" :class="`agenda-${entry.kind}`" :data-record-id="entry.record.id" :title="`${entry.record.title} · ${entry.detail}`" @click="emit('open',entry.record)">
+      <button v-for="entry in section.entries" :key="entry.key" class="overview-agenda-item" :class="`agenda-${entry.kind}`" :data-record-id="entry.record.id" :title="`${entry.dependency?.description||entry.record.title} · ${entry.detail}`" :aria-label="entry.dependency?.description" @click="emit('open',entry.record)">
         <i class="agenda-dot" :style="{background:colorFor(entry.record)}" aria-hidden="true"></i>
-        <div class="overview-agenda-item-content"><strong>{{entry.record.title}}</strong><small>{{entry.detail}}</small></div>
-        <ArrowUpRight :size="12" aria-hidden="true"/>
+        <div class="overview-agenda-item-content"><strong>{{entry.record.title}}<PriorityMarker :marker="markerFor(entry.record)"/></strong><small>{{entry.detail}}</small></div>
+        <DependencyIcon v-if="entry.dependency" :direction="entry.dependency.direction" :size="14"/>
+        <ArrowUpRight v-else :size="12" aria-hidden="true"/>
       </button>
       <p v-if="!section.entries.length" class="agenda-empty">{{section.empty}}</p>
       <p v-else-if="section.count>section.entries.length" class="agenda-more">{{section.count-section.entries.length}} more {{section.title==='Needs time'?'without time booked':'in this view'}}</p>

@@ -56,7 +56,7 @@ await page.addInitScript(data=>{
   },updateRecordDates:read,updateDescription:read,openExternal:async()=>{},readPage:async()=>({body:''}),syncWorkspace:read,exportWorkspace:async()=>({exported:true})}
 },initial)
 const details=()=>page.getByRole('complementary',{name:'Item details'})
-const dialog=()=>page.getByRole('dialog',{name:'Add dependency',exact:true})
+const dialog=()=>page.getByRole('dialog',{name:'Link dependency',exact:true})
 const backend=()=>page.evaluate(()=>window.workspaceApi.getState())
 const calls=()=>page.evaluate(()=>window.__dependencyCalls)
 async function waitBackend(predicate,message){
@@ -76,7 +76,7 @@ async function openRecord(title){
   await details().getByRole('tab',{name:'Dependencies',exact:true}).click()
 }
 async function pick(title,direction='incoming'){
-  await details().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await details().getByRole('button',{name:'Link existing',exact:true}).click()
   await dialog().getByRole('radio',{name:direction==='incoming'?'Waits for (incoming)':'Needed by (outgoing)',exact:false}).check()
   await dialog().getByLabel('Find related work',{exact:true}).fill(title)
   await dialog().getByRole('radio',{name:title,exact:true}).check()
@@ -85,7 +85,7 @@ async function waitNative(fromId,toId,present=true){return waitBackend(state=>Bo
 async function assertInspectorDirections(title,waitsFor,neededBy){
   await openRecord(title)
   const section=details().getByRole('region',{name:'Dependencies',exact:true})
-  const incoming=section.locator('[data-direction="incoming"]'),outgoing=section.locator('[data-direction="outgoing"]')
+  const incoming=section.locator('.dependency-group[data-direction="incoming"]'),outgoing=section.locator('.dependency-group[data-direction="outgoing"]')
   assert.deepEqual(await incoming.locator('.dependency-open strong').allTextContents(),waitsFor,`${title}: incoming column must contain only its prerequisites`)
   assert.deepEqual(await outgoing.locator('.dependency-open strong').allTextContents(),neededBy,`${title}: outgoing column must contain only work waiting for it`)
   const boxes=await Promise.all([incoming.boundingBox(),outgoing.boundingBox()])
@@ -124,7 +124,7 @@ try{
 
   await page.evaluate(()=>window.__holdDependency=true)
   await pick('Record sound')
-  await dialog().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await dialog().getByRole('button',{name:'Link dependency',exact:true}).click()
   await dialog().waitFor({state:'hidden'})
   assert.equal(await details().locator('.dependencies-section .inspector-linked-row').filter({hasText:'Record sound'}).count(),1,'Optimistic dependency appears while Deck is saving')
   assert.equal((await backend()).records.find(record=>record.id==='cut').nativeDependencies.includes('sound'),false)
@@ -134,7 +134,7 @@ try{
   const incoming=(await calls()).at(-1)
   assert.equal(incoming.fromId,'cut');assert.equal(incoming.toId,'sound');assert.equal(Boolean(incoming.remove),false)
   await pick('Deliver final cut','outgoing')
-  await dialog().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await dialog().getByRole('button',{name:'Link dependency',exact:true}).click()
   await dialog().waitFor({state:'hidden'});await waitNative('delivery','cut')
   const outgoing=(await calls()).at(-1)
   assert.equal(outgoing.fromId,'delivery');assert.equal(outgoing.toId,'cut')
@@ -143,7 +143,7 @@ try{
 
   const beforeMixed=(await calls()).length
   await pick('Approve estimate')
-  await dialog().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await dialog().getByRole('button',{name:'Link dependency',exact:true}).click()
   await dialog().waitFor({state:'hidden'})
   await waitBackend(state=>state.workspace.relations.some(edge=>edge.type==='depends_on'&&edge.fromId==='cut'&&edge.toId==='estimate'),'Mixed-source dependency was not saved in planner metadata')
   assert.equal((await calls()).length,beforeMixed)
@@ -158,7 +158,7 @@ try{
 
   await page.evaluate(()=>window.__rejectDependency=true)
   await pick('Collect assets')
-  await dialog().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await dialog().getByRole('button',{name:'Link dependency',exact:true}).click()
   await dialog().waitFor({state:'hidden'})
   const failed=page.getByRole('alert').filter({hasText:'Fixture Deck rejected dependency'})
   await failed.waitFor()
@@ -171,7 +171,7 @@ try{
   await failed.waitFor({state:'hidden'})
   checks.push('Rejected native saves roll back, retain a protected retry, and never fall back to a planner-only card link')
 
-  await details().getByRole('button',{name:'Add dependency',exact:true}).click()
+  await details().getByRole('button',{name:'Link existing',exact:true}).click()
   await dialog().getByLabel('Find related work',{exact:true}).fill('Locked client card')
   assert.equal(await dialog().getByRole('radio',{name:'Locked client card',exact:true}).isEnabled(),true,'A prerequisite only needs read access; the editable selected card owns the relation')
   await dialog().getByRole('radio',{name:'Needed by (outgoing)',exact:false}).check()

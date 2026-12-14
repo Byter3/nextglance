@@ -89,6 +89,16 @@ export function checkNativeWrite(account, target, method, headers, body) {
   }
 
   const deckCard = /^index\.php\/apps\/deck\/api\/v1\.0\/boards\/[1-9]\d*\/stacks\/[1-9]\d*\/cards\/[1-9]\d*\//
+  if(method==='PUT' && new RegExp(deckCard.source+'archive$').test(path)){
+    deckVersion(headers)
+    if(body!=null && body!=='')throw fail('Archiving requires an empty body.','VALIDATION')
+    return
+  }
+  if(method==='DELETE' && /^index\.php\/apps\/notes\/api\/v1\/notes\/[1-9]\d*$/.test(path)){
+    conditional(headers)
+    if(body!=null && body!=='')throw fail('Note deletion requires an empty body.','VALIDATION')
+    return
+  }
   if (['POST', 'DELETE'].includes(method) && new RegExp(deckCard.source + 'dependentCards/[1-9]\\d*$').test(path)) {
     deckVersion(headers)
     if (body != null && body !== '') throw fail('A Deck dependency change requires an empty body.', 'VALIDATION')

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import vm from 'node:vm'
-import {prepareHeadlessReadStore} from '../src/headless-read-store.mjs'
+import {prepareHeadlessReadStore,preservesSibling} from '../src/headless-read-store.mjs'
 import {headlessBundle} from '../scripts/headless-bundle.mjs'
 import {cacheKey,launchKey,metadataKey,sourceEditsKey,syncSettingsKey} from '../src/account-cache-keys.mjs'
 import {createPlannerWorkspace} from '@nextspace/core/planner.mjs'
@@ -15,6 +15,20 @@ const account={name:'fixture',username:'fixture',serverUrl:'https://cloud.exampl
 const envelope=value=>JSON.stringify({version:1,generation:1,value})
 const slot=value=>`cache/${value}.0.json`
 function input(){return {account,kind:'deck',now:Date.parse('2026-11-17T12:00:00Z'),seed:'11111111-1111-4111-8111-111111111111',files:{[slot(key)]:envelope({version:1,accountKey:key,records:[],collections:[],statuses:[],acknowledgedSequence:3})},snapshot:{replies:[{method:'GET',url:account.serverUrl+'/index.php/apps/deck/api/v1.0/boards?details=true',status:200,headers:{},body:JSON.stringify([{id:12,title:'Example board',permissions:{PERMISSION_EDIT:true}}])},{method:'GET',url:account.serverUrl+'/index.php/apps/deck/api/v1.0/boards/12/stacks',status:200,headers:{etag:'"stacks"'},body:JSON.stringify([{id:22,title:'To do',cards:[{id:32,stackId:22,title:'Example assignment',description:'Example description',type:'plain',order:0,done:false,archived:false,labels:[],assignedUsers:[],attachments:[]}]}])}],resources:[]}}}
+test('Deck and DAV slot rotations can carry only the verifier whose full family and local evidence survived',()=>{
+  const input={kind:'deck',checkSibling:true,sourceFallbackAvailable:true,readDenials:[]}
+  const prior={records:[{source:'tasks',id:'1'},{source:'calendar',id:'2'},{source:'deck',id:'3'}],collections:[{source:'tasks',id:'a'}],
+    statuses:[{source:'calendar',state:'connected'}],acknowledgedSequence:1,davCheckpoint:{collections:[{token:'first'}]},calendarHistoryDays:210}
+  const deck={...prior,records:prior.records.slice(0,2)}
+  assert.equal(preservesSibling(input,prior,deck),true)
+  for(const extra of [{kind:'notes'},{checkSibling:false},{sourceFallbackAvailable:false},{readDenials:[{source:'tasks'}]}])
+    assert.equal(preservesSibling({...input,...extra},prior,deck),false)
+  for(const extra of [{records:[prior.records[0]]},{statuses:[]},{collections:[]},{acknowledgedSequence:2},{calendarHistoryDays:90},{davCheckpoint:undefined}])
+    assert.equal(preservesSibling(input,prior,{...deck,...extra}),false)
+  assert.equal(preservesSibling({...input,kind:'dav'},prior,deck),false)
+  assert.equal(preservesSibling({...input,kind:'dav'},prior,{...prior,records:[prior.records[2]]}),true)
+})
+
 test('headless actual shared Deck projection creates readable archive and read-only launch without an Activity',async()=>{
   const result=await prepareHeadlessReadStore(input())
   assert.equal(result.complete,true);assert.equal(result.acknowledgedSequence,3)
@@ -94,6 +108,19 @@ test('unchanged complete headless source data keeps the current archive and laun
   assert.deepEqual(result.writes,[])
 })
 
+test('a verified Deck title edit preserves the unrelated DAV receipt only with a verified current input',async()=>{
+  const fixture=input(),first=await prepareHeadlessReadStore(fixture)
+  for(const write of first.writes)fixture.files[write.path]=write.text
+  fixture.snapshot.replies[1].body=fixture.snapshot.replies[1].body.replace('Example assignment','Updated assignment')
+  const current={...fixture,sourceFallbackAvailable:true,checkSibling:true}
+  const result=await prepareHeadlessReadStore(current)
+  assert.equal(result.complete,true)
+  assert.ok(result.writes.length>0)
+  assert.equal(result.preservedSibling,true)
+  const fallback=await prepareHeadlessReadStore({...current,sourceFallbackAvailable:false})
+  assert.equal(fallback.preservedSibling,undefined)
+})
+
 test('background fallback reads only a validated source slot and rotates the saved views independently',async()=>{
   const fixture=input()
   fixture.launchRotation=[13,14]
@@ -160,6 +187,31 @@ test('widget-only configuration reads durable native state without network, sour
   assert.equal(result.widgetCatalog.accountKey,key);assert.equal(result.widgetSnapshots[0].rows.find(row=>row.type==='item').title,'Example assignment')
   assert.deepEqual(result.widgetCatalog.appearance,{mode:'dark',color:'#7482b4',darkPalette:{surfaceColor:'#121326'}})
   assert.equal(result.widgetSnapshots[0].acknowledgedEditWatermark,3)
+})
+
+test('closed-app board widgets use the saved urgency window and reclassify at its boundary offline',async()=>{
+  const fixture=input(),stacks=JSON.parse(fixture.snapshot.replies[1].body)
+  const due=fixture.now+12*3_600_000
+  stacks[0].cards[0].duedate=new Date(due).toISOString()
+  fixture.snapshot.replies[1].body=JSON.stringify(stacks)
+  const baseline=await prepareHeadlessReadStore(fixture)
+  for(const {path,text} of baseline.writes)fixture.files[path]=text
+  fixture.files[slot(syncSettingsKey(account))]=envelope({priorityUrgencyHours:2})
+  Object.assign(fixture,{kind:'widgets',configRevision:1,widgetConfigs:[
+    normalizeWidgetConfig({widgetId:3,accountKey:key,page:'board',showPriorityQuadrant:true}),
+    normalizeWidgetConfig({widgetId:4,accountKey:key,page:'board'}),
+  ]})
+  const prepare=()=>prepareHeadlessReadStore(fixture,{project:()=>assert.fail('local widget reclassification performed a source read')})
+  const {widgetSnapshots:[quadrants,defaultView]}=await prepare()
+  const card=snapshot=>snapshot.rows.find(row=>row.type==='item')
+  assert.equal(card(quadrants).priorityMarker.label,'Revisit later')
+  assert.equal(quadrants.nextPriorityChangeAt,due-2*3_600_000)
+  assert.equal(card(defaultView).priorityMarker,undefined)
+  fixture.now=quadrants.nextPriorityChangeAt
+  const updated=await prepare()
+  assert.deepEqual(updated.writes,[])
+  assert.equal(card(updated.widgetSnapshots[0]).priorityMarker.label,'Handle soon')
+  assert.equal(updated.widgetSnapshots[0].nextPriorityChangeAt,undefined)
 })
 
 test('widget setup reads an account-wide index without the active Space, private archive or network',async()=>{
@@ -247,6 +299,42 @@ function calendarInput(history){
   if(history!==undefined)fixture.files[slot(syncSettingsKey(account))]=envelope({caldavMinutes:60,deckMinutes:60,wifiOnly:false,calendarHistoryDays:history})
   return fixture
 }
+
+test('DAV priority and categories and Deck board labels survive archival, launch and indexed widget projection',async()=>{
+  const dav=calendarInput(null)
+  const original=dav.snapshot.resources[0],listing=dav.snapshot.replies[3]
+  const entry=listing.body.match(/<d:response><d:href>[^<]+old\.ics<\/d:href>.*?<\/d:response>/)[0]
+  const documents=[['Milestone','PRIORITY:4'],['Approval','CATEGORIES:High Priority,Review']]
+  dav.snapshot.resources=documents.map(([name,property],i)=>{
+    const body=['BEGIN:VCALENDAR','VERSION:2.0','BEGIN:VTODO','UID:work-'+i,'SUMMARY:'+name,property,'END:VTODO','END:VCALENDAR',''].join('\r\n')
+    return {...original,href:original.href.replace('old.ics','work-'+i+'.ics'),body,bytes:Buffer.byteLength(body)}
+  })
+  listing.body=listing.body.replace(entry,dav.snapshot.resources.map(resource=>entry.replace(original.href,resource.href)).join(''))
+  const tasks=await prepareHeadlessReadStore(dav)
+  const deck=input(),stacks=JSON.parse(deck.snapshot.replies[1].body)
+  stacks[0].cards[0].labels=[{id:7,boardId:12,title:'High Priority',color:'aa4400'}]
+  deck.snapshot.replies[1].body=JSON.stringify(stacks)
+  for(const {path,text} of tasks.writes)deck.files[path]=text
+  const merged=await prepareHeadlessReadStore(deck)
+  for(const {path,text} of merged.writes)deck.files[path]=text
+  const archive=checkedSourceCache(JSON.parse(merged.writes.find(write=>write.path.startsWith('cache/'+key+'.')).text).value,key,account.serverUrl)
+  const header=JSON.parse(merged.writes.find(write=>write.path.startsWith('cache/'+launchKey(account)+'.')).text).value
+  for(const records of [archive.records,checkedLaunchCheckpoint(header,key).state.records]){
+    assert.equal(records.find(record=>record.title==='Milestone').priority,4)
+    assert.deepEqual(records.find(record=>record.title==='Approval').tags,['High Priority','Review'])
+    assert.equal(records.find(record=>record.kind==='card').tagDetails.find(tag=>tag.id==='7')?.title,'High Priority')
+  }
+  Object.assign(deck,{kind:'widgets',configRevision:1,widgetConfigs:[normalizeWidgetConfig({widgetId:1,accountKey:key,page:'board'})]})
+  const records=header.state.records
+  header.state.records=[];header.acknowledgedSequence=3
+  for(const index of [undefined,{header,records}]){
+    deck.widgetIndex=index
+    const result=await prepareHeadlessReadStore(deck,{project:()=>assert.fail('offline markers attempted a source refresh')})
+    assert.deepEqual(result.writes,[])
+    const markers=result.widgetSnapshots[0].rows.filter(row=>row.type==='item').map(row=>[row.title,row.priorityMarker?.label])
+    assert.deepEqual(Object.fromEntries(markers),{'Milestone':'High Priority','Approval':'High Priority','Example assignment':'High Priority'})
+  }
+})
 
 test('one changed event publishes its body, membership and rows while reusing unrelated SQLite fragments',async()=>{
   const fixture=calendarInput(null)

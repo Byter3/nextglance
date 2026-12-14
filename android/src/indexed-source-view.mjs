@@ -87,8 +87,8 @@ const orderedKeys = (_, value) => value && typeof value === 'object' && !Array.i
   ? Object.fromEntries(Object.keys(value).sort().map(key=>[key,value[key]])) : value
 const rowDigest = row => sha256(JSON.stringify([row.record,row.starts,row.ends,row.detail],orderedKeys))
 
-function validTaskDestination(collection, serverUrl) {
-  return collection?.source === 'tasks' && durableCollection(collection) &&
+function validDavDestination(collection, serverUrl, source) {
+  return collection?.source === source && durableCollection(collection) &&
     validResourceLocator({kind:'dav',collection:collection.remote.href,href:collection.remote.href.replace(/\/?$/,'/')+'saved-view.ics'},serverUrl)
 }
 
@@ -123,13 +123,15 @@ export function createIndexedSourceView(call) {
     if(!summary){
       const stored=descriptor.header
       if (stored?.accountKey !== key || !Array.isArray(stored.taskDestinations) || stored.taskDestinations.length > 2048 ||
-          !stored.taskDestinations.every(item=>validTaskDestination(item,active.serverUrl))) throw invalid()
+          !stored.taskDestinations.every(item=>validDavDestination(item,active.serverUrl,'tasks'))) throw invalid()
+      if (stored.calendarDestinations !== undefined && (!Array.isArray(stored.calendarDestinations) ||
+          stored.calendarDestinations.length > 2048 || !stored.calendarDestinations.every(item=>validDavDestination(item,active.serverUrl,'calendar')))) throw invalid()
       if(known?.key!==key)fields.clear()
       const header = await fields.decode(stored,fenced(active,descriptor),isCurrent)
-      const {taskDestinations,rowDigest,calendarHistoryDays,acknowledgedSequence,sourceRevision,workDateIndex,...checkpoint} = header
+      const {taskDestinations,calendarDestinations=[],rowDigest,calendarHistoryDays,acknowledgedSequence,sourceRevision,workDateIndex,...checkpoint} = header
       validated = checkedLaunchCheckpoint({...checkpoint,state:{...checkpoint.state,records:[]}},key).state
       const counts=new Map(header.state.statuses.map(status=>[status.source,Number.isSafeInteger(status.count)&&status.count>=0?status.count:0]))
-      summary={key,stamp:descriptor.stamp,revision:descriptor.revision,workDateIndex,taskDestinations,calendarHistoryDays:calendarHistoryEvidence(calendarHistoryDays),
+      summary={key,stamp:descriptor.stamp,revision:descriptor.revision,workDateIndex,taskDestinations,calendarDestinations,calendarHistoryDays:calendarHistoryEvidence(calendarHistoryDays),
         collections:validated.collections.map(({id})=>({id})),statuses:validated.statuses.map(status=>({...status,count:status.permissionDenied?0:counts.get(status.source)||0}))}
       if(isCurrent())sliceHeader=summary
     }
@@ -262,6 +264,7 @@ export function createIndexedSourceView(call) {
     return {
       state:{...(!rowsOnly&&validated),records,statuses:structuredClone(summary.statuses)},
       selectedScope,selectedView,window,periods,narrowed,revision:descriptor.revision,partialWork:Boolean(candidates.visibleWork),taskDestinations:rowsOnly?undefined:structuredClone(summary.taskDestinations),calendarHistoryDays:summary.calendarHistoryDays,
+      calendarDestinations:rowsOnly?undefined:structuredClone(summary.calendarDestinations),
     }
   }
   async function save(active, state, {isCurrent=()=>true,calendarHistoryDays=undefined,acknowledgedSequence=undefined,sourceRevision=undefined}={}) {
@@ -275,12 +278,12 @@ export function createIndexedSourceView(call) {
       if (typeof descriptor?.stamp!=='string') throw invalid()
       known = {key,...descriptor}
     }
-    const taskRead = state.statuses.some(status=>status.source==='tasks'&&status.state==='connected'&&Number.isFinite(Date.parse(status.lastSyncedAt)))
-    const taskDestinations = taskRead
-      ? state.collections.filter(collection=>validTaskDestination(collection,active.serverUrl)&&!sourceDenied(state.statuses,'tasks',collection.id))
+    const destinations = source => state.statuses.some(status=>status.source===source&&status.state==='connected'&&Number.isFinite(Date.parse(status.lastSyncedAt)))
+      ? compactCopy(state.collections.filter(collection=>validDavDestination(collection,active.serverUrl,source)&&!sourceDenied(state.statuses,source,collection.id)))
       : []
+    const taskDestinations = destinations('tasks'), calendarDestinations = destinations('calendar')
     const history=calendarHistoryEvidence(calendarHistoryDays)
-    const headerFor=rowDigest=>fields.encode({...launchCheckpoint({...state,records:[],workspace:undefined,theme:undefined},key),taskDestinations:compactCopy(taskDestinations),workDateIndex:1,rowDigest,
+    const headerFor=rowDigest=>fields.encode({...launchCheckpoint({...state,records:[],workspace:undefined,theme:undefined},key),taskDestinations,calendarDestinations,workDateIndex:1,rowDigest,
       ...(history!==undefined?{calendarHistoryDays:history}:{}),...(Number.isSafeInteger(acknowledgedSequence)&&acknowledgedSequence>=0?{acknowledgedSequence}:{}),
       ...(sourceRevision?{sourceRevision}:{})},{workspace:state.workspace,theme:state.theme},known.header,fenced(active,known),isCurrent)
     // Both headers were committed against the same immutable private generation.
@@ -376,24 +379,28 @@ export function createIndexedSourceView(call) {
     }
     return write(changes,known.revision)
   }
-  async function patch(active, records, {deleted=false,presentation=false,isCurrent=()=>true}={}) {
-    // When this process already holds a complete per-row diff baseline, let
-    // normal view publication update both its stored rows and its header.
+  async function patch(active, records, {deleted=false,isCurrent=()=>true}={}) {
     const key=cacheKey(active)
-    if ((!presentation && prior?.key===key) || !isCurrent()) return false
-    if(presentation && (!known?.revision || known.key!==key))return false
+    // Both warm and reopened views can apply the small, committed receipt.
+    // An intervening publisher must never be overwritten by a stale patch.
+    if (!isCurrent() || known?.key!==key || !known.revision) return false
     const changes = records.map(record=>{
-      if (deleted) return {id:record.id}
+      if (deleted===true || deleted instanceof Set && deleted.has(record.id)) return {id:record.id}
       const row=forDisk(record,0)
       return {...row,digest:rowDigest(row)}
     })
-    const result = await invoke(active,'patchRows',{changes,...(presentation?{revision:known.revision}:{})})
-    if (result?.revision && known?.key===key){
+    const revision=known.revision
+    const result = await invoke(active,'patchRows',{changes,revision})
+    if (result?.revision && known?.key===key && known.revision===revision){
       known={...known,revision:result.revision,header:undefined}
-      if(presentation && prior?.key===key){
+      if(prior?.key===key){
         for(let i=0;i<changes.length;i++){
           const change=changes[i], old=prior.records.get(change.id)
-          if(old)prior.records.set(change.id,{...old,record:records[i],row:change,digest:change.digest})
+          if(!change.record) prior.records.delete(change.id)
+          else if(old) prior.records.set(change.id,{...old,record:records[i],row:change,digest:change.digest})
+          // SQLite assigns positions for inserts. Re-read its manifest only
+          // on the next full comparison where positions will be needed.
+          if(!change.record || !old)prior.nextPosition=undefined
         }
         // The modified individual rows are already durable. Recompute the
         // aggregate digest with the next regular source generation.

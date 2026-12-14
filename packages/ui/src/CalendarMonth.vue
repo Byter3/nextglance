@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import PriorityMarker from './PriorityMarker.vue'
+import {usePriorityMarker} from './usePriorityMarker'
 import {useIsWeekend} from './useWeekendDays'
 import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import {CalendarDays,CircleCheck,PanelsTopLeft} from 'lucide-vue-next'
@@ -19,6 +21,7 @@ import RecordTagMarkers from './RecordTagMarkers.vue'
 import './calendar-density.css'
 
 const isWeekend=useIsWeekend()
+const priorityFor=usePriorityMarker()
 const props=withDefaults(defineProps<{resizeIntervals?:boolean;records:WorkspaceRecord[];plans:PlanSession[];anchor:Date;scopeId:string;selectedId?:string|null;colorFor:(record:WorkspaceRecord)=>string;sourceColorFor?:(record:WorkspaceRecord)=>string;tagsFor?:(record:WorkspaceRecord)=>RecordTag[];relations?:Relation[];contextRecordIds?:string[];canCreate?:boolean;canEditRecord?:(record:WorkspaceRecord)=>boolean;canEditPlans?:boolean;preferenceKey?:string;persistPresentation?:boolean}>(),{relations:()=>[],contextRecordIds:()=>[]})
 const emit=defineEmits<{open:[record:WorkspaceRecord];openDay:[day:string];create:[range:CreationRange];dateEdit:[edit:TimelineDateEdit];planEdit:[edit:{id:string;start:string;end:string}]}>()
 const root=ref<HTMLElement>(),viewport=ref<HTMLElement>()
@@ -54,7 +57,10 @@ const itemPresentation=computed(()=>{
 const unscheduledTray=ref<InstanceType<typeof UnscheduledTray>>()
 const unscheduled=computed(()=>unscheduledRecords(props.records,props.plans,props.relations))
 const style=computed(()=>({'--month-day-min':`${density.value.dayWidth}px`,'--month-week-min':`${density.value.weekHeight}px`}))
-function title(item:MonthSegment){return itemPresentation.value.get(item)?.title||item.record.title}
+function title(item:MonthSegment){
+  const label=itemPresentation.value.get(item)?.title||item.record.title,priority=priorityFor(item.record)
+  return priority?label+'\n'+priority.label:label
+}
 function canMove(item:MonthSegment){return item.planned?Boolean(props.canEditPlans&&props.plans.some(plan=>plan.id===item.id)):!item.record.readonly&&Boolean(props.canEditRecord?.(item.record))}
 function offsetAt(event:PointerEvent){
   const bounds=viewport.value?.getBoundingClientRect()
@@ -158,7 +164,7 @@ defineExpose({changeDensity,resetDensity,revealRecord})
           <div v-for="(week,index) in weeks" :key="week.start" class="month-week" :style="{gridTemplateRows:`30px repeat(${week.lanes}, 29px) minmax(8px,1fr)`}" @pointerdown="beginCreation">
             <div v-for="(date,dayIndex) in week.days" :key="dayKey(date)" class="month-cell" :class="{weekend:isWeekend(date),outside:dayKey(date)<period.start||dayKey(date)>=period.end,today:dayKey(date)===today,'range-selected':selectedCell(index*7+dayIndex)}" :style="{gridColumn:dayIndex+1}" :data-date="dayKey(date)"></div>
             <button v-for="(date,dayIndex) in week.days" :key="'date-'+dayKey(date)" class="month-day-number" :class="{outside:dayKey(date)<period.start||dayKey(date)>=period.end,today:dayKey(date)===today}" :style="{gridColumn:dayIndex+1,gridRow:1}" :aria-label="'Open day '+dateLabels.get(+date)?.full" @click="emit('openDay',dayKey(date))">{{date.getDate()}}<span v-if="date.getDate()===1">{{dateLabels.get(+date)?.month}}</span></button>
-            <button v-for="item in week.items" :key="item.id" class="month-item all-day-event" :class="{selected:item.record.id===selectedId,related:selectedLinks.has(item.record.id),'hover-linked':linkedIds.has(item.record.id),hovered:item.record.id===activeId,'can-move':canMove(item),moving:drag?.moved&&drag.item.id===item.id,planned:item.planned,'continues-before':item.continuesBefore,'continues-after':item.continuesAfter}" :style="segmentStyle(item)" :title="title(item)" :aria-label="title(item)" :data-record-id="item.record.id" @pointerenter="hoverId=item.record.id" @pointerleave="hoverId=null" @focus="focusId=item.record.id" @blur="focusId=null" @pointerdown.stop="beginMove($event,item)" @click="openItem(item.record)"><CalendarResizeGrips v-if="resizeIntervals&&canMove(item)&&(item.planned||calendarCanResize(item.record))" :start="!item.continuesBefore" :end="!item.continuesAfter" @begin="(event,edge)=>beginMove(event,item,edge)"/><span class="month-source-edge" aria-hidden="true"></span><span class="month-pinned-label"><component :is="icon(item.record)" :size="12"/><span v-if="!item.allDay" class="month-item-time">{{itemPresentation.get(item)?.time}}</span><span v-else-if="item.point" class="month-item-kind">{{item.label}}</span><span class="month-item-title">{{item.record.title}}</span><RecordTagMarkers :tags="tags(item.record)" :compact="true" :limit="2"/></span></button>
+            <button v-for="item in week.items" :key="item.id" class="month-item all-day-event" :class="{selected:item.record.id===selectedId,related:selectedLinks.has(item.record.id),'hover-linked':linkedIds.has(item.record.id),hovered:item.record.id===activeId,'can-move':canMove(item),moving:drag?.moved&&drag.item.id===item.id,planned:item.planned,'continues-before':item.continuesBefore,'continues-after':item.continuesAfter}" :style="segmentStyle(item)" :title="title(item)" :aria-label="title(item)" :data-record-id="item.record.id" @pointerenter="hoverId=item.record.id" @pointerleave="hoverId=null" @focus="focusId=item.record.id" @blur="focusId=null" @pointerdown.stop="beginMove($event,item)" @click="openItem(item.record)"><CalendarResizeGrips v-if="resizeIntervals&&canMove(item)&&(item.planned||calendarCanResize(item.record))" :start="!item.continuesBefore" :end="!item.continuesAfter" @begin="(event,edge)=>beginMove(event,item,edge)"/><span class="month-source-edge" aria-hidden="true"></span><span class="month-pinned-label"><component :is="icon(item.record)" :size="12"/><span v-if="!item.allDay" class="month-item-time">{{itemPresentation.get(item)?.time}}</span><span v-else-if="item.point" class="month-item-kind">{{item.label}}</span><PriorityMarker :marker="priorityFor(item.record)"/><span class="month-item-title">{{item.record.title}}</span><RecordTagMarkers :tags="tags(item.record)" :compact="true" :limit="2"/></span></button>
           </div>
         </div>
       </div>

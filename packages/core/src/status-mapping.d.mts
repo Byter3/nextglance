@@ -21,4 +21,5 @@ export function unifiedStatus(record:WorkspaceRecord,mapping:StatusMapping):Stat
 export function filterUnifiedStatuses(records:WorkspaceRecord[],mapping:StatusMapping,statusIds?:string[]):WorkspaceRecord[]
 export function boardModeAfterMappingChange(mode:string,hadMapping:boolean,hasMapping:boolean):string
 export function mappedBoardColumns(records:WorkspaceRecord[],collections:Collection[],mapping?:StatusMapping): (StatusMappingColumn & {records:WorkspaceRecord[]})[]
+export function createStatusMoveTargetLookup(mapping:StatusMapping|undefined,collections:Collection[]): (record:WorkspaceRecord,columnId:string,canMoveSavedRecord?:boolean)=>readonly StatusMoveTarget[]
 export function statusMoveTargets(record:WorkspaceRecord,columnId:string,mapping:StatusMapping|undefined,collections:Collection[]): StatusMoveTarget[]

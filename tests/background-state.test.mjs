@@ -39,6 +39,28 @@ function fixture(){
   return {before,current,incoming}
 }
 
+test('aligned publication matches the canonical merge with edits, conflicts, revocation and changed identities',()=>{
+  for(const scenario of ['normal','pending','overlap','conflict','preferences','duplicate edges','denied','reorder','remap']){
+    const {before,current,incoming:remapped}=fixture()
+    const incoming=scenario==='remap'?remapped:copy(before)
+    incoming.revision=3
+    incoming.records[0].title='Published'
+    incoming.records[1].etag='revision-3'
+    current.workspace.properties['local-task'].estimate=60
+    if(scenario==='conflict')incoming.workspace.properties['local-task'].estimate=90
+    if(scenario==='preferences')incoming.workspace.settings={...incoming.workspace.settings,theme:'dark'}
+    if(scenario==='overlap')current.records[0].title='Local draft'
+    if(scenario==='denied')incoming.statuses[0].revokedCollectionIds=['list']
+    if(scenario==='reorder')incoming.records.reverse()
+    if(scenario==='duplicate edges')incoming.records[0].nativeDependencies.push('local-card')
+    const protectedIds=scenario==='pending'?['local-task']:[]
+    const inputs=[before,current,incoming,protectedIds],original=copy(inputs)
+    const expected=mergeBackgroundState(...inputs)
+    assert.deepEqual(mergeBackgroundState(...inputs,{reuseUnchanged:true}),expected,scenario)
+    assert.deepEqual(inputs,original,'Mutated '+scenario)
+  }
+})
+
 test('background identity adoption preserves a pending native draft under one canonical ID',()=>{
   const {before,current,incoming}=fixture()
   incoming.recordIdAliases={'local-task':'intermediate-task','intermediate-task':'cloud-task','local-card':'cloud-card'}

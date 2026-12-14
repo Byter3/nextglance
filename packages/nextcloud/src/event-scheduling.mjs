@@ -43,7 +43,7 @@ export function applyEventAuthority(record,collection) {
   const scheduling={...rest,role,...(own.length===1?{ownAttendeeUri:own[0].uri}:{})};
   const series=record.eventSeries && record.remote?.eventStructure==='recurring' && role==='none';
   const access=eventSchedulingAccess({scheduling, structuralReason:series?undefined:record.remote?.eventStructure,invalid:record.remote?.invalidScheduling,readonly:collection.readonly,etag:record.etag,authority});
-  const eventAccess=series?{...access,editAttendees:false,respond:false,delete:false}:access;
+  const eventAccess=series?{...access,editAttendees:false,respond:false,delete:access.editDetails && access.delete}:access;
   return {...record,eventScheduling:scheduling,eventAccess};
 }
 export function replaceEventAttendees(event,input,authority) {

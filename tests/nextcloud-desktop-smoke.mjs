@@ -62,7 +62,7 @@ const plannerRoot = `${metadataRoot}/Nextspace`
 const plannerFiles = new Map(), plannerDirectories = new Set([metadataRoot])
 let plannerVersion = 0
 const requests = [], serverFailures = []
-let nativeRefreshHold, metadataSyncHold
+let nativeRefreshHold, metadataSyncHold, descriptionHold
 function requestHold() { let entered,release; return {entered:new Promise(resolve=>entered=resolve),wait:new Promise(resolve=>release=resolve),arrive:()=>entered(),release:()=>release()} }
 async function responsive(operation) { let timer;try{return await Promise.race([operation,new Promise((_,reject)=>timer=setTimeout(()=>reject(Error('An unrelated IPC edit waited for held background network traffic')),3000))])}finally{clearTimeout(timer)} }
 const isMetadataRequest = item => item.path === metadataRoot || item.path === `${metadataRoot}/planner.json` || item.path === plannerRoot || item.path.startsWith(`${plannerRoot}/`)
@@ -143,11 +143,19 @@ const server = createServer(async (req, res) => {
       else if (route.includes('/principals/')) body = resource(route, `<c:calendar-home-set><d:href>${davHome}</d:href></c:calendar-home-set>`)
       else if (route === davHome) body = [['home', 'Közös fixture', 'VEVENT', '#DA672A'], ['work', 'Freelance fixture', 'VEVENT', '#3474D4'], ['tasks', 'Fixture Tasks', 'VTODO', '#729933']].map(([key, title, component, color]) => resource(`${davHome}${key}/`, `<d:displayname>${title}</d:displayname><d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="${component}"/></c:supported-calendar-component-set><a:calendar-color>${color}</a:calendar-color><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>`)).join('')
       else if (['home','work','tasks'].some(key=>route===`${davHome}${key}/`)) body = resource(route, `<d:resourcetype><d:collection/><c:calendar/></d:resourcetype><c:supported-calendar-component-set><c:comp name="${route.endsWith('/tasks/')?'VTODO':'VEVENT'}"/></c:supported-calendar-component-set><d:current-user-privilege-set><d:privilege><d:write/></d:privilege></d:current-user-privilege-set>`)
+      if(body!==undefined && route!==davHome && route.startsWith(davHome) && req.headers.depth==='1'){
+        body+=[...resources.entries()].filter(([href])=>href.startsWith(route)).map(([href,item])=>
+          resource(href,`<d:resourcetype/><d:getcontenttype>text/calendar</d:getcontenttype><d:getetag>"dav-${item.version}"</d:getetag>`)).join('')
+        if(route===davHome+'tasks/' && nativeRefreshHold){
+          const hold=nativeRefreshHold;nativeRefreshHold=undefined;hold.arrive();await hold.wait
+        }
+      }
       if (body !== undefined) return send(res, wrap(body), 207, {'Content-Type': 'application/xml'})
     }
     if (req.method === 'REPORT' && route.startsWith(davHome)) {
-      const component = input.includes('name="VTODO"') ? 'VTODO' : 'VEVENT'
-      const body = [...resources.entries()].filter(([href, item]) => href.startsWith(route) && item.raw.includes(`BEGIN:${component}`)).map(([href, item]) => resource(href, `<d:getetag>"dav-${item.version}"</d:getetag><c:calendar-data>${escapeXml(item.raw)}</c:calendar-data>`)).join('')
+      const component = input.includes('name="VTODO"') || route===davHome+'tasks/' ? 'VTODO' : 'VEVENT'
+      const requested=Array.from(input.matchAll(/<(?:[\w-]+:)?href>([^<]+)<\/(?:[\w-]+:)?href>/g),match=>new URL(match[1],serverUrl).pathname)
+      const body = [...resources.entries()].filter(([href, item]) => href.startsWith(route) && (!requested.length||requested.includes(href)) && item.raw.includes(`BEGIN:${component}`)).map(([href, item]) => resource(href, `<d:getetag>"dav-${item.version}"</d:getetag><c:calendar-data>${escapeXml(item.raw)}</c:calendar-data>`)).join('')
       if (component === 'VTODO' && nativeRefreshHold) { const hold=nativeRefreshHold;nativeRefreshHold=undefined;hold.arrive();await hold.wait }
       return send(res, wrap(body), 207, {'Content-Type': 'application/xml'})
     }
@@ -194,9 +202,9 @@ const server = createServer(async (req, res) => {
       const id=++attachmentSequence;deckAttachments.set(String(id),{id,cardId:7,type:'file',data:notes.get(137).title+'.md',extendedData:{fileid:137,path:noteFilePath(),filesize:20,mimetype:'text/markdown'}})
       cards.get(7).attachmentCount=deckAttachments.size;bumpCard(cards.get(7));return send(res,ocs({id}),201)
     }
-    const attachmentMatch=route.match(/^\/index.php\/apps\/deck\/api\/v1\.1\/boards\/2\/stacks\/[34]\/cards\/7\/attachments(?:\/(\d+))?$/)
+    const attachmentMatch=route.match(/^\/index.php\/apps\/deck\/api\/v1\.1\/boards\/2\/stacks\/[34]\/cards\/7\/attachments(?:\/file\/(\d+))?$/)
     if (attachmentMatch) {
-      if(req.method==='DELETE'){assert.equal(new URL(req.url,serverUrl).searchParams.get('type'),'file');deckAttachments.delete(attachmentMatch[1]);cards.get(7).attachmentCount=deckAttachments.size;bumpCard(cards.get(7));return send(res,'',204)}
+      if(req.method==='DELETE'){assert.ok(deckAttachments.delete(attachmentMatch[1]));cards.get(7).attachmentCount=deckAttachments.size;bumpCard(cards.get(7));return send(res,'',204)}
       assert.equal(req.method,'GET');return send(res,[...deckAttachments.values()])
     }
     if(route.startsWith('/ocs/v2.php/apps/related_resources/related/'))return send(res,ocs([{providerId:'files',itemId:'137',title:'Related note file',subtitle:'Files',url:'/index.php/f/137'}]))
@@ -235,7 +243,10 @@ const server = createServer(async (req, res) => {
     if (cardMatch) {
       const card = cards.get(Number(cardMatch[2])); if (!card) return send(res, '', 404)
       const action = cardMatch[3]
-      const detailEtag = deckDescriptionOnly || deckDatesOnly ? `"detail-${card.id}-${card.lastModified}"` : card.ETag
+      if(req.method==='GET' && !action && descriptionHold){
+        const hold=descriptionHold;descriptionHold=undefined;hold.arrive();await hold.wait
+      }
+      const detailEtag = deckDescriptionOnly || deckDatesOnly ? `"detail-${card.id}-${card.lastModified}"` : `"${card.ETag}"`
       if (req.method === 'GET' && !action) return send(res, card, 200, {ETag: detailEtag})
       if ((req.headers['if-match'] || (deckDescriptionOnly || deckDatesOnly) && req.method === 'PUT' && !action) && req.headers['if-match'] !== detailEtag) return send(res, '', 412)
       if (req.method === 'PUT' && !action) Object.assign(card, JSON.parse(input))
@@ -286,7 +297,14 @@ const launch = async () => {
   await page.waitForFunction(() => Boolean(document.querySelector('#app')?.textContent?.trim()), null, {timeout: 30000})
 }
 const targetedEdits = new Set(['updateNote', 'updateDescription', 'updateRecordDates', 'setTaskCompleted', 'setTaskDue', 'updateEvent', 'setCardCompleted', 'moveCard', 'updateTaskStatus', 'updateRecordAppearance'])
+// These assertions inspect the physical DAV resource immediately. The Windows
+// task-creation IPC fixture separately covers default local acceptance and restart.
+function requireRemoteProof(method,args) {
+  if(args[0] && ['updateDescription','updateRecordDates','setTaskCompleted','setTaskDue','updateEvent','updateTaskStatus','updateRecordAppearance'].includes(method))
+    args[0]={requireRemote:true,...args[0]}
+}
 const invoke = async (method, ...args) => {
+  requireRemoteProof(method,args)
   const before = targetedEdits.has(method) ? await page.evaluate(() => window.workspaceApi.getState()) : null
   const start = requests.length
   let result
@@ -313,7 +331,7 @@ const invoke = async (method, ...args) => {
         const added = result.collections.filter(collection => !existingIds.has(collection.id))
         const editedNote = result.records.find(record => record.id === args[0].id)
         assert.ok(added.length <= 1, 'A category move may add only its single Notes destination')
-        if (added.length) assert.deepEqual(added[0], {id: editedNote.collectionId, source: 'notes', title: args[0].category || 'Uncategorized (default)'})
+        if (added.length) assert.deepEqual(added[0], {id: editedNote.collectionId, source: 'notes', title: args[0].category || 'Uncategorized (default)',localEdit:true})
         assert.equal(result.collections.find(collection => collection.id === editedNote.collectionId)?.source, 'notes')
       } else assert.deepEqual(result.collections, before.collections, `${method} must preserve collections`)
       assert.deepEqual(result.records.filter(item => item.id !== args[0].id), before.records.filter(item => item.id !== args[0].id), `${method} must preserve every unrelated cached record`)
@@ -322,6 +340,7 @@ const invoke = async (method, ...args) => {
   return result
 }
 const expectRejected = async (method, args, pattern) => {
+  requireRemoteProof(method,args)
   const result = await page.evaluate(async ({method, args}) => {try {await window.workspaceApi[method](...args); return {rejected: false}} catch (error) {return {rejected: true, message: error.message}}}, {method, args})
   assert.equal(result.rejected, true, `${method} should reject`); assert.match(result.message, pattern)
 }
@@ -332,7 +351,9 @@ function assertAccount(state, connected) {
   assert.equal(state.workspace.spaces[0].name, 'Közös fixture space'); assert.equal(Object.hasOwn(state.workspace, 'dashboards'), false)
   assert.equal(state.workspace.properties['legacy-preserved'].message, 'Keep existing single-file customizations')
   assert.ok(state.records.every(record => !record.id.startsWith('demo:')))
-  assert.ok(state.records.every(record => !record.remote && !record.identity), 'Private transport records must be stripped')
+  assert.ok(state.records.every(record => !record.remote && (!record.identity ||
+    ['tasks','deck'].includes(record.source) && record.identity.source===record.source && typeof record.identity.key==='string' &&
+    Object.keys(record.identity).every(key=>['source','key'].includes(key)))), 'Only the public card/task identity may cross IPC')
   assert.ok(!JSON.stringify(state).includes('fixture-password'))
 }
 function assertTheme(state) {
@@ -422,10 +443,18 @@ async function verifyDeckDescription(state) {
   const admit = (baseDescription, description) => page.evaluate(input=>window.workspaceApi.updateDescription(input),{
     id:draft.id,baseDescription,description,requireRemote:false,
   })
-  const local = await admit(edit.description, 'Saved on the desktop')
-  assert.equal(local.pendingNativeEdits.find(item=>item.id===local.queuedNativeEditId)?.status,'pending')
-  assert.equal(local.records.find(item=>item.id===draft.id).body,'Saved on the desktop')
-  await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.every(item=>item.id!==id),local.queuedNativeEditId)
+  const held=requestHold();descriptionHold=held
+  let latest
+  try{
+    const local=await admit(edit.description,'First saved draft')
+    assert.equal(local.pendingNativeEdits.find(item=>item.id===local.queuedNativeEditId)?.status,'pending')
+    await responsive(held.entered)
+    latest=await responsive(admit('First saved draft','Saved on the desktop'))
+    assert.equal(latest.records.find(item=>item.id===draft.id).body,'Saved on the desktop')
+    assert.equal(latest.pendingNativeEdits.filter(edit=>edit.recordId===draft.id).length,2)
+    assert.equal(card.description,edit.description)
+  }finally{held.release()}
+  await page.waitForFunction(id=>window.latestNativeEditState?.pendingNativeEdits.every(item=>item.id!==id),latest.queuedNativeEditId)
   assert.equal(card.description,'Saved on the desktop')
   assert.equal(card.order,17)
 
@@ -450,9 +479,9 @@ async function verifyWorkspace(initialState) {
   assert.equal(find('task', 'Previously completed task').completed, true, 'COMPLETED timestamp without STATUS stays completed through the desktop bridge')
   assert.equal(find('task', 'Native task in progress').status, 'IN-PROCESS')
   assert.equal(find('task', 'Native task in progress').percentComplete, 40)
-  const taskId = find('task').id, eventId = find('event').id, noteId = find('note').id, pageId = find('page').id
+  const taskId = find('task','Fixture task').id, eventId = find('event','Fixture event').id, noteId = find('note').id, pageId = find('page').id
   const cardId = find('card', 'Fixture card 7').id, partnerId = find('card', 'Fixture card 8').id
-  assert.ok([taskId, eventId, noteId, pageId, cardId, partnerId].every(id => /^[0-9a-f-]{36}$/i.test(id)))
+  assert.ok([taskId,eventId,noteId,pageId,cardId,partnerId].every(id=>/^native-[a-f0-9]{64}$/.test(id)), 'Unreferenced source records start with portable native IDs')
   assert.deepEqual(find('card', 'Fixture card 7').assigneeIds, ['fixture-user'])
   const calendar = state.collections.find(item => item.source === 'calendar' && item.title === 'Közös fixture')
   const deck = state.collections.find(item => item.source === 'deck'), tasks = state.collections.find(item => item.source === 'tasks')
@@ -466,20 +495,30 @@ async function verifyWorkspace(initialState) {
     state=await responsive(invoke('getState'))
     const changed=structuredClone(state.workspace);changed.properties['during-native-refresh']={saved:true}
     await responsive(invoke('saveWorkspace',changed,state.revision))
-    state=await responsive(page.evaluate(input=>window.workspaceApi.updateTaskStatus(input),{id:taskId,status:'IN-PROCESS',etag:state.records.find(item=>item.id===taskId).etag}))
+    state=await responsive(page.evaluate(input=>window.workspaceApi.updateTaskStatus(input),{id:taskId,status:'IN-PROCESS',etag:state.records.find(item=>item.id===taskId).etag,requireRemote:true}))
     assert.equal(state.records.find(item=>item.id===taskId).status,'IN-PROCESS')
   } finally { nativeHold.release() }
   state=await refreshing
   assert.equal(state.records.find(item=>item.id===taskId).status,'IN-PROCESS','Stale native refresh must not erase an acknowledged edit')
   assert.equal(state.workspace.properties['during-native-refresh'].saved,true)
+  // The held inventory can conflict with the newer body. Revalidate before
+  // testing the separate, explicitly online write during planner sync.
+  if(state.statuses.find(source=>source.source==='tasks').state!=='connected'){
+    assert.equal(state.statuses.find(source=>source.source==='tasks').errorCode,'CONFLICT')
+    state=await invoke('refresh')
+    assert.equal(state.statuses.find(source=>source.source==='tasks').state,'connected')
+    assert.equal(state.records.find(item=>item.id===taskId).status,'IN-PROCESS')
+  }
   const metadataHold=requestHold();metadataSyncHold=metadataHold
   const syncing=page.evaluate(()=>window.workspaceApi.syncWorkspace())
+  // Keep the original assertion if setup fails before the held call is awaited.
+  void syncing.catch(()=>{})
   await responsive(metadataHold.entered)
   try {
     state=await responsive(invoke('getState'))
     const changed=structuredClone(state.workspace);changed.properties['during-metadata-sync']={saved:true}
     await responsive(invoke('saveWorkspace',changed,state.revision))
-    state=await responsive(page.evaluate(input=>window.workspaceApi.updateTaskStatus(input),{id:taskId,status:'NEEDS-ACTION',etag:state.records.find(item=>item.id===taskId).etag}))
+    state=await responsive(page.evaluate(input=>window.workspaceApi.updateTaskStatus(input),{id:taskId,status:'NEEDS-ACTION',etag:state.records.find(item=>item.id===taskId).etag,requireRemote:true}))
   } finally { metadataHold.release() }
   state=await syncing
   assert.equal(state.workspace.properties['during-metadata-sync'].saved,true)
@@ -495,6 +534,7 @@ async function verifyWorkspace(initialState) {
   workspace.properties[noteId] = {'Recovery marker': 'Saved before restart'}
   await invoke('saveWorkspace', workspace, state.revision)
   state = await invoke('getState'); assertAccount(state, true)
+  assert.ok([taskId,eventId,noteId,cardId].every(id=>state.workspace.identities.some(entry=>entry.id===id)), 'Referenced items gain persisted planner identities')
   assert.equal((await invoke('readPage', {id: pageId})).body, markdown)
   assert.match((await invoke('readPageAsset', {id: pageId, path: '.attachments.9/diagram.png'})).dataUrl, /^data:image\/png;base64,/)
   await expectRejected('readPageAsset', [{id: pageId, path: '../../../private.png'}], /unsafe|relative|path|outside its collective/i)
@@ -573,12 +613,12 @@ async function verifyWorkspace(initialState) {
   const createdCard = state.records.find(item => item.id === createdCardId)
   assert.equal(createdCard.stackId, '4'); assert.equal(createdCard.body, '- [ ] Native checklist'); assert.deepEqual(createdCard.assigneeIds, ['fixture-user'])
   assert.equal(createdCard.start, `${day(4)}T09:00:00.000Z`); assert.equal(createdCard.due, `${day(4)}T11:00:00.000Z`)
-  state = await invoke('createNote', {title: 'Created note in existing category', content: 'Content', collectionId: state.records.find(item => item.id === noteId).collectionId, category: 'Wrong display-label fallback'})
+  state = await invoke('createNote', {title: 'Created note in existing category', content: 'Content', collectionId: state.records.find(item => item.id === noteId).collectionId})
   const createdNoteId = state.createdRecordId
   assert.equal(state.records.find(item => item.id === createdNoteId).collectionId, state.records.find(item => item.id === noteId).collectionId, 'Host resolves native Notes category by collection ID')
   const creationScans=requests.slice(beforeCreations).filter(item=>!isMetadataRequest(item)&&['PROPFIND','REPORT'].includes(item.method))
   assert.deepEqual(creationScans.map(item=>({method:item.method,path:item.path})), [{method:'PROPFIND',path:`${davHome}tasks/`}], 'Creation verifies the destination task list once without triggering source enumeration or projection')
-  assert.ok([createdTaskId, createdCardId, createdNoteId, createdEventId].every(id => /^[0-9a-f-]{36}$/i.test(id)), 'Creation returns durable planner UUIDs')
+  assert.ok([createdTaskId, createdCardId, createdNoteId, createdEventId].every(id => /^native-[a-f0-9]{64}$/.test(id)), 'Creation returns portable native identities')
   const createdMembership = structuredClone(state.workspace)
   createdMembership.projects.find(item => item.id === projectId).recordIds.push(createdTaskId, createdCardId, createdNoteId, createdEventId)
   await invoke('saveWorkspace', createdMembership, state.revision)
@@ -612,7 +652,7 @@ async function verifyWorkspace(initialState) {
   state = await invoke('setCardCompleted', {id: cardId, completed: true}); assert.equal(state.records.find(item => item.id === cardId).completed, true)
   assert.equal(cards.get(7).description, 'Native Deck text')
   state = await invoke('moveCard', {id: cardId, stackId: '4'}); assert.equal(state.records.find(item => item.id === cardId).stackId, '4')
-  assert.equal(state.records.find(item => item.id === cardId).etag, cards.get(7).ETag)
+  assert.equal(state.records.find(item => item.id === cardId).etag, `"${cards.get(7).ETag}"`)
   state = await invoke('updateDescription', {id: cardId, description: 'Native Deck text after move'})
   assert.equal(state.records.find(item => item.id === cardId).body, 'Native Deck text after move')
   state = await invoke('moveCard', {id: cardId, stackId: '3'})
@@ -780,13 +820,18 @@ async function verifyWorkspace(initialState) {
   assert.ok(!requests.some(item => item.method === 'PUT' && item.path === `${metadataRoot}/planner.json`))
   assert.ok(!requests.some(item => item.path.endsWith('/Workspace/workspace.json')))
 
+  // Promote identities/aliases discovered by the preceding refresh before
+  // measuring the independent one-link write.
+  await invoke('saveWorkspace',state.workspace,state.revision)
+  state=await invoke('syncWorkspace')
+  assert.equal(state.storage.syncStatus,'synced')
   const fileVersions = new Map([...plannerFiles].map(([name,file]) => [name,file.version]))
   const isolatedLink = {id:randomUUID(),type:'reference',fromId:cardId,toId:noteId}
   const linkDraft = structuredClone(state.workspace);linkDraft.relations.push(isolatedLink)
   await invoke('saveWorkspace', linkDraft, state.revision);state = await invoke('syncWorkspace')
   assert.equal(state.storage.syncStatus, 'synced', state.storage.message)
   const changedFiles = [...plannerFiles].filter(([name,file]) => fileVersions.get(name) !== file.version)
-  assert.equal(changedFiles.length, 1, 'Adding one custom link writes one small document, not unrelated custom data or the manifest')
+  assert.equal(changedFiles.length, 1, 'Adding one custom link writes one small document. Changed files '+JSON.stringify(changedFiles.map(([name,file])=>[name,JSON.parse(file.raw).kind])))
   const [linkFile,linkValue] = changedFiles[0]
   assert.equal(JSON.parse(linkValue.raw).kind, 'relation')
   assert.deepEqual(JSON.parse(linkValue.raw).value, isolatedLink)

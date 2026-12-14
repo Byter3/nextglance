@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import DateRangeFields from './DateRangeFields.vue'
 import {useIsWeekend} from './useWeekendDays'
 import RecordTagMarkers from './RecordTagMarkers.vue'
 import {normalizeColor,recordTags} from '@nextspace/core/record-presentation.mjs'
@@ -32,7 +33,7 @@ const shownContext=computed(()=>showAllContext.value?context.value:context.value
 const signature=()=>JSON.stringify(draft.value)
 watch(signature,value=>{validation.value='';emit('dirty',value!==baseline)},{immediate:true})
 const dateInput=(value:string)=>!value?'':draft.value.allDay?dayKey(value):inputDateTime(value)
-function setInput(bound:'start'|'end',event:Event){const value=(event.target as HTMLInputElement).value;if(value&&!draft.value.allDay){const date=new Date(value);if(!Number.isFinite(+date))return;draft.value[bound]=date.toISOString()}else draft.value[bound]=value}
+function setInput(bound:'start'|'end',value:string){if(value&&!draft.value.allDay){const date=new Date(value);if(!Number.isFinite(+date))return;draft.value[bound]=date.toISOString()}else draft.value[bound]=value}
 const describe=(value:string)=>value?`${shortDate(value)}${value.includes('T')?' · '+clockTime(value):''}`:'Not set'
 const geometryStyle=(value:ReturnType<typeof recordDateGeometry>)=>value?{left:`${value.left}%`,width:`${value.width}%`}:{}
 const rowColor=(record:WorkspaceRecord)=>props.colorFor?.(record)||normalizeColor(record.color)||'var(--primary)'
@@ -104,7 +105,7 @@ onBeforeUnmount(cleanup)
     <div class="dates-summary"><div><span>Start</span><strong>{{describe(draft.start)}}</strong><button v-if="work&&draft.start" type="button" class="icon-button" aria-label="Clear start date" :disabled="busy" @click="clear('start')"><X :size="14"/></button></div><div><span>{{endLabel}}</span><strong>{{describe(draft.end)}}</strong><button v-if="work&&draft.end" type="button" class="icon-button" aria-label="Clear deadline" :disabled="busy" @click="clear('end')"><X :size="14"/></button></div></div>
     <p v-if="work" class="field-hint">These dates track the work. Use Schedule in calendar to reserve time.</p>
     <p v-if="record.kind==='task'&&draft.allDay&&!draft.start&&draft.end" class="field-hint">A one-day task uses its deadline. Drag the left handle earlier to add a start.</p>
-    <details class="dates-precise"><summary>Exact dates &amp; times</summary><fieldset :disabled="busy"><label class="check-label"><input type="checkbox" :checked="draft.allDay" @change="toggleDateOnly"/>{{work?'Date only':'All day'}}</label><div class="form-two"><label>Start<input :key="'start-'+draft.allDay" :value="dateInput(draft.start)" :type="draft.allDay?'date':'datetime-local'" aria-label="Start date" @input="setInput('start',$event)"/></label><label>{{endLabel}}<input :key="'end-'+draft.allDay" :value="dateInput(draft.end)" :type="draft.allDay?'date':'datetime-local'" :aria-label="work?'Deadline date':'End date'" @input="setInput('end',$event)"/></label></div><p v-if="!work&&draft.allDay" class="field-hint">End is the first day after the event.</p><button v-if="work&&hasDates" type="button" class="text-button" @click="clear()">Remove all dates</button></fieldset></details>
+    <details class="dates-precise"><summary>Exact dates &amp; times</summary><fieldset :disabled="busy"><label class="check-label"><input type="checkbox" :checked="draft.allDay" @change="toggleDateOnly"/>{{work?'Date only':'All day'}}</label><DateRangeFields :start="dateInput(draft.start)" :end="dateInput(draft.end)" :kind="record.kind==='card'?'card':work?'task':'event'" :all-day="draft.allDay" start-label="Start date" :end-label="work?'Deadline date':'End date'" :disabled="busy" @update:start="setInput('start',$event)" @update:end="setInput('end',$event)"/><p v-if="!work&&draft.allDay" class="field-hint">End is the first day after the event.</p><button v-if="work&&hasDates" type="button" class="text-button" @click="clear()">Remove all dates</button></fieldset></details>
     <p class="dates-coverage">Context shows loaded calendar events and work dates; it is not a full availability check.</p>
     <p v-if="validation||error" class="inline-error" role="alert">{{validation||error}}</p>
     <div class="form-actions"><button type="button" class="button quiet" :disabled="busy" @click="emit('cancel')">Cancel</button><button class="button primary" :disabled="busy||signature()===baseline">{{busy?'Saving…':'Save dates'}}</button></div>
